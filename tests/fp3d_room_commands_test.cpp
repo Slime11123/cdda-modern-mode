@@ -24,7 +24,9 @@
 #include "current_map.h"
 #include "fp3d_admission.h"
 #include "fp3d_spawn.h"
+#include "fp3d_window_status.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_abilities.h"
 #include "flag.h"
 #include "imgui/imgui.h"
 #include "item.h"
@@ -81,6 +83,58 @@ void enter_room_chat( const char *text )
     REQUIRE( chat::input( enter ) );
     REQUIRE_FALSE( chat::typing() );
 }
+}
+
+TEST_CASE( "room_help_is_local_and_history_controls_are_scoped", "[mp_chat][mp_help]" )
+{
+    namespace chat = fp3d_multiplayer::chat;
+    const on_out_of_scope clear( [] { chat::clear(); } );
+    const bool guest = GENERATE( false, true );
+    chat::begin( guest ? "test-host" : "" );
+    enter_room_chat( "/help" );
+    CHECK_FALSE( chat::take_command() );
+    const auto all = chat::lines( 100, 20 );
+    REQUIRE( all.size() == 5 );
+    CHECK( all[1].text.find( "/tp " ) != std::string::npos );
+    CHECK( all[2].text.find( "/tp A B" ) != std::string::npos );
+    CHECK( all[3].text.find( "/kick " ) != std::string::npos );
+    CHECK( all[4].text.find( "/setspawn" ) != std::string::npos );
+    REQUIRE( chat::lines( 100, 2 ).size() == 2 );
+    SDL_Event wheel{};
+    wheel.type = SDL_EVENT_MOUSE_WHEEL;
+    wheel.wheel.y = 1;
+    CHECK_FALSE( chat::input( wheel ) );
+    CHECK_FALSE( chat::reading_history() );
+    REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
+    CHECK( chat::reading_history() );
+    CHECK( chat::lines( 100, 2 ).back().text == all[3].text );
+    wheel.wheel.y = -1;
+    REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
+    CHECK_FALSE( chat::reading_history() );
+    wheel.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
+    REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
+    CHECK( chat::reading_history() );
+    chat::notice( "new arrival" );
+    CHECK( chat::lines( 100, 2 ).back().text == all[3].text );
+    SDL_Event click{};
+    click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    click.button.button = SDL_BUTTON_LEFT;
+    REQUIRE( chat::input( click, chat::pointer_target::latest ) );
+    click.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    CHECK( chat::input( click ) );
+    CHECK_FALSE( chat::reading_history() );
+    CHECK( chat::lines( 100, 2 ).back().text.find( "new arrival" ) != std::string::npos );
+}
+
+TEST_CASE( "new_world_rate_and_legacy_settings_are_independent", "[mp_help][simulation_mode]" )
+{
+    WORLD world( "test-new-room" );
+    CHECK( world.simulation_settings().interaction_rate == 20 );
+    world.load_options( json_loader::from_string( R"([
+        {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+        {"name":"REALTIME_INTERACTION_RATE","value":"13"}
+    ])" ).get_array() );
+    CHECK( world.simulation_settings().interaction_rate == 13 );
 }
 
 TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
@@ -421,7 +475,14 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     // private preview over the actual admission and inventory channels.
     const spell_id spring( "druid_create_temporary_spring" );
     const spell_id rot( "cause_rot" );
+    const spell_id storm( "storm_shipwrecker" );
+    const spell_id vortex( "voidmage_horizon_vortex" );
+    const spell_id seeker( "manatouched_seeker_bolts" );
     const bool magic_room = spring.is_valid();
+    const trait_id raven( "DRUID_SHIFTER_RAVEN_FORM" );
+    const trait_id deer( "DRUID_SHIFTER_DEER_FORM" );
+    const trait_id feathers( "DRUID_SHIFTER_RAVEN_FORM_TRAITS" );
+    const trait_id antlers( "DRUID_SHIFTER_DEER_FORM_TRAITS" );
     std::vector<mod_id> mods{ mod_id( "dda" ) };
     if( magic_room ) {
         mods.emplace_back( "magiclysm" );
@@ -468,6 +529,8 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         const auto host_target = area.get_abs( host.pos_bub() + point::west );
         restore_on_out_of_scope restore_overlay( fp3d_spell_mode::overlay );
         if( magic_room ) {
+            host.set_mutation( deer );
+            host.magic->set_mana( 400 );
             host.magic->learn_spell( spring, host, true );
             area.ter_set( area.get_bub( host_target ), ter_str_id( "t_dirt" ) );
             area.ter_set( tripoint_bub_ms( 66, 64, 0 ), ter_str_id( "t_dirt" ) );
@@ -529,9 +592,15 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         guest.name = "Reader";
         guest.setpos( area, tripoint_bub_ms( 66, 65, 0 ) );
         if( magic_room ) {
+            guest.set_mutation( raven );
+            guest.magic->set_mana( 300 );
             guest.magic->learn_spell( spring, guest, true );
             guest.magic->learn_spell( rot, guest, true );
             guest.magic->get_spell( rot ).set_level( guest, 25 );
+            for( const auto &id : { storm, vortex, seeker } ) {
+                guest.magic->learn_spell( id, guest, true );
+                guest.magic->get_spell( id ).set_level( guest, 25 );
+            }
             area.update_visibility_cache( 0 );
             fp3d_spell_mode::overlay = fp3d_spell_mode::footprint( host, host.magic->get_spell( spring ),
                                        host_target );
@@ -571,6 +640,10 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         bool released = false;
         bool guest_drove = false;
         bool switched = !magic_room;
+        bool timed_work = false;
+        bool saw_acceleration = false;
+        bool shifted = false;
+        bool reverted = false;
         REQUIRE( wait_for( [&] {
             const auto now = test_clock::now();
             const auto elapsed = now - previous_frame;
@@ -582,6 +655,30 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                                transport.has_input_edge( sim, sim.time().tick, sim.state_version() ) );
             session.receive_events();
             server.service();
+            if( magic_room && switched && !reverted ) {
+                auto *remote = realtime::guest_at( guest.pos_abs() );
+                if( remote && remote->has_active_mutation( raven ) && !shifted ) {
+                    REQUIRE( remote->has_trait( feathers ) );
+                    REQUIRE_FALSE( host.has_trait( feathers ) );
+                    bool close = false;
+                    REQUIRE( fp3d_abilities::direct_mutation( host, deer ) );
+                    REQUIRE( fp3d_abilities::execute( host, deer, close ) );
+                    REQUIRE( host.has_trait( antlers ) );
+                    REQUIRE_FALSE( remote->has_trait( antlers ) );
+                    shifted = true;
+                }
+                if( shifted && remote && remote->is_dead_state() ) {
+                    FAIL( "raven died" );
+                }
+                if( shifted && remote && !remote->has_active_mutation( raven ) && !host.activity ) {
+                    REQUIRE_FALSE( remote->has_trait( feathers ) );
+                    REQUIRE( host.has_active_mutation( deer ) );
+                    bool close = false;
+                    REQUIRE( fp3d_abilities::execute( host, deer, close ) );
+                    REQUIRE_FALSE( host.has_trait( antlers ) );
+                    reverted = true;
+                }
+            }
             if( const auto *driver = car->get_driver( area ); driver && driver != &host ) {
                 guest_drove = released && driver->getID() == guest.getID();
             }
@@ -600,15 +697,30 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                         released = true;
                     }
                 }
+                if( !timed_work && line.text.find( "begin-work-speed" ) != std::string::npos ) {
+                    auto *remote = realtime::guest_at( guest.pos_abs() );
+                    REQUIRE( remote );
+                    sim.set_room_work_clock( true );
+                    host.assign_activity( activity_id( "ACT_WAIT" ), to_moves<int>( 2_minutes ), 0 );
+                    remote->assign_activity( activity_id( "ACT_WAIT" ), to_moves<int>( 5_minutes ), 0 );
+                    timed_work = true;
+                }
                 if( line.text.find( "verified-room-menu" ) != std::string::npos ) {
                     complete = true;
                 }
             }
+            saw_acceleration |= sim.work_accelerated();
             return complete || view().members.size() != 2;
         }, 65s ) );
         REQUIRE( complete );
+        CHECK( saw_acceleration );
+        CHECK_FALSE( sim.work_accelerated() );
+        CHECK_FALSE( host.activity );
+        std::cout << "loopback host stopped acceleration after the shorter job" << std::endl;
         REQUIRE( switched );
         if( magic_room ) {
+            REQUIRE( shifted );
+            REQUIRE( reverted );
             REQUIRE( fp3d_spell_mode::overlay );
             CHECK( fp3d_spell_mode::overlay->target == host_target );
             REQUIRE( fp3d_spell_mode::overlay->area.size() == 1 );
@@ -672,6 +784,17 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         REQUIRE( ready() );
     };
     receive( [&] { return client.ready(); } );
+    REQUIRE( view().members.size() == 2 );
+    CHECK( std::string( client.lobby_status( view().members.front() ) ) ==
+           fp3d_ui::text( "In game", "游戏中" ) );
+    for( const auto &stage : std::vector<std::pair<std::string, std::string>>{
+             { "creating", fp3d_ui::text( "Creating character", "创建角色中" ) },
+             { "loading", fp3d_ui::text( "Loading game", "载入游戏中" ) },
+             { "waiting", fp3d_ui::text( "In room", "房间中" ) }
+         } ) {
+        client.report_preparation( stage.first );
+        receive( [&] { return client.lobby_status( view().members.back() ) == stage.second; } );
+    }
     REQUIRE( client.request() );
     receive( [&] { return client.choosing; } );
     REQUIRE( client.characters.size() == 1 );
@@ -696,6 +819,12 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     REQUIRE( client.enter( client.characters.front().id ) );
     receive( [&] { return !client.admitted.id.empty(); } );
     receive( [&] { return !screen.players.empty() && !screen.terrain.cells.empty(); } );
+    receive( [&] { return !screen.hud.body_regions.empty(); } );
+    REQUIRE( screen.hud.body_regions.size() == 6 );
+    for( const auto &part : screen.hud.body_regions ) {
+        CHECK_FALSE( part.label.empty() );
+    }
+    CHECK( screen.hud.expanded.size() >= 9 );
     const auto writing = std::find_if( screen.terrain.cells.begin(), screen.terrain.cells.end(),
     [&]( const auto &cell ) { return cell.second.writing.find( warning ) != std::string::npos; } );
     REQUIRE( writing != screen.terrain.cells.end() );
@@ -757,13 +886,60 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         } ) );
         CHECK_FALSE( fp3d_spell_mode::overlay );
         std::cout << "loopback guest received " << blast.size() << " visible blast tiles" << std::endl;
+        // The same cursor tile must get a fresh overlay on a change of spell.
+        // In particular the pressure wave must disappear on switching to the vortex.
+        const auto east = north + point( 6, 1 );
+        for( const auto &id : { storm, vortex } ) {
+            CAPTURE( id.str() );
+            REQUIRE( screen.terrain.aimed_spells.count( id.str() ) );
+            REQUIRE( wait_for( [&] {
+                client.service();
+                const auto query = screen.preview_request( id.str(), east );
+                if( !query.empty() ) {
+                    REQUIRE( send_message( key, fp3d_net::kind::inventory, query ) );
+                }
+                const auto *shown = screen.visible_spell_overlay();
+                return shown && shown->target == east && !shown->area.empty();
+            }, 6s ) );
+            const auto &shown = *screen.visible_spell_overlay();
+            CHECK( shown.valid );
+            CHECK( shown.variable == ( id == vortex ) );
+            CHECK( shown.wave.empty() == ( id == vortex ) );
+            CHECK( ( std::find( shown.area.begin(), shown.area.end(), east ) != shown.area.end() ) ==
+                   ( id == storm ) );
+            CHECK( std::all_of( shown.wave.begin(), shown.wave.end(), [&]( const tripoint_abs_ms &p ) {
+                return screen.terrain.current_target( { p.x(), p.y() }, screen.terrain.version );
+            } ) );
+            CHECK_FALSE( fp3d_spell_mode::overlay );
+            std::cout << "loopback guest " << id.str() << " area " << shown.area.size()
+                      << " wave " << shown.wave.size() << std::endl;
+        }
+        // Random target selection stays automatic. A guest with no cursor
+        // hit still gets the search area, never a preselected victim.
+        fp3d_spell_mode::entry search;
+        search.id = seeker.str();
+        const auto aim = resolve_spell_aim( screen, search, std::nullopt, 0 );
+        REQUIRE( aim.self );
+        REQUIRE( aim.valid );
+        REQUIRE( wait_for( [&] {
+            client.service();
+            const auto query = screen.preview_request( search.id, center );
+            if( !query.empty() ) {
+                REQUIRE( send_message( key, fp3d_net::kind::inventory, query ) );
+            }
+            const auto *shown = screen.visible_spell_overlay();
+            return shown && shown->target == center && shown->variable && !shown->area.empty();
+        }, 6s ) );
+        const auto &search_area = screen.visible_spell_overlay()->area;
+        CHECK( std::find( search_area.begin(), search_area.end(), center ) == search_area.end() );
+        CHECK_FALSE( fp3d_spell_mode::overlay );
+        std::cout << "loopback guest seeker search " << search_area.size() << std::endl;
         receive( [&] { return screen.hud.held_item_icon.id == "bottle_plastic"; } );
         restore_on_out_of_scope restore_selection( fp3d_spell_mode::selected );
         auto &selected = fp3d_spell_mode::selected;
         selected.emplace();
         selected->id = "flask_shadow_field";
         selected->wand = "flask_shadow_field";
-        const auto east = north + point( 6, 1 );
         const bool flask_received = wait_for( [&] {
             client.service();
             if( !selected ) {
@@ -847,9 +1023,45 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     for( const auto &row : rows ) {
         CHECK( utf8_width( row.text ) <= 12 );
     }
+    auto &panel = screen.inventory;
+    if( magic_room ) {
+        screen.request_inventory( key, 9 );
+        receive( [&] { return panel && screen.menu; } );
+        REQUIRE( panel->page == 9 );
+        draw();
+        REQUIRE( draw().find( "Activate" ) != std::string::npos );
+        REQUIRE( panel->ready.count( raven ) );
+        REQUIRE_FALSE( panel->profile.active.count( deer ) );
+        const auto toggle = [&]( bool enable ) {
+            const auto before = panel->revision;
+            panel->ability( "mutation", raven.str(), 0, enable );
+            // Starting a timed activity dismisses the inventory. Query the
+            // authoritative state again through the same entry as the hotkey.
+            CAPTURE( enable );
+            receive( [&] { return !panel; } );
+            // The short job may complete between HUD packets. Allow the
+            // full native duration and wait out any remaining work.
+            const auto deadline = test_clock::now() + 2500ms;
+            receive( [&] { return test_clock::now() >= deadline && screen.work_id.empty(); } );
+            screen.request_inventory( key, 9 );
+            receive( [&] { return panel && screen.menu; } );
+            REQUIRE( panel->revision > before );
+            INFO( panel->feedback );
+            REQUIRE( panel->profile.active.at( raven ) == enable );
+            REQUIRE_FALSE( panel->profile.active.count( deer ) );
+            REQUIRE( panel->ready.count( raven ) );
+            draw();
+        };
+        toggle( true );
+        REQUIRE( draw().find( "Deactivate" ) != std::string::npos );
+        toggle( false );
+        REQUIRE( draw().find( "Activate" ) != std::string::npos );
+        screen.menu.reset();
+        screen.inventory.reset();
+        std::cout << "loopback guest completed both form transitions" << std::endl;
+    }
     client.open_guest_page( ACTION_AUTOPICKUP );
     receive( [&] { return screen.inventory && screen.menu; } );
-    auto &panel = screen.inventory;
     REQUIRE( panel->room_mods == mods );
     REQUIRE( panel->page == 7 );
     REQUIRE( panel->focus_setting == ACTION_AUTOPICKUP );
@@ -912,52 +1124,96 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         draw();
         client.service();
     };
+    const auto click_status = [&]( const std::string &caption ) {
+        REQUIRE( screen.menu );
+        draw();
+        const auto contents = draw();
+        CAPTURE( contents );
+        REQUIRE( contents.find( caption ) != std::string::npos );
+        REQUIRE( contents.find( "Devices" ) != std::string::npos );
+        ImGuiWindow *status = nullptr;
+        for( auto *candidate : GImGui->Windows ) {
+            if( candidate->Active && std::string( candidate->Name ).find( "Vehicle Status##" ) == 0 ) {
+                status = candidate;
+                break;
+            }
+        }
+        REQUIRE( status );
+        // Drive and Devices share the row immediately above Close.
+        ImGui::GetIO().AddMousePosEvent( status->DC.CursorStartPos.x + 16,
+                                         status->DC.CursorPosPrevLine.y - status->CalcFontSize() * .5f -
+                                         ImGui::GetStyle().ItemSpacing.y );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, true );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, false );
+        draw();
+        client.service();
+        REQUIRE_FALSE( screen.device_menu );
+        REQUIRE_FALSE( screen.menu );
+    };
     const auto operate = [&]( const std::string &caption ) {
         panel->page = 7;
         panel->more_section = 2;
         panel->activity_choice = panel_action::controls;
         client.service();
         REQUIRE( screen.device_menu );
-        click_first( caption );
-        REQUIRE_FALSE( screen.device_menu );
+        click_status( caption );
         REQUIRE_FALSE( screen.inventory );
     };
     auto dash = screen.dashboard.revision;
-    operate( "Take control" );
+    operate( "Drive" );
     receive( [&] { return screen.dashboard.revision > dash; } );
     CHECK_FALSE( screen.dashboard.controls );
     REQUIRE( send_message( key, fp3d_net::kind::chat, "release-station" ) );
     std::this_thread::sleep_for( 320ms );
     client.open_guest_page( ACTION_AUTOPICKUP );
     receive( [&] { return screen.inventory && screen.menu; } );
-    operate( "Take control" );
+    operate( "Drive" );
     receive( [&] { return screen.dashboard.controls && table() == screen.terrain.cells.end(); } );
     CHECK( screen.dashboard.vehicle_id == chassis );
     std::this_thread::sleep_for( 320ms );
     client.open_guest_page( ACTION_AUTOPICKUP );
     receive( [&] { return screen.inventory && screen.menu; } );
     CHECK( panel->driver_vehicle == chassis );
-    operate( "Let go of controls" );
+    operate( "Stop driving" );
     receive( [&] { return !screen.dashboard.controls && table() != screen.terrain.cells.end(); } );
     CHECK( screen.dashboard.vehicle_id == chassis );
     CHECK( screen.players.front().flags & peer_pose::passenger );
     CHECK( table()->first == site );
     // A seated right-click must use the same station as the action list, even when parked.
-    const auto seat_control = [&]( const std::string &caption ) {
+    const auto seat_control = [&]( const std::string &caption, bool wheel ) {
         std::this_thread::sleep_for( 320ms );
         const auto seat = std::find_if( screen.terrain.cells.begin(), screen.terrain.cells.end(),
         [&]( const auto &cell ) { return cell.second.controls == chassis; } );
         REQUIRE( seat != screen.terrain.cells.end() );
         screen.target = peer_view::action_target{ seat->first.first, seat->first.second, 450, 340,
-                        0, 0, screen.terrain.version, false, chassis, false };
+                        0, 0, screen.terrain.version, false, chassis, false, wheel };
         client.service();
-        click_first( caption );
+        if( wheel ) {
+            REQUIRE( screen.menu );
+            // First sector is straight up from the 1280x720 test viewport centre.
+            ImGui::GetIO().AddMousePosEvent( 640, 220 );
+            draw();
+            ImGui::GetIO().AddMouseButtonEvent( 0, true );
+            draw();
+            ImGui::GetIO().AddMouseButtonEvent( 0, false );
+            draw();
+            client.service();
+        } else {
+            click_first( "Vehicle controls" );
+        }
         REQUIRE_FALSE( screen.target );
+        REQUIRE( screen.device_menu );
+        click_status( caption );
     };
-    seat_control( "Take control" );
-    receive( [&] { return screen.dashboard.controls && table() == screen.terrain.cells.end(); } );
-    seat_control( "Let go of controls" );
-    receive( [&] { return !screen.dashboard.controls && table() != screen.terrain.cells.end(); } );
+    for( bool wheel : { false, true } ) {
+        CAPTURE( wheel );
+        seat_control( "Drive", wheel );
+        receive( [&] { return screen.dashboard.controls && table() == screen.terrain.cells.end(); } );
+        seat_control( "Stop driving", wheel );
+        receive( [&] { return !screen.dashboard.controls && table() != screen.terrain.cells.end(); } );
+    }
     REQUIRE( screen.dashboard.vehicle_id == chassis );
     CHECK( screen.players.front().flags & peer_pose::passenger );
     std::this_thread::sleep_for( 160ms );
@@ -969,8 +1225,30 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     receive( [&] { return panel && panel->bench; } );
     CHECK( panel->page == 2 );
     CHECK_FALSE( panel->bench->portable );
+    screen.menu.reset();
+    screen.inventory.reset();
+    REQUIRE( send_message( key, fp3d_net::kind::chat, "begin-work-speed" ) );
+    receive( [&] { return screen.work && screen.work->speed_offer; } );
+    CHECK_FALSE( screen.work->accelerated );
+    REQUIRE( send_message( key, fp3d_net::kind::interact,
+                           R"({"sequence":)" + std::to_string( ++screen.action_sequence ) +
+                           R"(,"work_speed":)" + std::to_string( screen.work->speed_offer ) + "}" ) );
+    receive( [&] { return screen.work && screen.work->accelerated; } );
+    receive( [&] { return screen.work && !screen.work->speed_offer; } );
+    CHECK_FALSE( screen.work->accelerated );
+    CHECK( screen.work_id == "ACT_WAIT" );
+    std::cout << "loopback guest started acceleration and returned to normal mid-job" << std::endl;
     REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-room-menu" ) );
     REQUIRE( wait_for( [] { return view().error == issue::closed; }, 10s ) );
+}
+
+TEST_CASE( "window_title_distinguishes_menu_and_single_player", "[window_status]" )
+{
+    std::string title = "CDDA";
+    fp3d_ui::append_play_status( title, false, false );
+    CHECK( title == "CDDA" );
+    fp3d_ui::append_play_status( title, true, false );
+    CHECK( title == std::string( "CDDA" ) + fp3d_ui::text( " | Single player", " | 单人游戏中" ) );
 }
 
 // Opt-in integration test. Start host, removed and observer with distinct
@@ -983,6 +1261,12 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
     REQUIRE( std::getenv( "CDDA_CHAT_TEST_ROLE" ) );
     REQUIRE( std::getenv( "CDDA_CHAT_TEST_PORT" ) );
     const std::string role = std::getenv( "CDDA_CHAT_TEST_ROLE" );
+    const auto check_title = [&]( int count ) {
+        std::string title = "CDDA";
+        fp3d_ui::append_play_status( title, role == "host", role != "host" );
+        CHECK( title == std::string( "CDDA" ) + fp3d_ui::text( " | Multiplayer ", " | 正在多人游戏中 " ) +
+               std::to_string( count ) + "/" + std::to_string( fp3d_net::max_members ) );
+    };
     const std::string port = std::getenv( "CDDA_CHAT_TEST_PORT" );
     const auto folder = PATH_INFO::user_dir_path().get_unrelative_path();
     select_method( method::ip );
@@ -1019,6 +1303,7 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         server.initialize( sim.snapshot( realtime::player_id{ 1 }, {} ) );
         REQUIRE( server.initialized() );
         REQUIRE( wait_for( [] { return view().members.size() == 3; } ) );
+        check_title( 3 );
         REQUIRE_FALSE( fp3d_lan::kick( view().members.front().connection_id ) );
         // Both guests must have observed the full roster before we remove one.
         // A slow observer could otherwise process both updates in a single tick.
@@ -1058,6 +1343,7 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         enter_room_chat( "/kick removed" );
         server.checkpoint_changes( false );
         REQUIRE( view().members.size() == 2 );
+        check_title( 2 );
         CHECK( view().members.back().connection_id == key );
         REQUIRE( wait_for( [&]() {
             const auto packet = receive_message( key );
@@ -1068,6 +1354,7 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         fp3d_multiplayer::join( ( role == "observer" ? "localhost:" : "127.0.0.1:" ) + port, role );
         REQUIRE( wait_for( [] { return view().members.size() == 3; } ) );
         const auto key = view().members.front().connection_id;
+        check_title( 3 );
         CHECK_FALSE( fp3d_lan::kick( key ) );
         REQUIRE( send_message( key, fp3d_net::kind::chat, "ready" ) );
         if( role == "removed" ) {
@@ -1075,6 +1362,7 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
             CHECK( view().members.empty() );
         } else {
             REQUIRE( wait_for( [] { return view().members.size() == 2; } ) );
+            check_title( 2 );
             CHECK( view().members.back().self );
             REQUIRE( send_message( key, fp3d_net::kind::chat, "still here" ) );
             REQUIRE( wait_for( [] { return view().error == issue::closed; } ) );

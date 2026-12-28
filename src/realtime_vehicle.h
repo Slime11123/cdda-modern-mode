@@ -133,6 +133,8 @@ int next_cabin_seat( const map &here, vehicle &veh, const Character &who,
                      const std::vector<std::pair<int, int>> &priorities, int current_priority );
 bool cabin_stride( vehicle &veh, const Character &who, double dx, double dy );
 void walk_in_vehicle( map &here, vehicle &veh, Character &you, double dx, double dy );
+// Approach an angled, open entrance in chassis space, preserving the walking stride.
+bool walk_into_angled_door( map &here, avatar &you, double dx, double dy );
 // Shared eligibility after resolving the control mount. Boarding and taking
 // control still happen only in the simulation.
 bool can_take_vehicle_controls( const avatar &you, map &here, const vehicle &veh );

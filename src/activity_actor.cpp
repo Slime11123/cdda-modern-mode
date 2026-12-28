@@ -11601,9 +11601,17 @@ bool longsalvage_activity_actor::valid_realtime( player_activity &act, const Cha
     }
     const auto *method = realtime_salvage_tool( act, who );
     const auto &target = act.targets.back();
-    return method && target && target.where() == item_location::type::map &&
-           target.pos_abs() == act.placement && target->typeId().str() == act.get_str_value( 1 ) &&
-           method->valid_to_cut_up( nullptr, *target );
+    if( !method || !target || target->typeId().str() != act.get_str_value( 1 ) ||
+        !method->valid_to_cut_up( nullptr, *target ) ) {
+        return false;
+    }
+    if( act.get_str_value( 2 ) == "selected_clothing" ) {
+        return act.targets.size() == 2 && act.targets.front() != target && target->is_armor() &&
+               !target->ethereal && !target->active && !target->is_favorite &&
+               !target->has_var( "activity_var" ) && !who.is_worn( *target ) &&
+               !who.is_wielding( *target ) && realtime_transfer_reachable( target, who );
+    }
+    return target.where() == item_location::type::map && target.pos_abs() == act.placement;
 }
 
 static bool prepare_realtime_salvage( player_activity &act, const Character &who )
@@ -11611,7 +11619,11 @@ static bool prepare_realtime_salvage( player_activity &act, const Character &who
     if( act.targets.size() < 2 || !act.targets.back() ) {
         return false;
     }
+    const bool single = act.get_str_value( 0 ) == "selected_clothing";
     act.str_values = { "realtime_salvage", act.targets.back()->typeId().str() };
+    if( single ) {
+        act.str_values.push_back( "selected_clothing" );
+    }
     if( !longsalvage_activity_actor::valid_realtime( act, who ) ) {
         return false;
     }
@@ -11624,6 +11636,13 @@ void longsalvage_activity_actor::start( player_activity &act, Character &who )
 {
     if( who.is_avatar() && get_creature_tracker().continuous_projection() ) {
         act.placement = who.pos_abs();
+        if( act.get_str_value( 0 ) == "selected_clothing" ) {
+            initial_tool = item_location();
+            if( !prepare_realtime_salvage( act, who ) ) {
+                act.set_to_null();
+            }
+            return;
+        }
         act.targets = { initial_tool ? initial_tool : item_location( who, &who.i_at( index ) ) };
         initial_tool = item_location();
         if( const auto *method = realtime_salvage_tool( act, who ) ) {

@@ -2197,6 +2197,52 @@ void iexamine::rubble( Character &you, const tripoint_bub_ms &examp )
 /**
  * Prompt climbing over fence. Calculates move cost, applies it to player and moves them.
  */
+static int obstacle_move_cost( const Character &you, const tripoint_bub_ms &examp, const avatar *guest )
+{
+    map &here = get_map();
+    int move_cost = 400;
+    // TODO: Remove hardcoded trait checks when new arthropod bits happen
+    if( here.has_flag( ter_furn_flag::TFLAG_CLIMB_SIMPLE, examp ) ) {
+
+        if( you.has_proficiency( proficiency_prof_parkour ) ) {
+            add_msg( _( "You vault over the obstacle with ease." ) );
+            move_cost = 100; // Not tall enough to warrant spider-climbing, so only relevant trait.
+        } else {
+            add_msg( _( "You vault over the obstacle." ) );
+            move_cost = 300; // Most common move cost for barricades pre-change.
+        }
+    } else if( you.has_trait( trait_ARACHNID_ARMS_OK ) &&
+               !you.wearing_fitting_on( bodypart_id( "torso" ) ) ) {
+        add_msg( _( "Climbing this obstacle is trivial for one such as you." ) );
+        move_cost = 75; // Yes, faster than walking.  6-8 limbs are impressive.
+    } else if( you.has_trait( trait_INSECT_ARMS_OK ) &&
+               !you.wearing_fitting_on( bodypart_id( "torso" ) ) ) {
+        add_msg( _( "You quickly scale the fence." ) );
+        move_cost = 90;
+    } else if( you.has_proficiency( proficiency_prof_parkour ) ) {
+        add_msg( _( "This obstacle is no match for your freerunning abilities." ) );
+        move_cost = 100;
+    } else {
+        move_cost = you.has_trait( trait_BADKNEES ) ? 800 : 400;
+        if( guest ) {
+            const float risk = realtime::climb_slip_chance( *guest, climbing_aid_furn_CLIMBABLE, true );
+            if( x_in_y( risk, 100 ) ) {
+                add_msg( m_bad, _( "You slip while climbing and fall down." ) );
+                return -move_cost;
+            }
+        } else if( g->slip_down( game::climb_maneuver::over_obstacle, climbing_aid_furn_CLIMBABLE ) ) {
+            return -move_cost;
+        }
+    }
+    return std::max( 1, static_cast<int>( move_cost /
+                      std::max( .01f, static_cast<float>( you.get_modifier( character_modifier_obstacle_climb_mod ) ) ) ) );
+}
+
+int realtime::obstacle_cost( const avatar &you, const tripoint_bub_ms &examp )
+{
+    return obstacle_move_cost( you, examp, &you );
+}
+
 void iexamine::chainfence( Character &you, const tripoint_bub_ms &examp )
 {
     // If player is grabbed, trapped, or somehow otherwise movement-impeded, first try to break free
@@ -2231,45 +2277,12 @@ void iexamine::chainfence( Character &you, const tripoint_bub_ms &examp )
     }
 
     map &here = get_map();
-    int move_cost = 400;
-    // TODO: Remove hardcoded trait checks when new arthropod bits happen
-    if( here.has_flag( ter_furn_flag::TFLAG_CLIMB_SIMPLE, examp ) ) {
-
-        if( you.has_proficiency( proficiency_prof_parkour ) ) {
-            add_msg( _( "You vault over the obstacle with ease." ) );
-            move_cost = 100; // Not tall enough to warrant spider-climbing, so only relevant trait.
-        } else {
-            add_msg( _( "You vault over the obstacle." ) );
-            move_cost = 300; // Most common move cost for barricades pre-change.
-        }
-    } else if( you.has_trait( trait_ARACHNID_ARMS_OK ) &&
-               !you.wearing_fitting_on( bodypart_id( "torso" ) ) ) {
-        add_msg( _( "Climbing this obstacle is trivial for one such as you." ) );
-        move_cost = 75; // Yes, faster than walking.  6-8 limbs are impressive.
-    } else if( you.has_trait( trait_INSECT_ARMS_OK ) &&
-               !you.wearing_fitting_on( bodypart_id( "torso" ) ) ) {
-        add_msg( _( "You quickly scale the fence." ) );
-        move_cost = 90;
-    } else if( you.has_proficiency( proficiency_prof_parkour ) ) {
-        add_msg( _( "This obstacle is no match for your freerunning abilities." ) );
-        move_cost = 100;
-    } else {
-        move_cost = you.has_trait( trait_BADKNEES ) ? 800 : 400;
-        if( g->slip_down( game::climb_maneuver::over_obstacle, climbing_aid_furn_CLIMBABLE ) ) {
-            you.mod_moves( -move_cost );
-            return;
-        }
+    const int cost = obstacle_move_cost( you, examp, nullptr );
+    you.mod_moves( -std::abs( cost ) );
+    if( cost < 0 ) {
+        return;
     }
-    Character &player_character = get_player_character();
-    sfx::play_variant_sound( "plmove", "clear_obstacle",
-                             sfx::get_heard_volume( player_character.pos_bub() ) );
-    add_msg_debug( debugmode::DF_IEXAMINE,
-                   "Move cost to vault: %d, limb score modifier %.1f", move_cost,
-                   you.get_modifier( character_modifier_obstacle_climb_mod ) );
-    move_cost /= you.get_modifier( character_modifier_obstacle_climb_mod );
-    add_msg_debug( debugmode::DF_IEXAMINE,
-                   "Final move cost %d", move_cost );
-    you.mod_moves( -move_cost );
+    sfx::play_variant_sound( "plmove", "clear_obstacle", sfx::get_heard_volume( you.pos_bub() ) );
     if( you.in_vehicle ) {
         here.unboard_passenger( you, you.pos_bub() );
     }
@@ -5690,7 +5703,11 @@ void iexamine::shrub_wildveggies( Character &you, const tripoint_bub_ms &examp )
 
 void trap::examine( const tripoint_bub_ms &examp ) const
 {
-    avatar &player_character = get_avatar();
+    examine( get_avatar(), examp, false );
+}
+
+void trap::examine( avatar &player_character, const tripoint_bub_ms &examp, bool confirmed ) const
+{
     map &here = get_map();
 
     // If the player can't see the trap, they can't interact with it.
@@ -5712,7 +5729,7 @@ void trap::examine( const tripoint_bub_ms &examp ) const
     if( easy_take_down() || ( id == tr_telepad &&
                               player_character.worn_with_flag(
                                   flag_DIMENSIONAL_ANCHOR ) ) ) { // Separated so saying no doesn't trigger the other query.
-        if( !query_yn( _( "There is a %s there.  Take down?" ), name() ) ) {
+        if( !confirmed && !query_yn( _( "There is a %s there.  Take down?" ), name() ) ) {
             return;
         }
         add_msg( _( "The %s is taken down." ), name() );
@@ -5720,7 +5737,7 @@ void trap::examine( const tripoint_bub_ms &examp ) const
         return;
     }
 
-    if( query_yn( _( "There is a %s there.  Disarm?" ), name() ) ) {
+    if( confirmed || query_yn( _( "There is a %s there.  Disarm?" ), name() ) ) {
         const float traps_skill_level = player_character.get_skill_level( skill_traps );
         const float traps_knowledge_level = player_character.get_knowledge_level( skill_traps );
         const float weighted_stat_average = ( 2.0f * player_character.per_cur + 3.0f *

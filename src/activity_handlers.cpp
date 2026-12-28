@@ -8,6 +8,7 @@
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
 #include "realtime_spell_choice.h"
+#include "realtime_spell_picker.h"
 #include "catacharset.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_targeted_bionic.h"
@@ -4650,6 +4651,55 @@ bool realtime::start_wand_cast( Character &who, const std::string &type, const s
     return start_spell_cast( who, std::move( job ) );
 }
 
+namespace
+{
+bool trackable_monster( Character &who, const monster &target )
+{
+    return !target.is_dead_state() && !target.is_hallucination() && target.posz() == who.posz() &&
+           get_map().inbounds( target.pos_abs() ) &&
+           get_creature_tracker().creature_at( target.pos_abs() ) == &target &&
+           who.sees( get_map(), target );
+}
+} // namespace
+
+monster *realtime::visible_spell_monster( Character &who, std::uint64_t id )
+{
+    for( const auto &mon : get_creature_tracker().get_monsters_list() ) {
+        if( id && mon->realtime_entity_id() == id && trackable_monster( who, *mon ) ) {
+            return mon.get();
+        }
+    }
+    return nullptr;
+}
+
+bool realtime::bind_spell_monster( Character &who, std::uint64_t id )
+{
+    auto &job = who.activity;
+    if( job.coords.size() == 1 && id ) {
+        const auto mon = get_creature_tracker().find( job.coords.front() );
+        if( mon && mon->realtime_entity_id() == id && trackable_monster( who, *mon ) ) {
+            job.monsters.emplace_back( mon );
+            return true;
+        }
+    }
+    who.cancel_activity();
+    return false;
+}
+
+bool realtime::follow_spell_monster( Character &who )
+{
+    auto &job = who.activity;
+    if( job.monsters.empty() ) {
+        return true;
+    }
+    const auto mon = job.monsters.front().lock();
+    if( !mon || job.coords.size() != 1 || !trackable_monster( who, *mon ) ) {
+        return false;
+    }
+    job.coords.front() = mon->pos_abs();
+    return true;
+}
+
 bool realtime::valid_spell_cast( Character &who, const player_activity &job )
 {
     if( !who.is_avatar() || who.is_dead_state() || who.in_sleep_state() ||
@@ -5325,15 +5375,23 @@ struct peer_payment {
 };
 } // namespace
 
-static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid );
+static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid,
+                                realtime::spell_choice *choice, const realtime::spell_picker &pick );
 
-static bool finish_live_cast( Character &who, const peer_payment *paid )
+namespace
+{
+std::vector<int> local_spell_menu( Character &who, const realtime::spell_group &group,
+                                  const std::string &title );
+} // namespace
+
+static bool finish_live_cast( Character &who, const peer_payment *paid,
+                              const realtime::spell_picker &pick = local_spell_menu )
 {
     using namespace realtime;
     if( !spell_cast_ready( who.activity ) || !get_creature_tracker().continuous_projection() ) {
         return false;
     }
-    if( !valid_spell_cast( who, who.activity ) || modal_input_interrupted() ) {
+    if( !follow_spell_monster( who ) || !valid_spell_cast( who, who.activity ) || modal_input_interrupted() ) {
         who.cancel_activity();
         return false;
     }
@@ -5382,7 +5440,7 @@ static bool finish_live_cast( Character &who, const peer_payment *paid )
                 current_spell_choice = previous;
             }
         } reset{ std::exchange( current_spell_choice, &choice ) };
-        resolve_spell_cast( &job, &who, paid );
+        resolve_spell_cast( &job, &who, paid, &choice, pick );
     }
     // This detached activity bypasses player_activity::do_turn. A failed roll
     // is a completed attempt, while backing out of a picker is a cancellation.
@@ -5392,6 +5450,13 @@ static bool finish_live_cast( Character &who, const peer_payment *paid )
     }
     job.canceled( who );
     return false;
+}
+
+void realtime::finish_local_spell_cast( Character &who, const spell_picker &pick )
+{
+    if( &who == &get_avatar() && pick && live_menu_active() ) {
+        finish_live_cast( who, nullptr, pick );
+    }
 }
 
 void realtime::finish_spell_cast( Character &who )
@@ -5459,7 +5524,7 @@ struct cast_payment {
     int failure_cost = 0;
 
     bool prepare( Character &who, const spell &casting, bool pay_energy, const peer_payment *paid ) {
-        if( pay_energy && casting.energy_source() == magic_energy_type::hp ) {
+        if( !part && pay_energy && casting.energy_source() == magic_energy_type::hp ) {
             energy = casting.energy_cost( who );
             part = paid ? paid->part : realtime::choose_blood_source( who, energy );
             if( !part ) {
@@ -5550,6 +5615,291 @@ struct cast_payment {
 };
 } // namespace
 
+namespace
+{
+realtime::spell_group blood_options( Character &who, const spell &sp )
+{
+    using namespace realtime;
+    const int cost = sp.energy_cost( who );
+    const int failure = static_cast<int>( cost * sp.get_failure_cost_percent( who ) );
+    spell_group parts{ "hp", {} };
+    for( const auto &bp : who.get_all_body_parts( get_body_part_flags::only_main ) ) {
+        const int current = who.get_part_hp_cur( bp );
+        if( cost >= 0 && failure >= 0 && current > std::max( cost, failure ) ) {
+            parts.options.push_back( { bp.id().str(), cost, failure, current, 0, {} } );
+        }
+    }
+    return parts;
+}
+
+std::optional<realtime::spell_group> script_options( Character &who, const player_activity &job,
+        bool remote )
+{
+    using namespace realtime;
+    const auto &name = job.name;
+    static const std::map<std::string, std::string> item_choices = {
+        { "animist_slow_food_rotting_spell", "EOC_ANIMIST_SLOW_FOOD_ROTTING_SPELL_ITEM" },
+        { "earthshaper_repair_metal_stone", "EOC_EARTHSHAPER_REPAIR_METAL_STONE_ITEM" },
+        { "kelvinist_heat_food", "EOC_KELVINIST_HEAT_FOOD_SPELL_ITEM" },
+        { "magus_diamond_imbuement", "EOC_MAGUS_DIAMOND_IMBUEMENT_ITEM" },
+        { "technomancer_create_ups_connection", "EOC_TECHNOMANCER_POWER_LINKAGE_ITEM" }
+    };
+    const auto filter = item_choices.find( name );
+    if( filter != item_choices.end() ) {
+        spell_group group{ name == "animist_slow_food_rotting_spell" ? "food" : "subject", {} };
+        const auto items = spell_item_options( who, filter->second );
+        // The rot ward consumes edible herbs. Reserve the mandatory carried
+        // ingredients first, so the picker cannot offer the very same units.
+        std::map<itype_id, int> reserved;
+        if( group.kind == "food" ) {
+            const spell casting{ spell_id( name ) };
+            for( const auto &options : casting.components().get_components() ) {
+                if( options.size() == 1 && spell_material( who, options.front() ).use_from == usage_from::player ) {
+                    reserved[options.front().type] += std::abs( options.front().count );
+                }
+            }
+        }
+        for( const auto &loc : items ) {
+            const auto needed = reserved.find( loc->typeId() );
+            if( needed != reserved.end() && needed->second > 0 ) {
+                needed->second -= loc->count();
+                continue;
+            }
+            if( remote && group.options.size() == spell_picker_limit ) {
+                break;
+            }
+            group.options.push_back( { utf8_truncate( remove_color_tags( loc->tname() ), 36 ),
+                                       0, 0, 0, 0, { loc } } );
+        }
+        return group;
+    } else if( name == "eshaper_spawn_tools" || name == "druid_summon_brambles" ||
+               name == "mag_open_beetle_ball_large" ) {
+        spell_group group{ "branch", {} };
+        const std::vector<std::string> choices = name == "eshaper_spawn_tools" ?
+                std::vector<std::string>{ "eshaper_spawn_hammer", "eshaper_spawn_pickaxe", "eshaper_spawn_axe",
+                                         "eshaper_spawn_knife", "eshaper_spawn_shovel" } :
+                name == "druid_summon_brambles" ?
+                std::vector<std::string>{ "druid_summon_brambles_arc", "druid_summon_brambles_line" } :
+                std::vector<std::string>{ "EOC_CALL_STAG_BEETLE", "EOC_CALL_FORAGING_BEETLES" };
+        for( size_t i = 0; i < choices.size(); ++i ) {
+            if( name == "mag_open_beetle_ball_large" ) {
+                group.options.push_back( { choices[i] == "EOC_CALL_STAG_BEETLE" ?
+                                           fp3d_ui::text( "Call stag beetle for riding", "召唤骑乘甲虫" ) :
+                                           fp3d_ui::text( "Call beetles for foraging", "召唤觅食甲虫" ),
+                                           0, 0, 0, i, {} } );
+                continue;
+            }
+            const spell child{ spell_id( choices[i] ) };
+            if( name == "druid_summon_brambles" && ( remote || !job.coord_set.empty() ) ) {
+                if( job.coord_set.size() != 1 ) {
+                    return group;
+                }
+                const auto tile = get_map().get_bub( *job.coord_set.begin() );
+                if( !child.is_target_in_range( who, tile ) || !child.is_valid_target( who, tile ) ||
+                    !peer_spell_area_valid( who, child, tile ) ) {
+                    continue;
+                }
+            }
+            group.options.push_back( { child.name(), 0, 0, 0, i, {} } );
+        }
+        return group;
+    } else if( name == "druid_disinfectant" ) {
+        spell_group group{ "wound", {} };
+        const auto *method = item::find_type( itype_id( "item_druid_disinfectant" ) )->get_use( "heal" );
+        const auto *heal = method ? dynamic_cast<const heal_actor *>( method->get_actor_ptr() ) : nullptr;
+        for( const auto &part : who.get_all_body_parts( get_body_part_flags::only_main ) ) {
+            if( heal && heal->can_treat_self( who, part ) ) {
+                group.options.push_back( { part.id().str(), 0, 0, who.get_part_hp_cur( part ), 0, {} } );
+            }
+        }
+        return group;
+    } else if( name == "translocate_self" ) {
+        spell_group group{ "gate", {} };
+        for( const auto &gate : known_spell_gates( who.as_avatar()->translocators ) ) {
+            const auto &p = gate.position;
+            group.options.push_back( { utf8_truncate( remove_color_tags( gate.name ), 24 ) + " " +
+                                       p.to_string(), p.x(), p.y(), p.z(), 0, {} } );
+        }
+        return group;
+    }
+    return std::nullopt;
+}
+
+bool same_spell_option( const realtime::spell_group &group, const realtime::spell_option &row,
+                        const realtime::spell_option &fresh )
+{
+    return fresh.id == row.id && fresh.count == row.count && fresh.detail == row.detail &&
+           ( group.kind != "gate" || fresh.hp == row.hp ) &&
+           fresh.alternative == row.alternative && fresh.sources == row.sources &&
+           fresh.ups == row.ups && fresh.bionic == row.bionic &&
+           fresh.ups_from_bionics == row.ups_from_bionics && fresh.circuits == row.circuits;
+}
+
+bool bind_script_option( realtime::spell_choice &decision, Character &who,
+                         const realtime::spell_group &group, const realtime::spell_option &row )
+{
+    using namespace realtime;
+    if( group.kind == "subject" || group.kind == "food" ) {
+        if( row.sources.size() != 1 || !row.sources.front() ) {
+            return false;
+        }
+        decision.items.push_back( row.sources.front() );
+    } else if( group.kind == "branch" ) {
+        decision.branch = static_cast<int>( row.alternative );
+    } else if( group.kind == "wound" ) {
+        decision.part = row.id;
+    } else if( group.kind == "gate" ) {
+        const tripoint_abs_omt omt( row.count, row.detail, row.hp );
+        decision.tile = spell_gate_tile( omt );
+        if( !decision.tile || *decision.tile == who.pos_abs() ||
+            get_creature_tracker().creature_at( *decision.tile ) ) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Local casts use the native inventory selectors, retaining item identity
+// even for identically named items. Only the owner sees these dialogs.
+std::vector<int> local_spell_menu( Character &who, const realtime::spell_group &group,
+                                  const std::string &title )
+{
+    std::vector<int> rows;
+    if( group.kind == "food" || group.kind == "subject" ) {
+        const auto index_of = [&]( const item_location &loc ) {
+            return std::find_if( group.options.begin(), group.options.end(), [&]( const auto &row ) {
+                return loc && row.sources.size() == 1 && row.sources.front() == loc;
+            } );
+        };
+        const item_location_filter filter = [&]( const item_location &loc ) {
+            return index_of( loc ) != group.options.end();
+        };
+        if( group.kind == "food" ) {
+            const auto selected = game_menus::inv::titled_multi_filter_menu( filter, who, title );
+            for( const auto &entry : selected ) {
+                const auto it = index_of( entry.first );
+                if( it == group.options.end() ) {
+                    return {};
+                }
+                rows.push_back( static_cast<int>( it - group.options.begin() ) + 1 );
+            }
+            std::sort( rows.begin(), rows.end() );
+        } else {
+            const auto it = index_of( game_menus::inv::titled_filter_menu( filter, who, title ) );
+            if( it != group.options.end() ) {
+                rows.push_back( static_cast<int>( it - group.options.begin() ) + 1 );
+            }
+        }
+        return rows;
+    }
+    if( group.kind == "hp" ) {
+        const auto part = realtime::choose_blood_source( who, group.options.front().count );
+        for( size_t i = 0; part && i < group.options.size(); ++i ) {
+            if( part->id().str() == group.options[i].id ) {
+                return { static_cast<int>( i ) + 1 };
+            }
+        }
+        return {};
+    }
+    uilist menu;
+    menu.text = title;
+    for( size_t i = 0; i < group.options.size(); ++i ) {
+        const auto &row = group.options[i];
+        const auto label = group.kind == "wound" ?
+                           body_part_hp_bar_ui_text( bodypart_str_id( row.id ).id() ) +
+                           "  " + std::to_string( row.hp ) + " HP" : row.id;
+        menu.addentry( static_cast<int>( i ) + 1, true, MENU_AUTOASSIGN, label );
+    }
+    menu.query();
+    return menu.ret > 0 ? std::vector<int>{ menu.ret } : std::vector<int>{};
+}
+
+// Take a snapshot before yielding to the UI. After the last material picker,
+// recheck the selected entries against the live world, never by row number.
+struct local_spell_selection {
+    std::optional<realtime::spell_group> offered;
+    std::vector<int> answers;
+
+    bool select( Character &who, player_activity &job, const spell &sp,
+                 const realtime::spell_picker &pick, cast_payment &payment ) {
+        if( sp.get_src().str() != "magiclysm" ) {
+            return true;
+        }
+        if( job.values[2] && sp.energy_source() == magic_energy_type::hp ) {
+            offered = blood_options( who, sp );
+        } else {
+            offered = script_options( who, job, false );
+        }
+        if( !offered ) {
+            return true;
+        }
+        if( offered->options.empty() ) {
+            who.add_msg_if_player( m_info, "%s", fp3d_ui::text(
+                                       "No eligible target for this spell.", "没有可用的施法目标。" ) );
+            return false;
+        }
+        if( !realtime::live_menu_active() ) {
+            return false;
+        }
+        answers = pick( who, *offered, sp.name() );
+        if( realtime::modal_input_interrupted() || answers.empty() ||
+            ( offered->kind != "food" && answers.size() != 1 ) ) {
+            return false;
+        }
+        int previous = 0;
+        for( const int row : answers ) {
+            if( row <= previous || static_cast<size_t>( row ) > offered->options.size() ) {
+                return false;
+            }
+            previous = row;
+        }
+        const auto &row = offered->options[answers.front() - 1];
+        if( job.name == "druid_summon_brambles" && job.coord_set.empty() ) {
+            // The native cast/recast action has no mouse tile. Ask for the
+            // selected shape's target before committing the parent spell.
+            spell child( spell_id( row.alternative == 0 ? "druid_summon_brambles_arc" :
+                                   "druid_summon_brambles_line" ) );
+            const auto tile = child.select_target( &who );
+            if( !tile || realtime::modal_input_interrupted() || !get_map().inbounds( *tile ) ) {
+                return false;
+            }
+            job.coord_set.insert( get_map().get_abs( *tile ) );
+        }
+        if( offered->kind == "hp" ) {
+            payment.part = bodypart_str_id( row.id ).id();
+            payment.energy = row.count;
+        }
+        return true;
+    }
+
+    bool bind( Character &who, const player_activity &job, realtime::spell_choice &choice ) const {
+        if( !offered || offered->kind == "hp" ) {
+            return true;
+        }
+        if( job.name == "druid_summon_brambles" && job.coord_set.size() == 1 ) {
+            choice.tile = *job.coord_set.begin();
+        }
+        const auto now = script_options( who, job, false );
+        if( !now || now->kind != offered->kind ) {
+            return false;
+        }
+        for( const int answer : answers ) {
+            const auto &row = offered->options[answer - 1];
+            const auto match = std::find_if( now->options.begin(), now->options.end(),
+            [&]( const realtime::spell_option &fresh ) {
+                return same_spell_option( *offered, row, fresh );
+            } );
+            if( match == now->options.end() || !bind_script_option( choice, who, *now, *match ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+} // namespace
+
 // Only the owner can see the choices. Retain the actual sources on the
 // server so an identical replacement cannot pay for a stale menu.
 std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Character &who )
@@ -5572,16 +5922,7 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
     offer->owner = who.realtime_entity_id();
     offer->name = job.name;
     if( sp.energy_source() == magic_energy_type::hp ) {
-        const int cost = sp.energy_cost( who );
-        const int failure = static_cast<int>( cost * sp.get_failure_cost_percent( who ) );
-        spell_group parts{ "hp", {} };
-        for( const auto &bp : who.get_all_body_parts( get_body_part_flags::only_main ) ) {
-            const int current = who.get_part_hp_cur( bp );
-            if( cost >= 0 && failure >= 0 && current > std::max( cost, failure ) ) {
-                parts.options.push_back( { bp.id().str(), cost, failure, current, 0, {} } );
-            }
-        }
-        offer->groups.push_back( std::move( parts ) );
+        offer->groups.push_back( blood_options( who, sp ) );
     }
     if( sp.has_components() ) {
         const auto &needs = sp.components();
@@ -5686,72 +6027,8 @@ std::shared_ptr<const realtime::spell_offer> realtime::offer_spell_payment( Char
         append( needs.get_components(), false );
         append( needs.get_tools(), true );
     }
-    const auto &name = job.name;
-    static const std::map<std::string, std::string> item_choices = {
-        { "animist_slow_food_rotting_spell", "EOC_ANIMIST_SLOW_FOOD_ROTTING_SPELL_ITEM" },
-        { "earthshaper_repair_metal_stone", "EOC_EARTHSHAPER_REPAIR_METAL_STONE_ITEM" },
-        { "kelvinist_heat_food", "EOC_KELVINIST_HEAT_FOOD_SPELL_ITEM" },
-        { "magus_diamond_imbuement", "EOC_MAGUS_DIAMOND_IMBUEMENT_ITEM" },
-        { "technomancer_create_ups_connection", "EOC_TECHNOMANCER_POWER_LINKAGE_ITEM" }
-    };
-    const auto filter = item_choices.find( name );
-    if( filter != item_choices.end() ) {
-        spell_group group{ name == "animist_slow_food_rotting_spell" ? "food" : "subject", {} };
-        const auto items = spell_item_options( who, filter->second );
-        for( const auto &loc : items ) {
-            if( group.options.size() == spell_picker_limit ) {
-                break;
-            }
-            group.options.push_back( { utf8_truncate( remove_color_tags( loc->tname() ), 36 ),
-                                       0, 0, 0, 0, { loc } } );
-        }
-        offer->groups.push_back( std::move( group ) );
-    } else if( name == "eshaper_spawn_tools" || name == "druid_summon_brambles" ||
-               name == "mag_open_beetle_ball_large" ) {
-        spell_group group{ "branch", {} };
-        const std::vector<std::string> choices = name == "eshaper_spawn_tools" ?
-                std::vector<std::string>{ "eshaper_spawn_hammer", "eshaper_spawn_pickaxe", "eshaper_spawn_axe",
-                                         "eshaper_spawn_knife", "eshaper_spawn_shovel" } :
-                name == "druid_summon_brambles" ?
-                std::vector<std::string>{ "druid_summon_brambles_arc", "druid_summon_brambles_line" } :
-                std::vector<std::string>{ "EOC_CALL_STAG_BEETLE", "EOC_CALL_FORAGING_BEETLES" };
-        for( size_t i = 0; i < choices.size(); ++i ) {
-            if( name == "mag_open_beetle_ball_large" ) {
-                group.options.push_back( { choices[i] == "EOC_CALL_STAG_BEETLE" ?
-                                           fp3d_ui::text( "Call stag beetle for riding", "召唤骑乘甲虫" ) :
-                                           fp3d_ui::text( "Call beetles for foraging", "召唤觅食甲虫" ),
-                                           0, 0, 0, i, {} } );
-                continue;
-            }
-            const spell child{ spell_id( choices[i] ) };
-            if( name == "druid_summon_brambles" ) {
-                const auto tile = get_map().get_bub( *job.coord_set.begin() );
-                if( !child.is_target_in_range( who, tile ) || !child.is_valid_target( who, tile ) ||
-                    !peer_spell_area_valid( who, child, tile ) ) {
-                    continue;
-                }
-            }
-            group.options.push_back( { child.name(), 0, 0, 0, i, {} } );
-        }
-        offer->groups.push_back( std::move( group ) );
-    } else if( name == "druid_disinfectant" ) {
-        spell_group group{ "wound", {} };
-        const auto *method = item::find_type( itype_id( "item_druid_disinfectant" ) )->get_use( "heal" );
-        const auto *heal = method ? dynamic_cast<const heal_actor *>( method->get_actor_ptr() ) : nullptr;
-        for( const auto &part : who.get_all_body_parts( get_body_part_flags::only_main ) ) {
-            if( heal && heal->can_treat_self( who, part ) ) {
-                group.options.push_back( { part.id().str(), 0, 0, who.get_part_hp_cur( part ), 0, {} } );
-            }
-        }
-        offer->groups.push_back( std::move( group ) );
-    } else if( name == "translocate_self" ) {
-        spell_group group{ "gate", {} };
-        for( const auto &gate : known_spell_gates( who.as_avatar()->translocators ) ) {
-            const auto &p = gate.position;
-            group.options.push_back( { utf8_truncate( remove_color_tags( gate.name ), 24 ) + " " +
-                                       p.to_string(), p.x(), p.y(), p.z(), 0, {} } );
-        }
-        offer->groups.push_back( std::move( group ) );
+    if( auto group = script_options( who, job, true ) ) {
+        offer->groups.push_back( std::move( *group ) );
     }
     size_t total = 0;
     for( const auto &group : offer->groups ) {
@@ -5820,29 +6097,14 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
         const auto &current = now->groups[index];
         const auto match = std::find_if( current.options.begin(), current.options.end(),
         [&]( const spell_option &fresh ) {
-            return fresh.id == row.id && fresh.count == row.count && fresh.detail == row.detail &&
-                   ( group.kind != "gate" || fresh.hp == row.hp ) &&
-                   fresh.alternative == row.alternative && fresh.sources == row.sources &&
-                   fresh.ups == row.ups && fresh.bionic == row.bionic &&
-                   fresh.ups_from_bionics == row.ups_from_bionics && fresh.circuits == row.circuits;
+            return same_spell_option( group, row, fresh );
         } );
         if( current.kind != group.kind || match == current.options.end() ) {
             return reject( spell_refusal::changed );
         }
-        if( group.kind == "subject" || group.kind == "food" ) {
-            if( match->sources.size() != 1 || !match->sources.front() ) {
-                return reject( spell_refusal::changed );
-            }
-            paid.decision.items.push_back( match->sources.front() );
-        } else if( group.kind == "branch" ) {
-            paid.decision.branch = static_cast<int>( match->alternative );
-        } else if( group.kind == "wound" ) {
-            paid.decision.part = match->id;
-        } else if( group.kind == "gate" ) {
-            const tripoint_abs_omt omt( match->count, match->detail, match->hp );
-            paid.decision.tile = spell_gate_tile( omt );
-            if( !paid.decision.tile || *paid.decision.tile == who.pos_abs() ||
-                get_creature_tracker().creature_at( *paid.decision.tile ) ) {
+        if( group.kind == "subject" || group.kind == "food" || group.kind == "branch" ||
+            group.kind == "wound" || group.kind == "gate" ) {
+            if( !bind_script_option( paid.decision, who, group, *match ) ) {
                 return reject( spell_refusal::changed );
             }
         } else if( group.kind == "hp" ) {
@@ -5881,10 +6143,11 @@ bool realtime::answer_spell_payment( Character &who, const spell_offer &offer,
 
 void activity_handlers::spellcasting_finish( player_activity *act, Character *you )
 {
-    resolve_spell_cast( act, you, nullptr );
+    resolve_spell_cast( act, you, nullptr, nullptr, local_spell_menu );
 }
 
-static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid )
+static void resolve_spell_cast( player_activity *act, Character *you, const peer_payment *paid,
+                                realtime::spell_choice *choice, const realtime::spell_picker &pick )
 {
     const bool live = you->is_avatar() && get_creature_tracker().continuous_projection();
     if( live ) {
@@ -5989,13 +6252,22 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
         const bool bound_guest = remote_target && ( paid || !needs_spell_payment( spell_being_cast ) ) &&
                                  ( room_random || ( act->str_values.size() == 3 &&
                                                     realtime::valid_peer_cast( *you, *act ) ) );
+        local_spell_selection local;
         if( ( occupant && occupant != you && !keep_target && !bound_guest ) ||
+            ( choice && !guest_cast && !paid && needs_spell_payment( spell_being_cast ) &&
+              ( !local.select( *you, *act, spell_being_cast, pick, payment ) ||
+                ( local.offered && !can_finish() ) ) ) ||
             !payment.prepare( *you, spell_being_cast, act->values[2] != 0, paid ) || !can_finish() ||
             get_map().get_abs( *target ) != position ||
             get_creature_tracker().creature_at( *target ) != occupant ||
             ( keep_target && keep_target->is_dead_state() ) ||
             ( room_random && ( you->is_blind() ||
                                !peer_target_valid( *you, spell_being_cast, *target, nullptr, true ) ) ) ) {
+            return;
+        }
+        if( choice && !local.bind( *you, *act, *choice ) ) {
+            you->add_msg_if_player( m_info, "%s", fp3d_ui::text(
+                                        "Spell target changed. Cast canceled.", "施法目标已变化，施法取消。" ) );
             return;
         }
         // Host targeting and payment may have yielded to other players. Use the
@@ -6093,7 +6365,19 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
                 // Remote spell requirements come from the caster and their tile.
                 // Never reach farther for a replacement during consumption.
                 for( const auto &component : payment.items ) {
-                    if( paid ) {
+                    if( choice && choice->spell_name == "animist_slow_food_rotting_spell" &&
+                        !choice->items.empty() ) {
+                        // Consume from the same tile/inventory used to build the
+                        // offer. Leave the chosen food intact even if the native
+                        // crafting order differs from the inventory UI order.
+                        const auto ingredient = [&]( const item &it ) {
+                            return std::none_of( choice->items.begin(), choice->items.end(),
+                            [&]( const item_location &loc ) {
+                                return loc && loc.get_item() == &it;
+                            } );
+                        };
+                        you->consume_items( get_map(), component, 1, ingredient, { you->pos_bub() }, false );
+                    } else if( paid ) {
                         you->consume_items( get_map(), component, 1, return_true<item>, { you->pos_bub() }, false );
                     } else {
                         you->consume_items( component, 1 );

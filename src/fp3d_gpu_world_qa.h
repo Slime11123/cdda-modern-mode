@@ -41,6 +41,7 @@
 #include "fp3d_player_renderer.h"
 #include "fp3d_vrm_secondary.h"
 #include "fp3d_geometry_curved.h"
+#include "fp3d_wooden_mannequin.h"
 #include "fp3d_stone.h"
 #include "fp3d_model_mesh_cache.h"
 #include "fp3d_gpu_instance_pages.h"
@@ -1787,6 +1788,9 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
         std::vector<fp3d_geometry::draw_range> ranges;
         fp3d_geometry::primitive_mesh_sink furniture( mesh, ranges );
         unsigned part_index = 0;
+        const bool use_paint = fp3d_models::family() ||
+                               ( fp3d_models::undead() && solid_furniture_color( model.furniture_shape, 0 ) &&
+                                 fp3d_materials::has_undead_panels( model.furniture_id ) );
         for( const auto &original : fp3d_models::object_parts( model.furniture_shape, model.furniture_id ) ) {
             const unsigned index = part_index++;
             const auto segment = model.bed_links ?
@@ -1822,7 +1826,8 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                 continue;
             }
             const auto *prop = fp3d_furniture::world_prop( model.furniture_id );
-            const auto solid = prop || fp3d_models::family() ? std::nullopt : solid_furniture_color( model.furniture_shape, index );
+            const auto solid = prop || use_paint ? std::nullopt :
+                               solid_furniture_color( model.furniture_shape, index );
             const auto faces = solid ? fp3d_materials::furniture_uv{} :
                                fp3d_materials::lookup_furniture_gpu( model.furniture_id, index );
             if( solid ) {
@@ -1926,6 +1931,10 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                         v.color = { .53f, .52f, .49f, 1.f };
                     }
                 }
+                continue;
+            }
+            if( fp3d_models::undead() && model.furniture_shape == furniture_kind::udp_mannequin ) {
+                fp3d_mannequin::draw( furniture, index, faces );
                 continue;
             }
             if( part.form != fp3d_furniture::part_form::standard ) {
@@ -2116,7 +2125,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         fp3d_sprite_walk::tracker *sprite_walk = nullptr, uint64_t walk_time = 0,
         fp3d_creature_walk::tracker *creature_walk = nullptr,
         const fp3d_iris::shadow_limits *pack_shadow = nullptr, bool horizons_shadows = true,
-        const fp3d_player_model::player_renderer *held_player = nullptr, bool animate_falls = false )
+        const fp3d_player_model::player_renderer *held_player = nullptr, bool animate_falls = false,
+        bool animate_attacks = false )
 {
     if( !width || !height || width > 4096 || height > 4096 ) {
         return std::nullopt;
@@ -3096,7 +3106,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                                furniture.shape == furniture_kind::open_beaded_curtain ||
                                                furniture.shape == furniture_kind::building_rubble;
                 const bool stone = fp3d_models::undead() && fp3d_stone::furniture_art( furniture.id ).source != nullptr;
-                const bool textured = !stone && ( fp3d_models::family() || prop || !solid_furniture_color( furniture.shape, 0 ) ) &&
+                const bool textured = !stone && ( fp3d_models::family() || prop ||
+                                      !solid_furniture_color( furniture.shape, 0 ) ||
+                                      ( fp3d_models::undead() && fp3d_materials::has_undead_panels( furniture.id ) ) ) &&
                                       ( per_face_material ?
                                       fp3d_materials::lookup_furniture_gpu( furniture.id, 0 ).side.has_value() :
                                       furniture.shape != furniture_kind::udp_stop_sign &&
@@ -5228,8 +5240,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const unsigned animation_phase =
             image.is_avatar ? 0u : static_cast<unsigned>( std::hash<tripoint_abs_ms>{}( image.position ) );
         const auto loose = item ? fp3d_stone::item( image.id ) : fp3d_stone::loose_stone{};
+        unsigned frame_roll = 0;
         auto uv = loose.art.source ? fp3d_materials::lookup_furniture_gpu( image.id, 0 ).side :
-                  fp3d_materials::sprite_frame_uv( image, now, animation_phase );
+                  fp3d_materials::sprite_frame_uv( image, now, animation_phase, &frame_roll );
         auto quad = loose.art.source ?
                     fp3d_materials::sprite_quad{ -.5f * loose.width, .5f * loose.width, 0, loose.height } :
                     fp3d_materials::sprite_billboard( image, uv );
@@ -5374,8 +5387,15 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         }
         if( animate_falls && image.fall_frame >= 0 && image.kind == sprite_kind::monster &&
             uv && !bedding && image.id != "unknown_monster" ) {
-            variant = quad.symbol ? -1 : fp3d_materials::monster_fall_profile( image.id );
+            variant = quad.symbol ? -1 : fp3d_materials::monster_fall_profile( image, frame_roll );
             step = image.fall_frame;
+        } else if( animate_attacks && image.attack_frame >= 0 && uv && !bedding && !quad.symbol &&
+                   image.kind == sprite_kind::monster ) {
+            const int art = fp3d_materials::attack_variant( image, frame_roll, *uv );
+            if( art ) {
+                variant = art;
+                step = image.attack_frame;
+            }
         }
         Uint32 mesh = 0;
         if( loose.art.source ) {

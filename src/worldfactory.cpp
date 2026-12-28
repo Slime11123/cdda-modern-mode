@@ -86,7 +86,15 @@ static std::string get_next_valid_worldname()
     return SNIPPET.expand( "<world_name>" );
 }
 
-WORLD::WORLD()
+// Keep the deserialization fallback at 10 for worlds predating the rate option.
+static world_simulation_settings new_world_settings()
+{
+    world_simulation_settings settings;
+    settings.interaction_rate = 20;
+    return settings;
+}
+
+WORLD::WORLD() : simulation( new_world_settings() )
 {
     world_name = get_next_valid_worldname();
     WORLD_OPTIONS = get_options().get_world_defaults();
@@ -95,7 +103,7 @@ WORLD::WORLD()
     active_mod_order = world_generator->get_mod_manager().get_default_mods();
 }
 
-WORLD::WORLD( const std::string &name )
+WORLD::WORLD( const std::string &name ) : simulation( new_world_settings() )
 {
     world_name = name;
     WORLD_OPTIONS = get_options().get_world_defaults();
@@ -163,7 +171,8 @@ const world_simulation_settings &WORLD::simulation_settings() const
 
 int realtime::interaction_rate()
 {
-    return world_generator && world_generator->active_world ?
+    return world_generator && world_generator->active_world &&
+           world_generator->active_world->simulation_settings().mode == world_simulation_mode::modern_realtime ?
            world_generator->active_world->simulation_settings().interaction_rate :
            world_simulation_settings::default_interaction_rate;
 }
@@ -2434,7 +2443,7 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 case wg_btn_reset:
                     if( query_yn( _( "Are you sure you want to reset this world?" ) ) ) {
                         world->WORLD_OPTIONS = get_options().get_world_defaults();
-                        world->simulation = {};
+                        world->simulation = new_world_settings();
                         world->world_saves.clear();
                         world->active_mod_order = world_generator->get_mod_manager().get_default_mods();
                         wg_slevels = wg_slvl_default;

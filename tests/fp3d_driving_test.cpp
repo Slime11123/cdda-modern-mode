@@ -7,9 +7,15 @@
 #include "creature_tracker.h"
 #include "realtime_modal_input.h"
 #include "realtime_session.h"
+#include "realtime_player_simulation.h"
+#include "game.h"
+#include "weather.h"
+#include "scent_map.h"
+#include "timed_event.h"
 #include "realtime_vehicle.h"
 #include "realtime_monster_motion.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -24,8 +30,427 @@
 #include "map_helpers.h"
 #include "player_helpers.h"
 #include "rng.h"
+#include "veh_type.h"
 #include "vehicle.h"
 #include "vpart_range.h"
+
+TEST_CASE( "walk_through_angled_passenger_door_after_stopping", "[mp_car_exit]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81276 ) );
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    auto *car = here.add_vehicle( vproto_id( "car_coupe_luxury_v6" ), tile, 45_degrees, 100, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] { here.destroy_vehicle( car ); } );
+    car->is_locked = false;
+    car->realtime_entity_id = 8615;
+    const int door = car->part_with_feature( point_rel_ms( 0, 2 ), VPFLAG_OPENABLE, true );
+    const int seat = car->part_with_feature( point_rel_ms( 0, 1 ), VPFLAG_BOARDABLE, true );
+    REQUIRE( door >= 0 );
+    REQUIRE( seat >= 0 );
+    if( !car->part( door ).open ) {
+        car->open( here, door );
+    }
+    here.rebuild_vehicle_level_caches();
+    auto &rider = role == 2 ? guest : host;
+    auto &driver = role == 2 ? host : guest;
+    rider.setpos( here, tile + point( -5, 5 ) );
+    driver.setpos( here, tile + point( 5, 5 ) );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        for( avatar *who : { &guest, &host } ) {
+            if( who->in_vehicle ) {
+                here.unboard_passenger( *who, who->pos_bub( here ) );
+            }
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    if( role ) {
+        here.board_vehicle( tile, &driver );
+        REQUIRE( driver.in_vehicle );
+    }
+    car->realtime_pose = ground_vehicle_pose( *car );
+    car->realtime_pose->x += .42;
+    car->realtime_pose->y -= .39;
+    const auto center = mount_position( *car, door );
+    const double x = center.x - 1.15 / std::sqrt( 2. );
+    const double y = center.y + 1.15 / std::sqrt( 2. );
+    const tripoint_abs_ms outside( static_cast<int>( x ), static_cast<int>( y ), 0 );
+    rider.setpos( here, here.get_bub( outside ) );
+    rider.set_realtime_tile_position( x - outside.x(), y - outside.y() );
+    car->close( here, door );
+    CHECK_FALSE( walk_into_angled_door( here, rider, .1, -.1 ) );
+    car->open( here, door );
+    car->velocity = 100;
+    CHECK_FALSE( walk_into_angled_door( here, rider, .1, -.1 ) );
+    car->velocity = 0;
+    REQUIRE_FALSE( rider.in_vehicle );
+    const player_id id = role == 2 ? player_id{ 2 } : player_id{ 1 };
+    player_command cmd;
+    const auto step = [&]( int mx, int my ) {
+        ++cmd.sequence;
+        cmd.movement.x = mx;
+        cmd.movement.y = my;
+        const auto before = rider.pos_abs();
+        const auto offset = rider.realtime_tile_position();
+        sim.step( 50ms, { { id, cmd } } );
+        CHECK( std::hypot( rider.pos_abs().x() - before.x() + rider.realtime_tile_position()[0] - offset[0],
+                           rider.pos_abs().y() - before.y() + rider.realtime_tile_position()[1] - offset[1] ) <= .50001 );
+    };
+    for( int i = 0; i < 90 && passenger_seat( *car, rider ) != seat; ++i ) {
+        step( 1, -1 );
+    }
+    CAPTURE( rider.pos_abs(), car->realtime_pose->heading );
+    REQUIRE( passenger_seat( *car, rider ) == seat );
+    SECTION( "normal exit with engine disabled" ) {
+        car->engine_on = false;
+        for( int i = 0; i < 120 && rider.in_vehicle; ++i ) {
+            step( 0, 1 );
+        }
+        CHECK_FALSE( rider.in_vehicle );
+    }
+    SECTION( "lost seat after an impact" ) {
+        car->part( seat ).remove_flag( vp_flag::passenger_flag );
+        step( 0, 1 );
+        CHECK_FALSE( rider.in_vehicle );
+        CHECK_FALSE( rider.controlling_vehicle );
+    }
+    if( role ) {
+        CHECK( driver.in_vehicle );
+    }
+}
+
+TEST_CASE( "fractional_cabin_impact_keeps_the_registered_passenger", "[cabin_impact]" )
+{
+    using namespace realtime;
+    const int mode = GENERATE( 0, 1, 2 );
+    CAPTURE( mode );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81276 ) );
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    auto *car = here.add_vehicle( vproto_id( "car_coupe_luxury_v6" ), tile, 0_degrees, 100, 0, false );
+    REQUIRE( car );
+    here.rebuild_vehicle_level_caches();
+    auto &rider = mode == 2 ? guest : host;
+    host.setpos( here, mode == 2 ? tile + point( 0, 5 ) : tile );
+    guest.setpos( here, mode == 2 ? tile : tile + point( 0, 5 ) );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope cleanup( [&] {
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+        here.destroy_vehicle( car );
+    } );
+    here.board_vehicle( tile, &rider );
+    const int seat = passenger_seat( *car, rider );
+    REQUIRE( seat >= 0 );
+    car->realtime_pose = ground_vehicle_pose( *car );
+    car->realtime_pose->y += .4;
+    rider.setpos( here, tile + point::south, false );
+    rider.set_realtime_tile_position( .5, .1 );
+    REQUIRE( rider.in_vehicle );
+    REQUIRE( rider.pos_bub( here ) != car->bub_part_pos( here, seat ) );
+    REQUIRE_FALSE( car->get_riders( true ).empty() );
+    here.shake_vehicle( *car, 100, 0_degrees, true );
+    CHECK( passenger_seat( *car, rider ) == seat );
+    CHECK( rider.in_vehicle );
+    const auto empty = car->get_display_of_tile( point_rel_ms( -80, -80 ) );
+    CHECK( empty.id.is_null() );
+    CHECK( empty.get_tileset_id().empty() );
+}
+
+TEST_CASE( "realtime_bicycle_starts_from_rest_at_the_saddle", "[realtime_bicycle]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81275 ) );
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    for( const auto &p : here.points_in_radius( tile, 9, 0 ) ) {
+        here.ter_set( p, ter_id( "t_pavement" ) );
+        here.furn_set( p, furn_id( "f_null" ) );
+    }
+    const std::string water = GENERATE( "", "t_water_dp", "t_water_moving_dp", "t_water_sh" );
+    const bool paddle = !water.empty();
+    CAPTURE( water );
+    if( paddle ) {
+        for( const auto &p : here.points_in_radius( tile, 12, 0 ) ) {
+            here.ter_set( p, ter_id( water ) );
+        }
+    }
+    auto *bike = here.add_vehicle( vproto_id( paddle ? "kayak" : "bicycle" ), tile, 0_degrees, 0, 0, false );
+    REQUIRE( bike );
+    bike->is_locked = false;
+    here.rebuild_vehicle_level_caches();
+    const auto away = tile + tripoint( 0, 5, 0 );
+    const auto dock = tile + point::south;
+    if( paddle ) {
+        here.ter_set( dock, ter_id( "t_pavement" ) );
+    }
+    const auto boarding = paddle ? dock : tile;
+    host.setpos( here, role == 2 ? away : boarding );
+    guest.setpos( here, role == 2 ? boarding : away );
+    auto &rider = role == 2 ? guest : host;
+    const player_id id = role == 2 ? player_id{ 2 } : player_id{ 1 };
+    const on_out_of_scope remove( [&] { here.destroy_vehicle( bike ); } );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    if( paddle ) {
+        REQUIRE( board_realtime_passenger( here, rider, *bike, tile ) );
+    } else {
+        here.board_vehicle( tile, &rider );
+    }
+    REQUIRE( rider.in_vehicle );
+    REQUIRE( interact_with_vehicle_controls( rider, here, rider.pos_abs() ) );
+    REQUIRE( rider.controlling_vehicle );
+    player_command cmd;
+    const int wait_ticks = GENERATE( 0, 40 );
+    CAPTURE( wait_ticks );
+    for( int i = 0; i < wait_ticks; ++i ) {
+        ++cmd.sequence;
+        sim.step( 50ms, { { id, cmd } } );
+    }
+    CAPTURE( bike->engine_on, rider.controlling_vehicle, bike->fuel_left( here, itype_id( "muscle" ) ),
+             bike->ground_acceleration( here, true, 0 ), bike->valid_wheel_config( here ) );
+    const auto start = bike->pos_abs();
+    // An orbiting 3D camera must not rotate throttle into steering.
+    cmd.movement.heading_degrees = wait_ticks == 0 ? 90.0 : 0.0;
+    cmd.movement.y = -1;
+    for( int i = 0; i < 80 && bike->pos_abs().x() < start.x() + 4; ++i ) {
+        ++cmd.sequence;
+        sim.step( 50ms, { { id, cmd } } );
+    }
+    CHECK( bike->engine_on );
+    CHECK( driven_vehicle( here, rider ) == bike );
+    REQUIRE( bike->pos_abs().x() >= start.x() + 4 );
+
+    cmd.movement.y = 0;
+    cmd.movement.brake = true;
+    for( int i = 0; i < 80 && bike->velocity != 0; ++i ) {
+        ++cmd.sequence;
+        sim.step( 50ms, { { id, cmd } } );
+    }
+    REQUIRE( bike->velocity == 0 );
+    const auto stopped = bike->pos_abs();
+    cmd.movement.brake = false;
+    cmd.movement.y = -1;
+    for( int i = 0; i < 80 && bike->pos_abs() == stopped; ++i ) {
+        ++cmd.sequence;
+        sim.step( 50ms, { { id, cmd } } );
+    }
+    CHECK( bike->pos_abs().x() > stopped.x() );
+}
+
+TEST_CASE( "realtime_hulls_move_continuously_and_back_away_from_bridges", "[realtime_boats]" )
+{
+    using namespace std::chrono_literals;
+    const std::string type = GENERATE( "canoe", "kayak", "kayak_racing", "raft", "inflatable_boat",
+                                      "wood_rowboat_double", "boat_motor_single", "cabin_cruiser_wood", "DUKW" );
+    CAPTURE( type );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &pilot = get_avatar();
+    const tripoint_bub_ms center( 65, 65, 0 );
+    for( const auto &p : here.points_in_radius( center, 18, 0 ) ) {
+        here.ter_set( p, ter_id( "t_water_dp" ) );
+        here.furn_set( p, furn_id( "f_null" ) );
+    }
+    auto *boat = here.add_vehicle( vproto_id( type ), center, 0_degrees, 100, 0, false );
+    REQUIRE( boat );
+    const on_out_of_scope cleanup( [&] {
+        if( pilot.in_vehicle ) {
+            here.unboard_passenger( pilot, pilot.pos_bub( here ) );
+        }
+        here.destroy_vehicle( boat );
+    } );
+    here.rebuild_vehicle_level_caches();
+    boat->check_falling_or_floating();
+    REQUIRE( boat->is_watercraft() );
+    REQUIRE( boat->can_float( here ) );
+    int bow = center.x();
+    for( const auto &p : boat->get_points() ) {
+        bow = std::max( bow, here.get_bub( p ).x() );
+    }
+    for( int y = 50; y <= 80; ++y ) {
+        here.ter_set( tripoint_bub_ms( bow + 2, y, 0 ), ter_id( "t_concrete_wall" ) );
+    }
+    auto controls = boat->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto seat = boat->bub_part_pos( here, ( *controls.begin() ).part_index() );
+    pilot.setpos( here, seat );
+    here.board_vehicle( seat, &pilot );
+    REQUIRE( pilot.in_vehicle );
+    pilot.controlling_vehicle = true;
+    boat->engine_on = true;
+    boat->is_locked = false;
+    for( int engine : boat->engines ) {
+        boat->part( engine ).enabled = true;
+    }
+    const auto start = realtime::ground_vehicle_pose( *boat );
+    realtime::movement_intent input;
+    input.y = -1;
+    for( int i = 0; i < 150; ++i ) {
+        REQUIRE( realtime::step_vehicle( pilot, here, *boat, input, 20ms ) );
+        if( boat->velocity == 0 && i > 10 ) {
+            break;
+        }
+    }
+    REQUIRE( boat->realtime_pose );
+    const double stopped = boat->realtime_pose->x;
+    REQUIRE( boat->velocity == 0 );
+    REQUIRE( boat->pos_abs().x() == static_cast<int>( std::floor( start.x + 1.05 ) ) );
+    CHECK( stopped > start.x + 0.05 );
+    CHECK( stopped <= start.x + 1.00001 );
+    // Simulate a saved hull projected slightly into the side of the bridge.
+    boat->realtime_pose->x = start.x + 1.05;
+    boat->realtime_pose->speed = 0;
+    boat->velocity = 0;
+    input.y = 1;
+    for( int i = 0; i < 100; ++i ) {
+        REQUIRE( realtime::step_vehicle( pilot, here, *boat, input, 20ms ) );
+    }
+    CHECK( boat->realtime_pose->x < start.x + 1.0 );
+}
+
+TEST_CASE( "realtime_rv_survives_a_parking_impact_and_can_reverse", "[realtime_boats][realtime_vehicle]" )
+{
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &driver = get_avatar();
+    const tripoint_bub_ms center( 65, 65, 0 );
+    for( const auto &p : here.points_in_radius( center, 16, 0 ) ) {
+        here.ter_set( p, ter_id( "t_pavement" ) );
+        here.furn_set( p, furn_id( "f_null" ) );
+    }
+    auto *rv = here.add_vehicle( vproto_id( "rv" ), center, 0_degrees, 100, 0, false );
+    REQUIRE( rv );
+    const on_out_of_scope cleanup( [&] {
+        if( driver.in_vehicle ) {
+            here.unboard_passenger( driver, driver.pos_bub( here ) );
+        }
+        here.destroy_vehicle( rv );
+    } );
+    here.rebuild_vehicle_level_caches();
+    int front = center.x();
+    for( const auto &p : rv->get_points() ) {
+        front = std::max( front, here.get_bub( p ).x() );
+    }
+    for( int y = 50; y <= 80; ++y ) {
+        here.ter_set( tripoint_bub_ms( front + 1, y, 0 ), ter_id( "t_concrete_wall" ) );
+    }
+    auto controls = rv->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    here.board_vehicle( ( *controls.begin() ).pos_bub( here ), &driver );
+    REQUIRE( driver.in_vehicle );
+    driver.controlling_vehicle = true;
+    rv->engine_on = true;
+    rv->is_locked = false;
+    for( int engine : rv->engines ) {
+        rv->part( engine ).enabled = true;
+    }
+    const auto hp = [&] {
+        int sum = 0;
+        for( const vpart_reference &part : rv->get_all_parts() ) {
+            sum += part.part().hp();
+        }
+        return sum;
+    };
+    SECTION( "one clipped wheel leaves traction on the remaining wheels" ) {
+        realtime::native_player_simulation sim( *g, here, driver, get_creature_tracker(), get_weather(),
+                                                get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+        sim.set_2d_vehicle_controls( true );
+        rv->realtime_pose = realtime::ground_vehicle_pose( *rv );
+        REQUIRE( rv->wheelcache.size() > 1 );
+        const auto wheel = rv->bub_part_pos( here, rv->wheelcache.front() );
+        const float initial = here.vehicle_wheel_traction( *rv );
+        here.ter_set( wheel, ter_id( "t_concrete_wall" ) );
+        CHECK( here.vehicle_wheel_traction( *rv ) > 0 );
+        CHECK( here.vehicle_wheel_traction( *rv ) < initial );
+        return;
+    }
+    SECTION( "impact and reverse" ) {
+        const int intact = hp();
+        rv->velocity = 800;
+        REQUIRE( realtime::step_vehicle( driver, here, *rv, {}, 50ms ) );
+        REQUIRE( rv->velocity == 0 );
+        const int after = hp();
+        CHECK( after > intact * 95 / 100 );
+        CHECK( rv->valid_wheel_config( here ) );
+        realtime::movement_intent input;
+        input.y = -1;
+        for( int i = 0; i < 20; ++i ) {
+            REQUIRE( realtime::step_vehicle( driver, here, *rv, input, 50ms ) );
+        }
+        CHECK( hp() == after );
+        REQUIRE( rv->realtime_pose );
+        rv->realtime_pose->x += 0.05;
+        const double clipped = rv->realtime_pose->x;
+        input.y = 1;
+        for( int i = 0; i < 30; ++i ) {
+            REQUIRE( realtime::step_vehicle( driver, here, *rv, input, 50ms ) );
+        }
+        CHECK( rv->realtime_pose->x < clipped - 0.05 );
+        CHECK( hp() == after );
+    }
+}
 
 TEST_CASE( "native_shove_rotates_only_an_off_center_skid", "[monster_motion][realtime_vehicle]" )
 {

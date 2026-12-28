@@ -3,7 +3,9 @@
 #include "fp3d_fling.h"
 #include "realtime_fling.h"
 #include "fp3d_ui_language.h"
+#include "fp3d_window_status.h"
 #include "fp3d_modern_ui.h"
+#include "fp3d_model_profile.h"
 #include "fp3d_aiming.h"
 #include "fp3d_compositor.h"
 #include "fp3d_text_input.h"
@@ -1099,7 +1101,9 @@ void sync_mouse()
 {
     // The overhead camera needs a free, visible cursor; only the first-person
     // camera owns relative mouse capture.
-    const bool capture = !weapon_mode::wheel_open && !realtime_panel_input && !preloading_iris && !curtain_peek &&
+    const bool chat_open = fp3d_multiplayer::chat::typing();
+    const bool work_pointer = fp3d_hud::displayed_work_offer != 0;
+    const bool capture = !work_pointer && !chat_open && !weapon_mode::wheel_open && !realtime_panel_input && !preloading_iris && !curtain_peek &&
                          available && enabled && draw_permitted &&
                          latest_scene && window && !overhead_view && !reticle_aim_menu &&
                          SDL_GetKeyboardFocus() == window;
@@ -1114,7 +1118,7 @@ void sync_mouse()
         SDL_SetWindowRelativeMouseMode( window, false );
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: mouse capture failed; keeping original 2D";
     }
-    if( ( visual_overhead() || reticle_aim_menu || weapon_mode::wheel_open ) && enabled && !SDL_CursorVisible() ) {
+    if( ( work_pointer || chat_open || visual_overhead() || reticle_aim_menu || weapon_mode::wheel_open ) && enabled && !SDL_CursorVisible() ) {
         SDL_ShowCursor();
     }
 }
@@ -1649,7 +1653,7 @@ bool process_event( const SDL_Event &event )
         third_distance = fp3d_camera::zoom_third_person_distance( third_distance, event.wheel.y );
         return true;
     }
-    if( event.type == SDL_EVENT_MOUSE_MOTION && captures_game_input() ) {
+    if( event.type == SDL_EVENT_MOUSE_MOTION && !fp3d_hud::displayed_work_offer && captures_game_input() ) {
         yaw += event.motion.xrel * 0.4f;
         yaw = std::remainder( yaw, 360.0f );
         pitch = std::clamp( pitch + event.motion.yrel * 0.4f,
@@ -2161,7 +2165,7 @@ void set_vehicle_status_popup( bool open )
 
 bool has_time_controls()
 {
-    return uses_hud() && modern_overhead_context();
+    return uses_hud() && ( !view_3d() || overhead() );
 }
 
 bool submit_hud_command( fp3d_hud::command command )
@@ -2187,6 +2191,7 @@ std::string pending_hud_input()
         case fp3d_hud::command::wait_five: return action_ident( ACTION_WAIT );
         case fp3d_hud::command::sleep: return action_ident( ACTION_SLEEP );
         case fp3d_hud::command::stop_waiting:
+        case fp3d_hud::command::work_speed:
         case fp3d_hud::command::cancel_activity: return {};
     }
     return {};
@@ -2375,16 +2380,13 @@ bool context_dropdown_open()
 
 bool uses_hud()
 {
-    // The original 2D control profile owns the native inventory, pickup and
-    // interaction routes even when the persisted UI style is still "auto".
-    // Keep this decision shared by solo and peer sessions so a stale style
-    // option cannot reopen the modern HUD in classic mode.
-    if( !requested() || controls() == fp3d_input::mode::original_2d ) {
+    // Keyboard profiles choose bindings. Only the UI preference selects the
+    // interface, including when the settings dialog reads back the active style.
+    if( !requested() ) {
         return false;
     }
     const auto style = get_option<std::string>( "FP3D_UI_STYLE" );
-    return style == "hud" || ( style == "auto" &&
-                              view_3d() );
+    return style == "hud" || ( style == "auto" && view_3d() );
 }
 
 void publish_hud( fp3d_hud::data hud )
@@ -3043,6 +3045,7 @@ void set_peer_session( bool joined, bool blocked )
     peer_session = joined;
     peer_modal = joined && blocked;
     if( leaving ) {
+        fp3d_hud::displayed_work_offer = 0;
         peer_posture = 0;
         peer_scene_turn = 0;
         clear_realtime_player_position();
@@ -3331,7 +3334,8 @@ void draw_context_highlights()
                     const auto delta = target->position - origin;
                     float radius = .1f;
                     float height = .1f;
-                    for( const auto &part : fp3d_furniture::parts( cell->furniture->shape ) ) {
+                    for( const auto &part : fp3d_models::object_parts( cell->furniture->shape,
+                            cell->furniture->id ) ) {
                         radius = std::max( { radius, std::abs( part.x ) + part.width / 2,
                                              std::abs( part.z ) + part.depth / 2 } );
                         height = std::max( height, part.top );
@@ -4134,7 +4138,8 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                            get_option<bool>( "FP3D_HORIZONS_SHADOWS" ),
                            replace_avatar ? &gpu_live_world->avatar_renderer() : nullptr,
                            frame_tick && in_world && get_option<bool>( "FP3D_MONSTER_FALL" ) &&
-                           fp3d_materials::using_undead_people() );
+                           fp3d_materials::supports_monster_falls(),
+                           frame_tick && in_world && get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ) );
     if( gpu_world_qa_pending ) {
         // Geometry, material slots and simple native lighting are prepared
         // together. Do not switch to a newly published pack during submission.
@@ -4983,6 +4988,7 @@ bool tick()
         std::string title = std::string( "CDDA 0.I-1 - " ) + ( enabled ? "3D" : "2D" ) +
                             ( modern_2d ? fp3d_ui::text( " / Modern Controls", " / 现代键位" ) : fp3d_ui::text( " / Classic Controls", " / 经典键位" ) ) +
                             fp3d_ui::text( " (F5 / F6: Mode Settings)", " (F5 / F6: 模式设置)" );
+        fp3d_ui::append_play_status( title, in_world, peer_session );
         static const bool performance_qa = []() {
             const char *value = std::getenv( "CDDA_FP3D_FRAME_SELFTEST" );
             return value && std::strcmp( value, "1" ) == 0;
@@ -6920,14 +6926,8 @@ void compose()
             const auto *spell_area = peer_session ? ( spell_view ? spell_view->visible_spell_overlay() : nullptr ) :
                                      ( fp3d_spell_mode::overlay ? &*fp3d_spell_mode::overlay : nullptr );
             if( frame && !player_motion.death && realtime_player_position && spell_area ) {
-                fp3d_realtime_range::draw_spell( renderer, view_clip, frame->origin.z(), spell_area,
-                [&]( const tripoint_abs_ms &p, float sx, float sy ) -> std::optional<SDL_FPoint> {
-                    const auto xy = project_world( p.x() + .5 + sx, p.y() + .5 + sy, p.z(), .06f );
-                    if( !xy ) {
-                        return std::nullopt;
-                    }
-                    return SDL_FPoint{ static_cast<float>( xy->first ), static_cast<float>( xy->second ) };
-                } );
+                fp3d_realtime_range::draw_spell_3d( renderer, view_clip, frame->origin, frame->camera,
+                                                   frame->aspect, spell_area );
             }
             if( frame && !frame->overhead && !player_motion.death && modern_throw::preview_range > 0 ) {
                 draw_throw_preview( *frame );

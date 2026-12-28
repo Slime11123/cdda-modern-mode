@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fp3d_camera.h"
 #include "fp3d_spell_preview.h"
 #include <algorithm>
 #include <cmath>
@@ -28,6 +29,25 @@ inline SDL_FPoint point_at( float range, int index, int segment_count, bool squa
     return { range * x, range * y };
 }
 
+// Same meaning in the tile renderer, 3D view and remote 2D map.
+// A blocked cast takes precedence over a variable outcome.
+struct spell_colors {
+    SDL_Color area;
+    SDL_Color dot;
+    SDL_Color target;
+    SDL_Color wave;
+};
+
+inline spell_colors palette( const fp3d_spell_mode::preview &preview )
+{
+    if( !preview.valid ) {
+        return { { 255, 69, 56, 82 }, { 255, 108, 87, 210 }, { 255, 91, 80, 245 }, { 255, 69, 56, 32 } };
+    }
+    return { preview.variable ? SDL_Color{ 255, 173, 46, 82 } : SDL_Color{ 41, 194, 255, 82 },
+             preview.variable ? SDL_Color{ 255, 185, 64, 210 } : SDL_Color{ 95, 216, 255, 210 },
+             { 109, 244, 208, 245 }, { 255, 173, 46, 42 } };
+}
+
 template<typename Project>
 void draw_spell( SDL_Renderer *renderer, const SDL_Rect &view, int z,
                  const fp3d_spell_mode::preview *preview, Project project )
@@ -50,24 +70,41 @@ void draw_spell( SDL_Renderer *renderer, const SDL_Rect &view, int z,
     SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND );
     // Project all four corners, including in isometric and perspective views.
     // A small inset keeps adjacent tiles legible without covering the terrain.
-    const SDL_FColor tint = preview->variable ? SDL_FColor{ 1.f, .68f, .18f, .32f } :
-                            SDL_FColor{ .16f, .76f, 1.f, .32f };
+    const auto colors = palette( *preview );
     std::vector<SDL_Vertex> mesh;
-    mesh.reserve( preview->area.size() * 6 );
-    for( const auto &p : preview->area ) {
-        if( p.z() != z ) {
-            continue;
-        }
-        const auto a = project( p, -.46f, -.46f );
-        const auto b = project( p, .46f, -.46f );
-        const auto c = project( p, .46f, .46f );
-        const auto d = project( p, -.46f, .46f );
-        if( a && b && c && d ) {
+    mesh.reserve( ( preview->area.size() + preview->wave.size() ) * 6 );
+    std::vector<tripoint_abs_ms> dots;
+    const auto fill = [&]( const std::vector<tripoint_abs_ms> &tiles, SDL_Color color, bool mark ) {
+        const SDL_FColor tint{ color.r / 255.f, color.g / 255.f, color.b / 255.f, color.a / 255.f };
+        for( const auto &p : tiles ) {
+            if( p.z() != z ) {
+                continue;
+            }
+            const auto a = project( p, -.46f, -.46f );
+            const auto b = project( p, .46f, -.46f );
+            const auto c = project( p, .46f, .46f );
+            const auto d = project( p, -.46f, .46f );
+            if( !a || !b || !c || !d ) {
+                continue;
+            }
+            const auto x = std::minmax( { a->x, b->x, c->x, d->x } );
+            const auto y = std::minmax( { a->y, b->y, c->y, d->y } );
+            if( x.second < clip.x || x.first >= clip.x + clip.w ||
+                y.second < clip.y || y.first >= clip.y + clip.h ) {
+                continue;
+            }
+            // At the horizon the five-pixel dots can merge into an opaque
+            // stripe. Retain the translucent ground tint at every scale.
+            if( mark && x.second - x.first >= 7.f && y.second - y.first >= 7.f ) {
+                dots.push_back( p );
+            }
             for( const auto &corner : { *a, *b, *c, *a, *c, *d } ) {
                 mesh.push_back( { corner, tint, {} } );
             }
         }
-    }
+    };
+    fill( preview->wave, colors.wave, false );
+    fill( preview->area, colors.area, true );
     if( !mesh.empty() ) {
         SDL_RenderGeometry( renderer, nullptr, mesh.data(), static_cast<int>( mesh.size() ), nullptr, 0 );
     }
@@ -87,27 +124,35 @@ void draw_spell( SDL_Renderer *renderer, const SDL_Rect &view, int z,
             SDL_RenderFillRect( renderer, &dot );
             return;
         }
-        if( preview->valid ) {
-            SDL_SetRenderDrawColor( renderer, 109, 244, 208, 245 );
-        } else {
-            SDL_SetRenderDrawColor( renderer, 255, 91, 80, 245 );
-        }
+        SDL_SetRenderDrawColor( renderer, colors.target.r, colors.target.g, colors.target.b, colors.target.a );
         const SDL_FPoint ring[] = { { x, y - 9 }, { x + 9, y }, { x, y + 9 },
                                     { x - 9, y }, { x, y - 9 } };
         SDL_RenderLines( renderer, ring, 5 );
     };
-    if( preview->variable ) {
-        SDL_SetRenderDrawColor( renderer, 255, 185, 64, 210 );
-    } else {
-        SDL_SetRenderDrawColor( renderer, 95, 216, 255, 210 );
-    }
-    for( const auto &tile : preview->area ) {
+    SDL_SetRenderDrawColor( renderer, colors.dot.r, colors.dot.g, colors.dot.b, colors.dot.a );
+    for( const auto &tile : dots ) {
         mark( tile, false );
     }
     mark( preview->target, true );
     SDL_SetRenderDrawColor( renderer, r, g, b, a );
     SDL_SetRenderDrawBlendMode( renderer, blend );
     SDL_SetRenderClipRect( renderer, had_clip ? &old_clip : nullptr );
+}
+
+inline void draw_spell_3d( SDL_Renderer *renderer, const SDL_Rect &view,
+                           const tripoint_abs_ms &origin, const fp3d_camera::pose &camera,
+                           float aspect, const fp3d_spell_mode::preview *preview )
+{
+    draw_spell( renderer, view, origin.z(), preview,
+    [&]( const tripoint_abs_ms &p, float sx, float sy ) -> std::optional<SDL_FPoint> {
+        const auto xy = fp3d_camera::project( camera, aspect, p.x() - origin.x() + sx,
+                                            .06f, p.y() - origin.y() + sy );
+        if( !xy ) {
+            return std::nullopt;
+        }
+        return SDL_FPoint{ view.x + ( 1.f + ( *xy )[0] ) * .5f * view.w,
+                           view.y + ( 1.f - ( *xy )[1] ) * .5f * view.h };
+    } );
 }
 
 template<typename Project>

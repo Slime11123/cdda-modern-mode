@@ -8,6 +8,8 @@
 #include <set>
 
 #include "ammo_effect.h"
+#include "avatar.h"
+#include "fp3d_ui_language.h"
 #include "calendar.h"
 #include "character.h"
 #include "coordinates.h"
@@ -253,7 +255,14 @@ void cardreader_examine_actor::call( Character &you, const tripoint_bub_ms &exam
     };
     realtime::scoped_menu_target keep_reader( valid );
     const auto cards = get_cards( you, examp );
-    const bool use_card = !cards.empty() && query_yn( _( query_msg ) );
+    // The guest explicitly chose "Swipe ID card" on their own screen.
+    // Never open a prompt on the host or pick an arbitrary consumable card.
+    const bool remote = live && &you != &get_avatar();
+    if( remote && cards.empty() ) {
+        add_msg( m_info, fp3d_ui::text( "No valid ID card for this reader.", "没有适用于此读卡器的门卡。" ) );
+        return;
+    }
+    const bool use_card = !cards.empty() && ( remote || query_yn( _( query_msg ) ) );
     if( !valid() ) {
         return;
     }
@@ -277,7 +286,17 @@ void cardreader_examine_actor::call( Character &you, const tripoint_bub_ms &exam
                     return card && you.has_item( *card );
                 } );
             } );
-            selected = consume ? select_reader_card( eligible, true ) : eligible.front();
+            if( remote && consume && eligible.size() > 1 ) {
+                const auto held = you.get_wielded_item();
+                if( !held || std::find( eligible.begin(), eligible.end(), held ) == eligible.end() ) {
+                    add_msg( m_info, fp3d_ui::text( "Wield the ID card to spend, then swipe again.",
+                                                    "有多张可用门卡，请先持握要消耗的那张再刷卡。" ) );
+                    return;
+                }
+                selected = held;
+            } else {
+                selected = consume && !remote ? select_reader_card( eligible, true ) : eligible.front();
+            }
             if( !valid() || !selected ) {
                 return;
             }

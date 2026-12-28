@@ -20,6 +20,7 @@
 #include "units.h"
 
 class Character;
+class avatar;
 class Creature;
 class JsonObject;
 class item;
@@ -205,6 +206,7 @@ struct trap {
          */
         // Implemented for historical reasons in iexamine.cpp
         void examine( const tripoint_bub_ms &examp ) const;
+        void examine( avatar &who, const tripoint_bub_ms &examp, bool confirmed ) const;
 
         update_mapgen_id map_regen_target() const;
 

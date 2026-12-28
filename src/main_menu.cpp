@@ -851,16 +851,17 @@ class multiplayer_preview : public cataimgui::window
             }
         }
 
-        static void draw_members() {
+        void draw_members() {
             using namespace world_panel_style;
             const auto &members = fp3d_multiplayer::view().members;
             ImGui::TextColored( color( accent ), "%s  %u/%u", fp3d_ui::text( "Players", "玩家列表" ),
                                 static_cast<unsigned>( members.size() ), fp3d_net::max_members );
             for( const auto &member : members ) {
-                ImGui::TextWrapped( "%s%s%s", member.name.empty() ? fp3d_ui::text( "Connecting…", "正在加入…" ) :
+                ImGui::TextWrapped( "%s%s%s  ·  %s", member.name.empty() ? fp3d_ui::text( "Connecting…", "正在加入…" ) :
                                     member.name.c_str(),
                                     member.host ? fp3d_ui::text( " (Host)", "（房主）" ) : "",
-                                    member.self ? fp3d_ui::text( " (You)", "（我）" ) : "" );
+                                    member.self ? fp3d_ui::text( " (You)", "（我）" ) : "",
+                                    join_flow.lobby_status( member ) );
             }
         }
 
@@ -957,6 +958,9 @@ static void show_guest_system_menu( multiplayer_preview &panel, action_id reques
     }
     guest.suspend_local_input();
     panel.guest_modal = true;
+    // Stop both the retained 3D HUD and the final SDL fallback from painting
+    // the last world frame over the modal. draw_world republishes on return.
+    fp3d_multiplayer::peer_view::presented = nullptr;
     fp3d_compositor::set_peer_session( true, true );
     const auto current = [&] {
         return guest.admitted.id == character && !guest.world_view.death_tick;

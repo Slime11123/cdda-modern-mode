@@ -3,6 +3,9 @@
 #include "fp3d_ultica_walk.h"
 #include "fp3d_zombie_run.h"
 #include "fp3d_zombie_fall.h"
+#include "fp3d_zombie_attack.h"
+#include "fp3d_creature_attack.h"
+#include "fp3d_hulk_attack.h"
 
 namespace fp3d_creature_walk
 {
@@ -21,10 +24,11 @@ void fall_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit, bool
                                 body->motion == gait::hop );
     const bool air = body && ( body->motion == gait::hover || body->motion == gait::flap );
     const bool crop = atlas && trim && ( w > 32 || h > 32 );
-    const float side = crop ? std::max( r - l, bottom - top ) : std::max( w, h );
+    const bool small = variant >= first_ultica && atlas && trim && !crop;
+    const float side = crop ? std::max( r - l, bottom - top ) : small ? 32 : std::max( w, h );
     const float sx = atlas ? side : w, sy = atlas ? side : h;
-    const float cx = crop ? ( l + r ) * .5f : w * .5f;
-    const float cy = crop ? ( top + bottom ) * .5f : h * .5f;
+    const float cx = crop ? ( l + r ) * .5f : small ? 16.f : w * .5f;
+    const float cy = crop ? ( top + bottom ) * .5f : small ? 16.f : h * .5f;
     // Keep a bounded cache of pixel runs. No textures or creature pointers
     // survive the draw, and mirrored views share the same source pose.
     struct entry {
@@ -46,7 +50,12 @@ void fall_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit, bool
             }
         } else if( upright ) {
             const bool hulk = body && body->id.find( "mon_zombie_hulk" ) == 0;
-            humanoid( out, k, l, top, r, bottom, hulk, variant < first_profile );
+            const auto *skin = variant >= first_ultica ? &ultica_poses[variant - first_ultica] : nullptr;
+            // UltiCa's tall hulk holds both arms overhead. Only the hunched
+            // hulk has the low, forward skull and the raised back.
+            const bool hunched = hulk && ( !skin || skin->arm );
+            const bool reaching = variant < first_profile || ( skin && skin->arm && skin->wrist );
+            humanoid( out, k, l, top, r, bottom, hunched, reaching );
         } else {
             const int hip = body && body->hip > top && body->hip < bottom ? body->hip :
                             top + ( bottom - top ) * ( many ? 5 : 6 ) / 10;
@@ -72,12 +81,28 @@ void fall_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit, bool
 
 // Bull: 12 leg pieces, 5 seam covers, 3 torso pieces and 4 tail pieces.
 inline constexpr int max_pose_pieces = 24;
-// A piece is always translated by whole source pixels. Its four corners
+// Walking pieces are translated by whole source pixels. Their four corners
 // share the same offset, even when mirrored or letterboxed in the 3D atlas.
 template<typename Emit>
 void movement_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit,
                     bool trim_monster = true )
 {
+    if( frame >= realtime::monster_attack::first && frame <= realtime::monster_attack::maximum &&
+        ( variant <= -2 || variant >= first_ultica ) ) {
+        if( variant >= first_ultica && frame <= realtime::monster_attack::zombie_last &&
+            movement_body( variant ).id == "mon_zombie_hulk" ) {
+            fp3d_hulk_attack::mesh( variant, frame - realtime::monster_attack::first, mirror, atlas,
+                                   trim_monster, emit );
+            return;
+        }
+        fp3d_creature_attack::mesh( variant, frame, mirror, emit );
+        return;
+    }
+    if( frame >= realtime::monster_attack::first && frame <= realtime::monster_attack::zombie_last &&
+        variant >= 1 && variant <= 35 ) {
+        fp3d_zombie_attack::mesh( variant, frame, mirror, emit );
+        return;
+    }
     if( frame >= fp3d_zombie_fall::first ) {
         if( frame <= fp3d_zombie_fall::last ) {
             fall_mesh( variant, frame, mirror, atlas, emit, trim_monster );

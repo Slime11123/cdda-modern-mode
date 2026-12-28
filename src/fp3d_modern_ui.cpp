@@ -47,6 +47,7 @@
 #include "realtime_craft_output.h"
 #include "recipe.h"
 #include "fp3d_inventory_menu.h"
+#include "recipe_dictionary.h"
 #include "vehicle.h"
 #include "vehicle_selector.h"
 #include "fp3d_crafting.h"
@@ -77,6 +78,7 @@
 #include "input_context.h"
 #include "flag.h"
 #include "item.h"
+#include "water_tablet_dose.h"
 #include "item_contents.h"
 #include "item_tname.h"
 #include "profession.h"
@@ -731,6 +733,52 @@ class panel : public cataimgui::window
         use_denial native_denial;
         item_location native_choice;
         std::map<const item *, std::string> use_denials;
+        bool purification_choices( const item_location &tablet, size_t index ) {
+            if( peer ? index >= peer->details.size() || peer->details[index].sprite != "pur_tablets" :
+                !tablet || tablet->typeId() != itype_id( "pur_tablets" ) ) {
+                return false;
+            }
+            bool found = false;
+            for( size_t i = 0; i < view.entries.size(); ++i ) {
+                const auto &entry = view.entries[i];
+                const int amount = peer ? peer->details[i].untreated_water :
+                                   fp3d_inventory::untreated_water( entry.location, you, here );
+                if( amount <= 0 ) {
+                    continue;
+                }
+                found = true;
+                const int needed = water_tablet_dose::required( amount,
+                                   water_tablet_dose::capacity( peer ? nullptr : tablet.get_item() ) );
+                const auto label = string_format( fp3d_ui::text( "Purify %s (%d water, %d tablets) · %s",
+                                                  "净化 %s（%d 份水，需 %d 片） · %s" ),
+                                                  remove_color_tags( entry.name ), amount, needed,
+                                                  remove_color_tags( entry.group ) );
+                ImGui::PushID( static_cast<int>( i ) );
+                if( ImGui::MenuItem( label.c_str(), nullptr, false, !activity_pending ) ) {
+                    if( peer ) {
+                        peer->request( index, "purify", static_cast<int>( i ) );
+                    } else {
+                        fp3d_inventory::operation action;
+                        action.kind = fp3d_inventory::operation_kind::use;
+                        action.items.emplace_back( tablet, 1 );
+                        action.destination = entry.location;
+                        action.use_method = fp3d_inventory::purify_selected;
+                        result = std::move( action );
+                        if( !live_world ) {
+                            is_open = false;
+                        }
+                    }
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::PopID();
+            }
+            if( !found ) {
+                ImGui::TextDisabled( "%s", fp3d_ui::text( "No open container of untreated water nearby.",
+                                     "随身或附近没有装生水的未密封容器。" ) );
+            }
+            return true;
+        }
+
         void open_item_uses( size_t index ) {
             if( peer ) {
                 peer->request( index, "use_options" );
@@ -1729,7 +1777,14 @@ class panel : public cataimgui::window
                 // The main-hand card has the same context actions as a carried item.
                 // Guests ask the host for the selected item's current use methods.
                 const auto use_label = fp3d_ui::text( "Use", "使用" );
-                if( remote ) {
+                const bool tablets = remote ? remote->sprite == "pur_tablets" :
+                                     loc->typeId() == itype_id( "pur_tablets" );
+                if( tablets ) {
+                    if( ImGui::BeginMenu( fp3d_ui::text( "Purify water", "净化水" ), !activity_pending ) ) {
+                        purification_choices( loc, index );
+                        ImGui::EndMenu();
+                    }
+                } else if( remote ) {
                     if( ImGui::MenuItem( use_label, nullptr, false, !activity_pending && remote->id ) ) {
                         open_item_uses( index );
                     }
@@ -1802,8 +1857,12 @@ class panel : public cataimgui::window
                     return chosen;
                 };
                 const bool offered = remote && ( remote->actions & detail::disassemble ) != 0;
-                if( remote ? ( menu->visible & detail::disassemble ) != 0 : loc->is_disassemblable() ) {
-                    const char *label = resume ? fp3d_ui::text( "Resume disassembly", "继续拆解" ) :
+                const bool cut = remote ? offered && !resume &&
+                                 !recipe_dictionary::get_uncraft( itype_id( remote->sprite ) ) :
+                                 !loc->is_disassemblable() && loc->is_armor() && loc->is_salvageable();
+                if( remote ? ( menu->visible & detail::disassemble ) != 0 : loc->is_disassemblable() || cut ) {
+                    const char *label = cut ? fp3d_ui::text( "Disassemble by cutting", "拆解（剪裁回收）" ) :
+                                        resume ? fp3d_ui::text( "Resume disassembly", "继续拆解" ) :
                                         fp3d_ui::text( "Disassemble", "拆解" );
                     if( !remote && !live_world ) {
                         if( ImGui::MenuItem( label ) ) {
@@ -1812,6 +1871,10 @@ class panel : public cataimgui::window
                     } else if( ImGui::BeginMenu( label, !activity_pending ) ) {
                         const bool ready = remote ? offered : ( fp3d_inventory::can_start_disassembly( *loc ) &&
                                            !you.is_worn( *loc ) && loc->is_owned_by( you, true ) );
+                        if( cut ) {
+                            ImGui::TextDisabled( "%s", fp3d_ui::text( "Requires a cutting tool. Only this garment will be cut.",
+                                                 "需要剪刀等可剪裁工具。仅剪裁选中的这件衣物。" ) );
+                        }
                         if( !ready ) {
                             ImGui::TextDisabled( "%s", fp3d_ui::text( "Check ownership, contents, worn, active or favorite status.",
                                                  "请检查归属、内容物、穿戴、启用和收藏状态。" ) );
@@ -3261,6 +3324,10 @@ class panel : public cataimgui::window
                     ImGui::GetWindowDrawList()->AddText( ImVec2( min.x + ( width - text_size.x ) / 2,
                             min.y + ( edge - text_size.y ) / 2 ), palette::text, label.c_str() );
                 }
+                if( i == pickup_source_index && !fp3d_compositor::view_3d() ) {
+                    ImGui::GetWindowDrawList()->AddRect( min, max, IM_COL32_WHITE, 2.f, 0,
+                                                         std::max( 2.f, 2.f * scale ) );
+                }
                 const auto *group = source.group ? &view.groups[*source.group] : nullptr;
                 // The Ground tab aggregates nearby ground piles. Even when it
                 // has no specific group, dropping on it targets the player's tile.
@@ -3279,6 +3346,18 @@ class panel : public cataimgui::window
                 ImGui::PopID();
             }
             ImGui::EndChild();
+            if( !fp3d_compositor::view_3d() && pickup_source_index < pickup_sources.size() ) {
+                const auto &selected_source = pickup_sources[pickup_source_index];
+                if( selected_source.group && selected_source.tile ) {
+                    if( const auto quad = placement_quad( *selected_source.tile ) ) {
+                        // Draw through the translucent inventory without capturing mouse input.
+                        auto *draw = ImGui::GetForegroundDrawList();
+                        const float stroke = std::max( 2.f, 2.f * scale );
+                        draw->AddPolyline( quad->data(), 4, IM_COL32( 0, 0, 0, 180 ), ImDrawFlags_Closed, stroke + 2 );
+                        draw->AddPolyline( quad->data(), 4, IM_COL32_WHITE, ImDrawFlags_Closed, stroke );
+                    }
+                }
+            }
         }
 
         void begin_inventory_selection() {
@@ -6388,7 +6467,12 @@ class panel : public cataimgui::window
                             }
                         }
                         ImGui::EndDisabled();
-                        if( !ready ) {
+                        if( !active && id.str().find( "DRUID_SHIFTER_" ) == 0 &&
+                            fp3d_abilities::verified_form( id ) ) {
+                            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                                "Requires 50 mana. Return to human form before changing forms.",
+                                "化形需要 50 点法力。切换形态前，请先停用当前形态，恢复人形。" ) );
+                        } else if( !ready ) {
                             ImGui::TextDisabled( "%s", peer && !dig && peer->needs_local_target.count( id ) ?
                                 fp3d_ui::text( "This effect requires a local target or script interface.",
                                                "此能力需要尚未同步的目标或脚本界面。" ) :
@@ -7643,8 +7727,8 @@ class panel : public cataimgui::window
                     is_open = false;
                 }
                 ImGui::SameLine();
-                ImGui::TextWrapped( "%s", fp3d_ui::text( "Aim with RMB, then hold LMB to cast. Release LMB early to cancel.",
-                                    "右键瞄准后按住左键施法。开始读条后可松开右键，提前松开左键可取消。" ) );
+                ImGui::TextWrapped( "%s", fp3d_ui::text( "Hold RMB and click LMB to lock a monster, then hold LMB to cast. For ground or self, hold LMB directly. Release LMB early to cancel.",
+                                    "按住右键，单击左键锁定怪物，再长按左键施法。对地或自身直接长按。读条后可松开右键，提前松开左键取消。" ) );
             }
             if( !peer ) {
                 compatible( ACTION_CAST_SPELL, live_world ? fp3d_ui::text( "Original spell menu", "原版施法菜单" ) :
@@ -8271,17 +8355,6 @@ class panel : public cataimgui::window
                     selected.clear();
                 }
             }
-            if( !browser().active && !pickup_layout && !crafting_position && remembered_page == 0 ) {
-                if( size.x >= 740 * scale ) {
-                    ImGui::SameLine();
-                }
-                if( yellow_small_button( fp3d_ui::text( "Drop Items", "放下物品" ) ) ) {
-                    browser().active = true;
-                    browser().dropping = true;
-                    browser().search.clear();
-                    selected.clear();
-                }
-            }
             const bool inline_pickup_title = pickup_layout && size.x >= 560 * scale;
             if( inline_pickup_title ) {
                 ImGui::SameLine();
@@ -8333,11 +8406,14 @@ class panel : public cataimgui::window
             if( !available_page( remembered_page ) ) {
                 remembered_page = 0;
             }
+            // Preserve page IDs used by shortcuts and the network.
+            constexpr int page_order[] = { 0, 1, 2, 3, 4, 5, 6, 7, mutations_page, bionics_page,
+                                           styles_page, bestiary_page_index, 8, magiclysm_page_index };
             const bool compact_navigation = size.x < 800 * scale;
             if( show_pages && compact_navigation ) {
                 ImGui::SetNextItemWidth( -1 );
                 if( ImGui::BeginCombo( "##生存栏目", pages[remembered_page] ) ) {
-                    for( int i = 0; i <= magiclysm_page_index; ++i ) {
+                    for( int i : page_order ) {
                         if( !available_page( i ) ) {
                             continue;
                         }
@@ -8351,8 +8427,8 @@ class panel : public cataimgui::window
                     ImGui::EndCombo();
                 }
             }
-            for( int i = 0; show_pages && !compact_navigation && i <= magiclysm_page_index; ++i ) {
-                if( !available_page( i ) ) {
+            for( int i : page_order ) {
+                if( !show_pages || compact_navigation || !available_page( i ) ) {
                     continue;
                 }
                 const float icon_size = ImGui::GetFontSize() * .65f;
@@ -8477,6 +8553,7 @@ class panel : public cataimgui::window
                     ImGui::TextWrapped( "%s", remove_color_tags( peer_use ? view.entries[*peer->use_index].name :
                                         use_item->tname() ).c_str() );
                     ImGui::Separator();
+                    const bool tablets = purification_choices( use_item, peer_use ? *peer->use_index : 0 );
                     const bool has_install = peer_use ? draw_peer_gunmod_options( *peer->use_index ) :
                                              draw_local_gunmod_options( use_item );
                     bool has_load = false;
@@ -8517,11 +8594,11 @@ class panel : public cataimgui::window
                     if( bench.active || pending_gunmod || ( peer_use && !peer->pending.empty() ) ) {
                         ImGui::CloseCurrentPopup();
                     }
-                    if( item_uses.empty() && !has_install && !has_load ) {
+                    if( !tablets && item_uses.empty() && !has_install && !has_load ) {
                         ImGui::TextDisabled( "%s", fp3d_ui::text( "No direct uses.",
                                              "\u6ca1\u6709\u53ef\u76f4\u63a5\u4f7f\u7528\u7684\u64cd\u4f5c\u3002" ) );
                     }
-                    for( size_t i = 0; i < item_uses.size(); ++i ) {
+                    for( size_t i = 0; !tablets && i < item_uses.size(); ++i ) {
                         const auto &option = item_uses[i];
                         ImGui::PushID( static_cast<int>( i ) );
                         ImGui::BeginDisabled( !option.enabled );
@@ -9341,6 +9418,7 @@ class panel : public cataimgui::window
                                     request->use_method == "MEDITATE" ||
                                     request->use_method == fp3d_inventory::eject_cell ||
                                     request->use_method == fp3d_inventory::wash_selected ||
+                                    request->use_method == fp3d_inventory::purify_selected ||
                                     request->use_method == fp3d_inventory::reload_from_inventory ||
                                     ( request->items.front().first->is_craft() &&
                                       request->use_method.rfind( realtime::craft_tank_prefix, 0 ) == 0 ) ||

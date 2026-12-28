@@ -1,6 +1,7 @@
 #if defined(TILES) || defined(SDL_SOUND)
 
 #include "sdl_wrappers.h"
+#include "fp3d_atlas_sampling.h"
 
 #include <ostream>
 #include <stdexcept>
@@ -67,9 +68,17 @@ int RenderTextureRotatedPixels( SDL_Renderer *renderer, SDL_Texture *texture,
     const SDL_FRect dst = float_rect( destination );
     const SDL_FPoint pivot = center ? SDL_FPoint{ float( center->x ), float( center->y ) } :
                             SDL_FPoint{};
-    return SDL_RenderTextureRotated( renderer, texture, source ? &src : nullptr,
-                                     destination ? &dst : nullptr, angle,
-                                     center ? &pivot : nullptr, flip ) ? 0 : -1;
+    SDL_ScaleMode previous = SDL_SCALEMODE_NEAREST;
+    const bool restore = fp3d_materials::atlas_copy_scope::copying( renderer ) &&
+                         SDL_GetTextureScaleMode( texture, &previous ) &&
+                         previous != SDL_SCALEMODE_NEAREST &&
+                         SDL_SetTextureScaleMode( texture, SDL_SCALEMODE_NEAREST );
+    const bool drawn = SDL_RenderTextureRotated( renderer, texture, source ? &src : nullptr,
+                       destination ? &dst : nullptr, angle, center ? &pivot : nullptr, flip );
+    if( restore ) {
+        SDL_SetTextureScaleMode( texture, previous );
+    }
+    return drawn ? 0 : -1;
 }
 
 int RenderRectPixels( SDL_Renderer *renderer, const SDL_Rect *rect )

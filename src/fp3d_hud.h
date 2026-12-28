@@ -48,7 +48,9 @@ inline constexpr std::array<panel_setting, 12> panel_settings = {{
         { "FP3D_HUD_ACTIVITY_SCALE", "FP3D_HUD_ACTIVITY_VISIBLE", "行动进度", "Activity Progress" },
         { "FP3D_HUD_VEHICLE_SCALE", "FP3D_HUD_VEHICLE_VISIBLE", "驾驶信息", "Driving Info" }
     }};
-enum class command { cancel_activity, vehicle_control, vehicle_devices, stop_waiting, wait, wait_five, sleep };
+// A nonzero offer also releases relative mouse capture while the button is visible.
+inline std::uint64_t displayed_work_offer = 0;
+enum class command { work_speed, cancel_activity, vehicle_control, vehicle_devices, stop_waiting, wait, wait_five, sleep };
 bool is_waiting( const avatar &you );
 struct activity_view {
     std::string title;
@@ -58,6 +60,8 @@ struct activity_view {
     bool can_cancel = false;
     bool sleeping = false;
     realtime::assist_target assisting{};
+    std::uint64_t speed_offer = 0;
+    bool accelerated = false;
 };
 std::string format_remaining( std::chrono::milliseconds duration );
 const char *personal_activity_title( const std::string &id, bool listening = false );

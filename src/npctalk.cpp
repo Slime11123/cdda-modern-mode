@@ -3842,7 +3842,8 @@ static void run_item_eocs( const dialogue &d, bool is_npc, const std::vector<ite
         return false;
     };
     const auto *decision = realtime::choice_for( guy );
-    if( decision && decision->remote && ( option == "manual" || option == "manual_mult" ) ) {
+    if( decision && ( decision->remote || !decision->items.empty() ) &&
+        ( option == "manual" || option == "manual_mult" ) ) {
         for( auto target : decision->items ) {
             if( target && filter( target ) ) {
                 run_eoc( target, true_eocs );
@@ -7095,7 +7096,7 @@ talk_effect_fun_t::func f_run_eoc_selector( const JsonObject &jo, std::string_vi
         }
 
         const auto *choice = realtime::choice_for( alpha.get_character() );
-        if( choice && choice->remote ) {
+        if( choice && ( choice->remote || choice->branch >= 0 ) ) {
             if( choice->branch < 0 || static_cast<size_t>( choice->branch ) >= eocs.size() ||
                 std::none_of( eoc_list.entries.begin(), eoc_list.entries.end(), [&]( const auto &entry ) {
                     return entry.retval == choice->branch && entry.enabled;

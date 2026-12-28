@@ -6,6 +6,7 @@
 #include <chrono>
 #include <climits>
 #include <fstream>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -14,8 +15,11 @@
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
 #include "fp3d_material_worker.h"
+#include "fp3d_atlas_sampling.h"
 #include "fp3d_model_profile.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_peer_view.h"
+#include "json.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_geometry_curved.h"
 #include "fp3d_gpu_camera_math.h"
@@ -26,6 +30,36 @@
 #include "rng.h"
 #include "sdltiles.h"
 #include "type_id.h"
+
+TEST_CASE( "fp3d_world_atlas_preserves_pixel_boundaries_and_restores_map_filter",
+           "[fp3d][materials][nogame]" )
+{
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 6, 1, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    SDL_Texture_Ptr sheet( SDL_CreateTexture( renderer.get(), SDL_PIXELFORMAT_RGBA32,
+                           SDL_TEXTUREACCESS_STATIC, 2, 1 ) );
+    REQUIRE( sheet );
+    const std::array<Uint8, 8> pixels{ 255, 0, 0, 255, 0, 0, 255, 255 };
+    REQUIRE( SDL_UpdateTexture( sheet.get(), nullptr, pixels.data(), 8 ) );
+    REQUIRE( SDL_SetTextureScaleMode( sheet.get(), SDL_SCALEMODE_LINEAR ) );
+    const SDL_Rect dst{ 0, 0, 6, 1 };
+    {
+        const fp3d_materials::atlas_copy_scope copy( renderer.get() );
+        REQUIRE( RenderTextureRotatedPixels( renderer.get(), sheet.get(), nullptr, &dst,
+                                            0, nullptr, SDL_FLIP_NONE ) == 0 );
+    }
+    SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
+    REQUIRE( SDL_GetTextureScaleMode( sheet.get(), &mode ) );
+    CHECK( mode == SDL_SCALEMODE_LINEAR );
+    std::array<Uint8, 24> row{};
+    REQUIRE( ReadRenderPixels( renderer.get(), &dst, SDL_PIXELFORMAT_RGBA32, row.data(), 24 ) == 0 );
+    for( int x = 0; x < 6; ++x ) {
+        CHECK( row[x * 4] == ( x < 3 ? 255 : 0 ) );
+        CHECK( row[x * 4 + 2] == ( x < 3 ? 0 : 255 ) );
+    }
+}
 
 TEST_CASE( "fp3d_auxiliary_worker_owns_pixels_until_one_batch_is_consumed",
            "[fp3d][materials][terrain_thread][nogame]" )
@@ -714,6 +748,62 @@ TEST_CASE( "fp3d_material_request_groups_preserve_distinct_recipes", "[fp3d][mat
     CHECK( fp3d_materials::lookup_gpu( "$plant:t_grass" ) );
 }
 
+#if defined(_WIN32)
+TEST_CASE( "fp3d_udp_furniture_keeps_local_profile_after_peer_map_delta",
+           "[fp3d][furniture][mp_map]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace fp3d_models;
+    const auto saved = current();
+    on_out_of_scope restore( [saved] { active.store( saved ); } );
+    peer_map server;
+    peer_view guest;
+    peer_pose self;
+    self.id = 1;
+    self.layers = { "player_male" };
+    active.store( identify( "UNDEAD_PEOPLE_BASE" ) );
+    for( const char *id : { "f_sink", "f_washer", "f_server", "f_fridge", "f_toilet",
+                            "f_mannequin" } ) {
+        CAPTURE( id );
+        const auto local = fp3d_furniture::describe( id );
+        REQUIRE( local );
+        const auto &parts = object_parts( local->shape, id );
+        REQUIRE( parts.size() >= 4 );
+        if( local->shape == fp3d_furniture::kind::washer ) {
+            CHECK( parts[2].horizontal );
+            CHECK( parts[3].horizontal );
+            CHECK( &parts == &object_parts( local->shape, "f_dryer" ) );
+        }
+        visible_map next;
+        auto &tile = next[{ 0, 0 }];
+        tile.first = "t_floor";
+        tile.second = id;
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        out.member( "base", server.version );
+        out.member( "version", server.version + 1 );
+        out.member( "z", 0 );
+        server.write_cells( out, next, !server.version );
+        out.end_object();
+        REQUIRE( guest.apply_terrain( data.str(), !server.version ) );
+        server.cells = std::move( next );
+        ++server.version;
+        const auto scene = capture_peer_scene( guest, { self }, false );
+        REQUIRE( scene.cells.size() == 1 );
+        const auto &remote = scene.cells.front().furniture;
+        REQUIRE( remote );
+        CHECK( remote->id == id );
+        CHECK( remote->shape == local->shape );
+        CHECK( &object_parts( remote->shape, remote->id ) == &parts );
+        active.store( identify( "UltimateCataclysm" ) );
+        CHECK( &object_parts( remote->shape, remote->id ) != &parts );
+        active.store( identify( "UNDEAD_PEOPLE_BASE" ) );
+        CHECK( &object_parts( remote->shape, remote->id ) == &parts );
+    }
+}
+#endif
+
 // Requires the full gfx distribution. No display, GPU device or world is opened.
 TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native_atlas]" )
 {
@@ -945,7 +1035,9 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                     REQUIRE( body.side );
                     REQUIRE( body.back );
                     const auto row = [&]( float v ) {
-                        return ( v - slot->top ) / ( slot->bottom - slot->top ) * 31.f;
+                        // A 32px sprite is centred at offset 16 in its 64px
+                        // atlas slot. No resampling to the padded span.
+                        return ( v - ( slot->top + slot->bottom ) * .5f ) * 2048.f + 16.f;
                     };
                     CHECK( row( body.top->top ) >= 11.5f );
                     CHECK( row( body.top->bottom ) < 18.f );
@@ -1005,14 +1097,54 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                     CHECK( ( uv.top->top != uv.side->top || uv.front->top != uv.side->top ) );
                 }
             } else if( fp3d_models::undead() ) {
-                for( const char *id : { "f_chest", "f_foot_locker", "f_autoclave", "f_sample_freezer" } ) {
+                // Lids and panels now live on separate pieces. Validate the
+                // actual exposed faces, including changes to the door indices.
+                const auto split = []( const char *id, unsigned lid, unsigned door ) {
                     CAPTURE( id );
-                    const auto f = lookup_furniture_gpu( id, 0 );
-                    REQUIRE( f.top );
-                    REQUIRE( f.front );
-                    REQUIRE( f.side );
-                    CHECK( f.top->bottom < f.front->top );
-                    CHECK( f.side->right - f.side->left < f.front->right - f.front->left );
+                    const auto top = lookup_furniture_gpu( id, lid ).top;
+                    const auto panel = lookup_furniture_gpu( id, door );
+                    REQUIRE( top );
+                    REQUIRE( panel.front );
+                    REQUIRE( panel.side );
+                    REQUIRE( panel.back );
+                    CHECK( top->bottom < panel.front->top );
+                    CHECK( panel.side->right - panel.side->left < panel.front->right - panel.front->left );
+                    CHECK( panel.back->left == panel.side->left );
+                    CHECK( panel.back->right == panel.side->right );
+                };
+                split( "f_chest", 1, 0 );
+                split( "f_foot_locker", 1, 0 );
+                split( "f_autoclave", 0, 1 );
+                split( "f_sample_freezer", 0, 1 );
+                split( "f_washer", 0, 1 );
+                split( "f_dryer", 0, 1 );
+                split( "f_oven", 0, 2 );
+                split( "f_server", 0, 3 );
+                split( "f_fridge", 0, 2 );
+                split( "f_dishwasher", 0, 2 );
+                CHECK( has_undead_panels( "f_mannequin" ) );
+                const auto head = lookup_furniture_gpu( "f_mannequin", 0 );
+                REQUIRE( head.top );
+                REQUIRE( head.front );
+                REQUIRE( head.side );
+                REQUIRE( head.back );
+                CHECK( head.top->bottom < head.front->top );
+                CHECK( head.side->right < head.front->right );
+                CHECK( head.back->right == head.side->right );
+                CHECK( ( head.front->right - head.front->left ) * 2048 == Approx( 6.9375f ) );
+                // These rows span 30 original texels on a 32px frame, and
+                // 29 texels on a padded 64x80 frame. Neither may be rescaled.
+                const auto controls = lookup_furniture_gpu( "f_washer", 1 ).front;
+                const auto freezer = lookup_furniture_gpu( "f_fridge", 2 ).front;
+                REQUIRE( controls );
+                REQUIRE( freezer );
+                CHECK( ( controls->right - controls->left ) * 2048 == Approx( 29.9375f ) );
+                CHECK( ( freezer->right - freezer->left ) * 2048 == Approx( 28.9375f ) );
+                for( const auto *id : { "f_arcade_machine", "f_air_compressor", "f_mailbox",
+                                       "f_planter", "f_planter_seed", "f_planter_mature",
+                                       "f_planter_seedling", "f_planter_harvest" } ) {
+                    CAPTURE( id );
+                    CHECK( has_undead_panels( id ) );
                 }
                 const auto lamp = lookup_furniture_gpu( "f_traffic_light", 3 );
                 const auto pole = lookup_furniture_gpu( "f_traffic_light", 1 );
@@ -1021,7 +1153,7 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                 CHECK( lamp.front->bottom < pole.side->top );
                 const auto books = lookup_furniture_gpu( "f_bookcase", 2 ).front;
                 REQUIRE( books );
-                for( unsigned i : { 0u, 1u, 3u, 4u, 5u } ) {
+                for( unsigned i : { 0u, 1u, 3u, 4u, 5u, 6u, 7u } ) {
                     CAPTURE( i );
                     const auto edge = lookup_furniture_gpu( "f_bookcase", i );
                     REQUIRE( edge.front );

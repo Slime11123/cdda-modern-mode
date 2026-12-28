@@ -76,13 +76,21 @@ class peer_pixels
                                   ( sample >> 8 ) & 31, [&]( int x, int y ) {
                     const int neighbor = at( x, y );
                     return neighbor >= 0 && !( neighbor & 2 );
+                }, [&]( int x, int y ) {
+                    const int n = at( x, y );
+                    if( n < 0 || !( n & 2 ) || ( n & 1 ) != ( sample & 1 ) ) {
+                        return std::make_pair( -1.f, 0.f );
+                    }
+                    return std::make_pair( ( ( n >> 3 ) & 31 ) / 6.f, float( ( n >> 8 ) & 31 ) );
                 } );
             }
             effects.visit_quads( [&]( const SDL_Vertex *v ) {
-                const auto &c = v->color;
+                const auto color = [&]( int i ) {
+                    const auto &c = v[i].color;
+                    return ImGui::ColorConvertFloat4ToU32( { c.r, c.g, c.b, c.a } );
+                };
                 const auto pos = [&]( int i ) { return ImVec2( v[i].position.x, v[i].position.y ); };
-                const auto color = ImGui::ColorConvertFloat4ToU32( { c.r, c.g, c.b, c.a } );
-                list.AddRectFilled( pos( 0 ), pos( 2 ), color );
+                list.AddRectFilledMultiColor( pos( 0 ), pos( 2 ), color( 0 ), color( 1 ), color( 2 ), color( 3 ) );
             } );
         }
 

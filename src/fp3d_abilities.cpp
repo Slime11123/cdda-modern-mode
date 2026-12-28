@@ -7,6 +7,8 @@
 
 #include "avatar.h"
 #include "bionics.h"
+#include "creature_tracker.h"
+#include "realtime_pull.h"
 #include "character_martial_arts.h"
 #include "item.h"
 #include "item_location.h"
@@ -34,7 +36,55 @@ std::vector<matype_id> available_styles( avatar &you ) {
     return { from_bionics.begin(), from_bionics.end() };
 }
 
+static bool is_form( const trait_id &id )
+{
+    if( id.str().find( "DRUID_SHIFTER_" ) != 0 || !id->activated_is_setup ||
+        id->transform || !id->ranged_mutation.is_empty() || !id->spawn_item.is_empty() ||
+        !id->processed_eocs.empty() || id->activated_eocs.size() != 1 || id->deactivated_eocs.size() != 1 ) {
+        return false;
+    }
+    const std::string base = "EOC_" + id.str();
+    return id->activated_eocs.front().str() == base + "_activated" &&
+           id->deactivated_eocs.front().str() == base + "_deactivated" && verified_form( id );
+}
+
+// Only actions that complete without a local selection dialog can run on the host.
+bool direct_mutation( const avatar &viewer, const trait_id &id )
+{
+    if( realtime::pull_mutation( id ) && ( !get_creature_tracker().continuous_projection() ||
+                                         viewer.in_vehicle || viewer.is_mounted() ) ) {
+        return false;
+    }
+    if( !id.is_valid() || !id->activated ) {
+        return false;
+    }
+    if( is_form( id ) ) {
+        return true;
+    }
+    if( !id->deactivated_eocs.empty() ) {
+        return false;
+    }
+    if( id->transform && ( !id->transform->target.is_valid() ||
+        ( id->transform->active && !id->transform->target->processed_eocs.empty() ) ) ) {
+        return false;
+    }
+    if( viewer.has_active_mutation( id ) ) {
+        return true;
+    }
+    if( !id->activated_eocs.empty() || !id->processed_eocs.empty() ||
+        !id->ranged_mutation.is_empty() || id.str() == "BURROW" || id.str() == "BURROWLARGE" ) {
+        return false;
+    }
+    return true;
+}
+
 bool mutation_ready( const avatar &you, const trait_id &id ) {
+    // Failed transformations normally queue a future deactivation. Avoid
+    // transient powered states on the network and never block reverting.
+    if( !you.has_active_mutation( id ) && is_form( id ) &&
+        ( you.magic->available_mana() < 50 || you.has_trait( trait_id( "DRUID_SHIFTER_MANA_REDUCER" ) ) ) ) {
+        return false;
+    }
     return you.has_active_mutation( id ) ||
            ( you.can_power_mutation( id ) &&
              ( !id->hunger || you.get_kcal_percent() >= .8f ) &&
@@ -133,6 +183,9 @@ bool execute( avatar &you, const ability_request &request, bool &close )
             } else {
                 add_msg( m_neutral, string_format( ( *id )->activation_msg, you.mutation_name( *id ) ) );
                 you.activate_mutation( *id );
+            }
+            if( is_form( *id ) && you.activity.id() == activity_id( "ACT_GENERIC_EOC" ) ) {
+                you.activity.name = "realtime_shapeshift";
             }
             success = true;
         }

@@ -113,6 +113,8 @@ struct peer_tile {
     std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
     // Host terrain and furniture flags for this visible cell. Up = 1, down = 2.
     int stair_directions = 0;
+    enum : int { can_hold = 1, can_wear = 2, can_use = 4 };
+    int ground_actions = 0;
     bool washable = false;
     bool revivable = false; // Any visible item in the stack, including buried corpses.
     // Client-only autotiling. Never affects host interaction revisions.
@@ -121,6 +123,7 @@ struct peer_tile {
     uint8_t furniture_connections = 0;
     uint8_t furniture_rotation = 0;
     bool offers_stairs( int direction ) const;
+    bool offers_vault() const;
     void capture_vehicle_door( const vpart_position &vp, bool outside );
     void capture_parked_access( map &here, const avatar &viewer, const vpart_position &vp );
     bool operate_vehicle_door( avatar &viewer, map &here, const vpart_position &vp ) const;
@@ -138,6 +141,7 @@ struct peer_tile {
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
                writing == other.writing && stair_directions == other.stair_directions &&
                washable == other.washable && revivable == other.revivable &&
+               ground_actions == other.ground_actions &&
                rotation == other.rotation && remembered == other.remembered &&
                trap_id == other.trap_id && field_id == other.field_id && intensity == other.intensity && cargo == other.cargo &&
                vehicle_bench == other.vehicle_bench &&
@@ -307,6 +311,7 @@ struct creature_pose : peer_pose {
     std::optional<float> action_progress;
     bool melee_windup = false;
     int fall_frame = -1;
+    int attack_frame = -1;
     std::string stance;
     std::vector<std::string> effects;
     std::string attitude;
@@ -405,6 +410,7 @@ struct peer_view {
     std::chrono::steady_clock::time_point inventory_deadline{};
     int inventory_start_page = 0;
     action_id inventory_start_action{};
+    std::uint64_t ground_action_id = 0;
     // The temporary guest WORLD is destroyed before the first playable frame.
     std::vector<mod_id> room_mods;
     std::uint64_t pickup_request = 0;

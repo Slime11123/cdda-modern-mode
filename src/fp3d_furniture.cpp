@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include "fp3d_model_profile.h"
+#include "fp3d_wooden_mannequin.h"
 #include <unordered_map>
 #include <utility>
 #include "mapdata.h"
@@ -1105,6 +1106,13 @@ const std::vector<fp3d_furniture::part> &fp3d_models::native_object_parts(
         static const auto two = bunks( 2, native_parts( kind::bed ) );
         static const auto three = bunks( 3, native_parts( kind::bed ) );
         return bunk_levels( id ) == 3 ? three : two;
+    }
+    if( undead() ) {
+        // Art IDs and their looks_like variants share immutable layouts. Build
+        // this table only on the first UDP scene, never on another profile.
+#include "fp3d_undead_models.inc"
+        const auto found = layouts.find( id );
+        return found == layouts.end() ? parts( k ) : *found->second;
     }
     if( k == kind::sink && id == "f_sink_gravity" ) {
         static const auto tank = [] {

@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_SPELL_MODE_H
 #define CATA_SRC_FP3D_SPELL_MODE_H
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,6 +35,15 @@ book capture( avatar &who );
 struct selection : entry {
     std::string name;
     std::string price;
+    std::uint64_t locked_monster = 0;
+
+    bool lock_on_press( std::uint64_t entity ) {
+        if( automatic || locked_monster || !entity ) {
+            return false;
+        }
+        locked_monster = entity;
+        return true;
+    }
 };
 inline std::optional<selection> selected;
 

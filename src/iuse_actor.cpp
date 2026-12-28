@@ -4037,10 +4037,11 @@ std::optional<int> heal_actor::use( Character *p, item &it, map *here,
 
     Character &patient = get_patient( *p, here, pos );
     const auto *choice = realtime::choice_for( p );
-    const bool remote_spell = choice && choice->remote && choice->spell_name == "druid_disinfectant";
-    const bodypart_str_id hpp = remote_spell ? bodypart_str_id( choice->part ) :
+    const bool selected_wound = choice && ( choice->remote || !choice->part.empty() ) &&
+                                choice->spell_name == "druid_disinfectant";
+    const bodypart_str_id hpp = selected_wound ? bodypart_str_id( choice->part ) :
                                 use_healing_item( *p, patient, it, false ).id();
-    if( remote_spell && ( &patient != p || !hpp.is_valid() || !can_treat_self( *p, hpp.id() ) ) ) {
+    if( selected_wound && ( &patient != p || !hpp.is_valid() || !can_treat_self( *p, hpp.id() ) ) ) {
         return std::nullopt;
     }
     if( hpp == bodypart_str_id::NULL_ID() ) {

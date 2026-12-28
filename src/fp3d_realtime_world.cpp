@@ -118,6 +118,97 @@
 #include "vehicle.h"
 #include "vpart_position.h"
 
+namespace
+{
+// Show geometry, not the occupied squares consulted by random_spell_targets.
+// A missing dot must not give away a creature the caster cannot see.
+std::set<tripoint_bub_ms> random_search_area( spell_effect::override_parameters params,
+        const tripoint_bub_ms &center )
+{
+    params.aoe_radius = params.range;
+    auto area = spell_effect::spell_effect_blast( params, center, center );
+    area.erase( center );
+    return area;
+}
+
+std::set<tripoint_bub_ms> random_cast_area( const spell &sp, avatar &caster )
+{
+    const auto origin = caster.pos_bub();
+    const spell_effect::override_parameters params( sp, caster );
+    auto centers = random_search_area( params, origin );
+    if( sp.effect() != "summon" ) {
+        return centers;
+    }
+    // A random summon first chooses a ground tile, then scatters around it.
+    // This union is an envelope. Occupancy is resolved only during casting.
+    std::set<tripoint_bub_ms> area;
+    map &here = get_map();
+    for( const auto &p : centers ) {
+        if( here.inbounds( p ) && caster.sees( here, p ) && !here.veh_at( p ) ) {
+            area.merge( spell_effect::spell_effect_blast( params, origin, p ) );
+        }
+    }
+    area.erase( origin );
+    return area;
+}
+
+// The eight vortex effects pick a random hostile around the aimed square.
+// Draw the union of their search areas, never the list of actual occupants.
+std::set<tripoint_bub_ms> vortex_search_area( const spell &sp, avatar &caster,
+        const tripoint_bub_ms &center )
+{
+    std::set<tripoint_bub_ms> area;
+    std::set<std::pair<int, bool>> shapes;
+    for( const auto &extra : sp.id()->additional_spells ) {
+        if( !extra.id.is_valid() || extra.self ) {
+            continue;
+        }
+        const spell child = extra.get_spell( caster, sp.get_effective_level() );
+        if( !child.has_flag( spell_flag::RANDOM_TARGET ) || child.has_flag( spell_flag::RANDOM_AOE ) ) {
+            continue;
+        }
+        const spell_effect::override_parameters params( child, caster );
+        if( shapes.emplace( params.range, params.ignore_walls ).second ) {
+            area.merge( random_search_area( params, center ) );
+        }
+    }
+    return area;
+}
+
+// area_push walks passable neighbours from the target, independently of
+// the parent's cone. The repeated push covers the same ground both times.
+void preview_pressure_wave( fp3d_spell_mode::preview &result, const spell &sp, avatar &caster,
+                            const tripoint_bub_ms &center, const std::set<tripoint_bub_ms> &cone )
+{
+    map &here = get_map();
+    for( const auto &extra : sp.id()->additional_spells ) {
+        if( extra.id.str() != "shipwrecker_push" || !extra.id.is_valid() ||
+            extra.id->effect_name != "area_push" ) {
+            continue;
+        }
+        area_expander wave;
+        wave.max_range = extra.get_spell( caster, sp.get_effective_level() ).aoe( caster );
+        if( wave.max_range <= 0 ) {
+            return;
+        }
+        wave.run( center );
+        // A guest's daylight sight can extend beyond its synchronized map.
+        // Intersect the unique expansion nodes with the same square as peer_map
+        // before counting or sending them. Do not truncate a row mid-wave.
+        const auto origin = caster.pos_bub();
+        for( const auto &node : wave.area ) {
+            const auto &p = node.position;
+            if( std::abs( p.x() - origin.x() ) <= MAX_VIEW_DISTANCE &&
+                std::abs( p.y() - origin.y() ) <= MAX_VIEW_DISTANCE &&
+                !cone.count( p ) && here.inbounds( p ) && caster.sees( here, p ) ) {
+                result.wave.push_back( here.get_abs( p ) );
+            }
+        }
+        break;
+    }
+}
+} // namespace
+
 fp3d_spell_mode::preview fp3d_spell_mode::footprint( avatar &caster, const spell &sp,
         const tripoint_abs_ms &target, const std::string &source_type )
 {
@@ -127,6 +218,20 @@ fp3d_spell_mode::preview fp3d_spell_mode::footprint( avatar &caster, const spell
     const auto tile = here.get_bub( target );
     const bool automatic = tile == caster.pos_bub() && realtime::peer_centered_spell( caster, sp ) &&
                            ( sp.range( caster ) <= 0 || sp.is_valid_target( spell_target::none ) );
+    if( realtime::peer_random_spell( sp ) ) {
+        if( tile != caster.pos_bub() || caster.is_blind() || !source_type.empty() ) {
+            return result;
+        }
+        result.variable = true;
+        for( const auto &p : random_cast_area( sp, caster ) ) {
+            if( here.inbounds( p ) && caster.sees( here, p ) &&
+                ( sp.effect() != "summon" || ( here.passable( p ) && !here.veh_at( p ) ) ) ) {
+                result.area.push_back( here.get_abs( p ) );
+            }
+        }
+        result.valid = !result.area.empty();
+        return result;
+    }
     if( sp.id().str() == "druid_summon_brambles" ) {
         if( !realtime::valid_script_tile( caster, sp, target ) ) {
             return result;
@@ -167,10 +272,10 @@ fp3d_spell_mode::preview fp3d_spell_mode::footprint( avatar &caster, const spell
         result.valid = realtime::equipped_spell_target( caster, sp, tile );
     }
     // Never pre-roll a variable area or a teleport landing site.
-    // Shipwrecker also moves objects throughout an expanding wave. The
-    // attack cone alone would misrepresent its reach.
-    result.variable = sp.has_flag( spell_flag::RANDOM_AOE ) || sp.has_flag( spell_flag::WONDER ) ||
-                      sp.id().str() == "storm_shipwrecker";
+    const bool vortex = sp.id().str() == "voidmage_horizon_vortex" &&
+                        sp.get_src().str() == "magiclysm" && sp.has_flag( spell_flag::WONDER );
+    const bool shipwrecker = sp.id().str() == "storm_shipwrecker" && sp.get_src().str() == "magiclysm";
+    result.variable = sp.has_flag( spell_flag::RANDOM_AOE ) || sp.has_flag( spell_flag::WONDER );
     if( sp.effect() == "dash" && realtime::peer_ground_spell( sp ) ) {
         for( const auto &p : realtime::spell_dash_path( caster, tile ) ) {
             result.area.push_back( here.get_abs( p ) );
@@ -178,19 +283,20 @@ fp3d_spell_mode::preview fp3d_spell_mode::footprint( avatar &caster, const spell
         result.valid = !result.area.empty();
         return result;
     }
-    if( result.variable ) {
+    if( result.variable && !vortex ) {
         return result;
     }
     if( sp.effect() == "short_range_teleport" && sp.has_flag( spell_flag::TARGET_TELEPORT ) &&
         sp.aoe( caster ) > 0 ) {
         result.variable = true;
     }
-    auto area = calculate_spell_effect_area( sp, tile, caster );
+    auto area = vortex ? vortex_search_area( sp, caster, tile ) :
+                calculate_spell_effect_area( sp, tile, caster );
     include_spell_impacts( sp, tile, caster, area, true );
     // A moving enemy can carry the secondary blast beyond the first circle.
     // Keep the visible footprint and flag danger without exposing hidden actors.
     const bool check_party = !realtime::online_guests().empty() &&
-                             ( automatic || sp.id().str() == "kelvinist_set_everyone_on_fire" ) &&
+                             ( automatic || shipwrecker || sp.id().str() == "kelvinist_set_everyone_on_fire" ) &&
                              !realtime::peer_support_spell( sp );
     if( sp.effect() == "summon" ) {
         filter_peer_summon_sites( sp, tile, area );
@@ -210,6 +316,21 @@ fp3d_spell_mode::preview fp3d_spell_mode::footprint( avatar &caster, const spell
             }
             result.area.push_back( here.get_abs( p ) );
         }
+    }
+    // Actor-only blasts and beams lose their empty tiles in
+    // calculate_spell_effect_area. Show the whole shape without treating
+    // those extra tiles as victims in the party check above.
+    if( sp.get_src().str() == "magiclysm" && !sp.is_valid_target( spell_target::ground ) &&
+        ( sp.is_valid_target( spell_target::hostile ) || sp.is_valid_target( spell_target::ally ) ) &&
+        ( sp.shape() == spell_shape::line || sp.aoe( caster ) > 0 ) ) {
+        for( const auto &p : sp.effect_area( caster.pos_bub(), tile, caster ) ) {
+            if( !area.count( p ) && p.z() == tile.z() && here.inbounds( p ) && caster.sees( here, p ) ) {
+                result.area.push_back( here.get_abs( p ) );
+            }
+        }
+    }
+    if( shipwrecker && !result.area.empty() ) {
+        preview_pressure_wave( result, sp, caster, tile, area );
     }
     return result;
 }
@@ -357,10 +478,7 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
         // Only requests with all choices already made can run inside a simulation step.
         const auto *bio = std::get_if<fp3d_abilities::bionic_request>( ability );
         const auto *trait = std::get_if<trait_id>( ability );
-        if( ( trait && ( ( trait->str() != "TREE_COMMUNION" && trait->str() != "ARVORE_FOREST_MAPPING" &&
-                            !realtime::pull_mutation( *trait ) ) ||
-                         !trait->is_valid() || !( *trait )->activated_eocs.empty() ||
-                         ( *trait )->transform ) ) ||
+        if( ( trait && !fp3d_abilities::direct_mutation( actor, *trait ) ) ||
             ( bio && ( bio->control != fp3d_abilities::bionic_control::fuel || !bio->fuel_percent ) ) ) {
             return fp3d_ui::text( "This action is unavailable in the realtime preview.",
                                    "实时预览暂不支持此操作。" );
@@ -451,7 +569,8 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
             return _( "The item is no longer available." );
         }
         item_location target = items.items.front().first;
-        if( items.use_method == fp3d_inventory::drink_contents ) {
+        if( items.use_method == fp3d_inventory::drink_contents ||
+            items.use_method == fp3d_inventory::purify_selected ) {
             std::string feedback;
             fp3d_inventory::execute( items, actor, here, &feedback );
             return feedback;
@@ -531,6 +650,11 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
 
 std::optional<tripoint_bub_ms> spell_pointer( map &here, int range )
 {
+    const auto &mode = fp3d_spell_mode::selected;
+    if( mode && mode->locked_monster ) {
+        const auto *mon = realtime::visible_spell_monster( get_avatar(), mode->locked_monster );
+        return mon ? std::optional<tripoint_bub_ms>( mon->pos_bub() ) : std::nullopt;
+    }
     if( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) {
         const auto tile = fp3d_compositor::firing_target( range );
         return tile ? std::optional<tripoint_bub_ms>( here.get_bub( *tile ) ) : std::nullopt;
@@ -548,8 +672,16 @@ std::optional<tripoint_bub_ms> spell_pointer( map &here, int range )
     return tile ? std::optional<tripoint_bub_ms>( here.get_bub( *tile ) ) : std::nullopt;
 }
 
-bool begin_pointer_spell( avatar &who, map &here, const spell_id &id )
+} // namespace
+
+bool fp3d_spell_mode::begin_pointer_spell( avatar &who, const std::string &name,
+        const std::optional<tripoint_bub_ms> &pointer )
 {
+    const spell_id id( name );
+    if( who.in_vehicle || !id.is_valid() ) {
+        return false;
+    }
+    map &here = get_map();
     who.magic->clear_opens_spellbook_data();
     get_event_bus().send<event_type::opens_spellbook>( who.getID() );
     who.magic->evaluate_opens_spellbook_data();
@@ -565,7 +697,7 @@ bool begin_pointer_spell( avatar &who, map &here, const spell_id &id )
     std::optional<tripoint_bub_ms> destination;
     if( sp.range( who ) > 0 && !sp.is_valid_target( spell_target::none ) &&
         !sp.has_flag( spell_flag::RANDOM_TARGET ) ) {
-        destination = spell_pointer( here, sp.range( who ) );
+        destination = pointer;
         if( !destination || !realtime::pointer_spell_target( who, sp, *destination ) ) {
             add_msg( m_info, fp3d_ui::text( "Invalid spell target or out of range.", "法术目标无效、受阻或超出射程。" ) );
             return false;
@@ -573,7 +705,7 @@ bool begin_pointer_spell( avatar &who, map &here, const spell_id &id )
     }
     std::optional<tripoint_abs_ms> script_tile;
     if( realtime::script_aim( id.str() ) && sp.get_src().str() == "magiclysm" ) {
-        const auto tile = spell_pointer( here, realtime::ui_spell_range( who, sp ) );
+        const auto &tile = pointer;
         if( !tile || !realtime::valid_script_tile( who, sp, here.get_abs( *tile ) ) ) {
             add_msg( m_info, fp3d_ui::text( "Invalid spell target or out of range.", "法术目标无效、受阻或超出射程。" ) );
             return false;
@@ -594,6 +726,8 @@ bool begin_pointer_spell( avatar &who, map &here, const spell_id &id )
     return true;
 }
 
+namespace
+{
 realtime::combat_intent sample_combat( avatar &actor, const map &here,
                                       realtime::world_position origin, const realtime_frame_input &input )
 {
@@ -853,6 +987,7 @@ bool game::run_realtime_world( int day_minutes )
         fp3d_realtime_2d_pose::clear();
         fp3d_compositor::set_realtime_aim_steadiness( std::nullopt, false );
         fp3d_hud::set_realtime_activity_time( std::nullopt );
+        fp3d_hud::displayed_work_offer = 0;
         set_realtime_pointer_reticle( std::nullopt );
     } );
     // Only interpolate confirmed on-foot positions. The map origin can change
@@ -881,6 +1016,7 @@ bool game::run_realtime_world( int day_minutes )
     std::uint64_t last_thrust = 0;
     wall_clock::time_point next_spell_preview{};
     std::string preview_spell;
+    std::string preview_source;
     std::optional<tripoint_abs_ms> preview_origin;
     const auto publish_presentation = [&]( bool weapon_raised, bool advanced = false ) {
         if( !advanced ) {
@@ -923,6 +1059,7 @@ bool game::run_realtime_world( int day_minutes )
                           realtime::wand_spell( u, selected->wand ) : std::nullopt;
         if( spell_aim && ( wand || ( selected->wand.empty() && u.magic->knows_spell( spell_id( selected->id ) ) &&
             ( !selected->automatic || realtime::script_aim( selected->id ) ||
+              realtime::peer_random_spell( u.magic->get_spell( spell_id( selected->id ) ) ) ||
               realtime::peer_centered_spell( u, u.magic->get_spell( spell_id( selected->id ) ) ) ) ) ) ) {
             const auto &sp = wand ? *wand : u.magic->get_spell( spell_id( selected->id ) );
             std::optional<tripoint_bub_ms> tile;
@@ -941,10 +1078,11 @@ bool game::run_realtime_world( int day_minutes )
             if( !tile ) {
                 overlay.reset();
             } else if( !overlay || overlay->target != m.get_abs( *tile ) || preview_spell != selected->id ||
-                       preview_origin != u.pos_abs() || now >= next_spell_preview ) {
+                       preview_source != selected->wand || preview_origin != u.pos_abs() || now >= next_spell_preview ) {
                 overlay = fp3d_spell_mode::footprint( u, sp, m.get_abs( *tile ), selected->wand );
                 preview_origin = u.pos_abs();
                 preview_spell = selected->id;
+                preview_source = selected->wand;
                 next_spell_preview = now + std::chrono::milliseconds( 100 );
             }
         } else {
@@ -1757,8 +1895,12 @@ bool game::run_realtime_world( int day_minutes )
             }
         }
 
-        const bool vehicle_controls = !fp3d_compositor::view_3d() && use_tiles &&
-                                      tilecontext && !tilecontext->is_isometric();
+        // In 3D only a driver station should take E away from the camera target.
+        const bool tile_vehicle_controls = !fp3d_compositor::view_3d() && use_tiles &&
+                                           tilecontext && !tilecontext->is_isometric();
+        const bool vehicle_controls = tile_vehicle_controls ||
+                                      ( fp3d_compositor::view_3d() &&
+                                        ( !u.in_vehicle || fp3d_input::vehicle_controls_at( u, m ) ) );
         const auto show_tile_target = [&]( const fp3d_targeting::target &target ) {
             if( !fp3d_interaction::context_target_valid( target, u, m ) ) {
                 return false;
@@ -1992,8 +2134,7 @@ bool game::run_realtime_world( int day_minutes )
                 }
                 command.local_interaction = true;
                 authority.stage_local_interaction( command.sequence, [&, request]( avatar &actor, map &here ) {
-                    if( !realtime_interaction_interrupted && authority.can_start_interaction() &&
-                        !fp3d_compositor::view_3d() ) {
+                    if( !realtime_interaction_interrupted && authority.can_start_interaction() ) {
                         request.first.apply_driving_action( actor, here, request.second );
                     }
                 } );
@@ -2100,13 +2241,29 @@ bool game::run_realtime_world( int day_minutes )
                 ( chosen_spell && input.cancel_pressed ) ) {
                 if( input.cancel_pressed && !u.activity ) {
                     chosen_spell.reset();
-                } else if( chosen_spell && input.aim_held && input.primary_with_aim && input.primary_pressed && input.primary_held &&
-                           !input.cancel_pressed && !moving && !vehicle_controls &&
+                } else if( chosen_spell && input.aim_held && input.primary_with_aim && input.primary_pressed &&
+                           !input.cancel_pressed && !moving && !u.in_vehicle &&
                            !fp3d_multiplayer::chat::typing() && authority.can_start_interaction() ) {
                     authority.cancel_local_travel();
-                    const auto tile = chosen_spell->wand.empty() ? std::nullopt : spell_pointer( m, chosen_spell->range );
-                    if( chosen_spell->wand.empty() ? begin_pointer_spell( u, m, spell_id( chosen_spell->id ) ) :
-                        tile && realtime::start_wand_cast( u, chosen_spell->wand, chosen_spell->id, *tile ) ) {
+                    const auto tile = chosen_spell->automatic && !realtime::script_aim( chosen_spell->id ) ?
+                                      std::nullopt : spell_pointer( m, chosen_spell->range );
+                    const auto *mon = tile && !chosen_spell->automatic ?
+                                      get_creature_tracker().creature_at<monster>( *tile ) : nullptr;
+                    bool acquired = false;
+                    if( mon && !chosen_spell->locked_monster && !mon->is_hallucination() && u.sees( m, *mon ) ) {
+                        const auto wand = chosen_spell->wand.empty() ? std::nullopt :
+                                          realtime::wand_spell( u, chosen_spell->wand );
+                        if( wand || chosen_spell->wand.empty() ) {
+                            const auto &sp = wand ? *wand : u.magic->get_spell( spell_id( chosen_spell->id ) );
+                            if( realtime::pointer_spell_target( u, sp, *tile ) ) {
+                                acquired = chosen_spell->lock_on_press( mon->realtime_entity_id() );
+                            }
+                        }
+                    }
+                    if( !acquired && input.primary_held && ( chosen_spell->wand.empty() ?
+                        fp3d_spell_mode::begin_pointer_spell( u, chosen_spell->id, tile ) :
+                        tile && realtime::start_wand_cast( u, chosen_spell->wand, chosen_spell->id, *tile ) ) &&
+                        ( !chosen_spell->locked_monster || realtime::bind_spell_monster( u, chosen_spell->locked_monster ) ) ) {
                         held_spell = chosen_spell->id;
                     }
                 }
@@ -2348,6 +2505,10 @@ bool game::run_realtime_world( int day_minutes )
                 u.cancel_activity();
                 held_spell.clear();
             }
+        }
+        if( chosen_spell && chosen_spell->locked_monster &&
+            ( !spell_aim || !realtime::visible_spell_monster( u, chosen_spell->locked_monster ) ) ) {
+            chosen_spell->locked_monster = 0;
         }
         pending_action |= spell_aim;
         // A hold can span several steps before it produces a command.

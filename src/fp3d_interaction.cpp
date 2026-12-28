@@ -1172,9 +1172,16 @@ std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::tar
                        here.accessible_items( p ) && here.could_see_items( p, you );
     const bool items = items_on_map || ( object && has_pickup_storage( here, p ) &&
                                        here.accessible_items( p ) && here.could_see_items( p, you ) );
+    const auto &objects = here.maptile_at( p ).get_items();
     const bool corpse = items_on_map && target.type != fp3d_targeting::kind::furniture &&
                         !here.has_flag( ter_furn_flag::TFLAG_SEALED, p ) &&
-                        here.maptile_at( p ).get_uppermost_item().is_corpse();
+                        here.field_at( p ).displayed_field_type()->display_items &&
+                        std::any_of( objects.begin(), objects.end(), []( const item &it ) {
+        return it.is_corpse();
+    } );
+    const bool vault = surface && ( here.has_furn( p ) ?
+                                  here.furn( p )->has_examine( iexamine::chainfence ) :
+                                  here.ter( p )->has_examine( iexamine::chainfence ) );
     const bool examine = surface && ( target.type == fp3d_targeting::kind::appliance ||
                                      here.has_furn( p ) || opens || closes ||
                                      ( !here.ter( p ).obj().has_examine( iexamine::none ) &&
@@ -1189,7 +1196,8 @@ std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::tar
             { fp3d_ui::text( "Open", "打开" ), fp3d_ui::text( "Open the target door, window, or container.", "打开目标门窗或容器，沿用原版规则。" ), ACTION_OPEN, nullptr, opens, opens },
             { fp3d_ui::text( "Close", "关闭" ), fp3d_ui::text( "Close the target door, window, or container.", "关闭目标门窗或容器，沿用原版规则。" ), ACTION_CLOSE, nullptr, closes, closes },
             { fp3d_ui::text( "Talk", "交谈" ), fp3d_ui::text( "Talk to this person. Trading and recruitment keep their usual confirmation steps.", "与此人物交谈；交易和招募仍由原版确认。" ), ACTION_CHAT, nullptr, person != nullptr, person != nullptr },
-            { fp3d_ui::text( "Examine / Search", "查看 / 搜索" ), fp3d_ui::text( "Examine the target or search the container.", "查看目标或搜索容器，沿用原版检查。" ), ACTION_EXAMINE_AND_PICKUP, nullptr, examine, examine },
+            { vault ? fp3d_ui::text( "Climb over obstacle", "翻越障碍物" ) :
+              fp3d_ui::text( "Examine / Search", "查看 / 搜索" ), fp3d_ui::text( "Examine the target or search the container.", "查看目标或搜索容器，沿用原版检查。" ), ACTION_EXAMINE_AND_PICKUP, nullptr, examine, examine },
             { fp3d_ui::text( "Pick Up Items", "拾取物品" ), fp3d_ui::text( "Use the ground and container icons to switch sources.", "通过地面及容器图标切换来源。" ), ACTION_PICKUP, nullptr, items, items },
             corpse ? fp3d_quick_menu::entry{ fp3d_ui::text( "Butcher", "屠宰" ), fp3d_ui::text( "Butcher corpses at the target. Tool and time requirements still apply.", "处理目标位置的尸体，沿用原版工具与耗时规则。" ),
                                             ACTION_BUTCHER, nullptr } : fp3d_quick_menu::entry{
@@ -1594,6 +1602,9 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
                                 ACTION_EXAMINE, nullptr, !you.is_mounted() } );
         } else if( examines || here.has_flag( ter_furn_flag::TFLAG_CONSOLE, p ) ) {
             const auto label = [&]() -> const char * {
+                if( surface.has_examine( iexamine::chainfence ) ) {
+                    return fp3d_ui::text( "Climb over obstacle", "翻越障碍物" );
+                }
                 if( here.has_flag( ter_furn_flag::TFLAG_CONSOLE, p ) ) {
                     return fp3d_ui::text( "Use Terminal", "操作终端" );
                 }

@@ -250,6 +250,7 @@ struct sprite {
     std::uint64_t creature_entity_id = 0;
     std::uint64_t passenger_vehicle_id = 0;
     int fall_frame = -1;
+    int attack_frame = -1;
 };
 
 // Copied from native *active* emitters while capturing the visible world.

@@ -85,9 +85,9 @@ class modern_2d_camera
             const float dy = mouse.y - ( size.y - 1 ) * .5f;
             const float distance = std::hypot( dx, dy );
             // Measure from the actual viewport edges, including on ultrawide displays.
-            // Keep the pan direction radial and ease into the outer 5% of the short side.
+            // Keep the pan direction radial and ease into the outer 6.5% of the short side.
             const int inset = std::min( { mouse.x, mouse.y, size.x - 1 - mouse.x, size.y - 1 - mouse.y } );
-            const float band = std::min( size.x, size.y ) * .05f;
+            const float band = std::min( size.x, size.y ) * .065f;
             const float t = inside ? std::clamp( 1.f - inset / band, 0.f, 1.f ) : 0.f;
             const float strength = t * t * ( 3.f - 2.f * t );
             const float reach = std::min( size.x, size.y ) * .45f;

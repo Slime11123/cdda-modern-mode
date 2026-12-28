@@ -135,10 +135,16 @@ static pathfinder pf;
 // return false if it could not find a suitable point
 static bool vertical_move_destination( const map &m, ter_furn_flag flag, tripoint_bub_ms &t )
 {
+    if( !m.inbounds_z( t.z() ) ) {
+        return false;
+    }
     const pathfinding_cache &pf_cache = m.get_pathfinding_cache_ref( t.z() );
     for( const point_bub_ms &p : closest_points_first( t.xy(), SEEX ) ) {
+        const tripoint_bub_ms t2( p, t.z() );
+        if( !m.inbounds( t2 ) ) {
+            continue;
+        }
         if( pf_cache.special[p.x()][p.y()] & ( PathfindingFlag::GoesDown | PathfindingFlag::GoesUp ) ) {
-            const tripoint_bub_ms t2( p, t.z() );
             if( m.has_flag( flag, t2 ) ) {
                 t = t2;
                 return true;
@@ -180,16 +186,13 @@ static bool is_disjoint( const Set1 &set1, const Set2 &set2 )
 }
 
 std::vector<tripoint_bub_ms> map::straight_route( const tripoint_bub_ms &f,
-        const tripoint_bub_ms &t ) const
+        const tripoint_bub_ms &destination ) const
 {
     std::vector<tripoint_bub_ms> ret;
-    if( f == t || !inbounds( f ) ) {
+    tripoint_bub_ms t = destination;
+    clip_to_bounds( t );
+    if( f == t || !inbounds( f ) || !inbounds( t ) ) {
         return ret;
-    }
-    if( !inbounds( t ) ) {
-        tripoint_bub_ms clipped = t;
-        clip_to_bounds( clipped );
-        return straight_route( f, clipped );
     }
     if( f.z() == t.z() ) {
         ret = line_to( f, t );
@@ -394,30 +397,23 @@ int map::extra_cost( const tripoint_bub_ms &cur, const tripoint_bub_ms &p,
 std::vector<tripoint_bub_ms> map::route( const Creature &who,
         const pathfinding_target &target ) const
 {
-    return route( who.pos_bub(), target, who.get_pathfinding_settings(), who.get_path_avoid() );
+    return route( who.pos_bub( *this ), target, who.get_pathfinding_settings(), who.get_path_avoid() );
 }
 
 std::vector<tripoint_bub_ms> map::route( const tripoint_bub_ms &f,
-        const pathfinding_target &target,
+        const pathfinding_target &requested,
         const pathfinding_settings &settings,
         const std::function<bool( const tripoint_bub_ms & )> &avoid ) const
 {
-    /* TODO: If the origin or destination is out of bound, figure out the closest
-     * in-bounds point and go to that, then to the real origin/destination.
-     */
     std::vector<tripoint_bub_ms> ret;
-    const tripoint_bub_ms &t = target.center;
-
-    if( f == t || !inbounds( f ) ) {
+    // Clipping to world limits cannot bring a different storey into a
+    // single-storey guest map. Never retry the same unreachable target.
+    tripoint_bub_ms t = requested.center;
+    clip_to_bounds( t );
+    if( f == t || !inbounds( f ) || !inbounds( t ) ) {
         return ret;
     }
-
-    if( !inbounds( t ) ) {
-        tripoint_bub_ms clipped = t;
-        clip_to_bounds( clipped );
-        const pathfinding_target clipped_target = { clipped, target.r };
-        return route( f, clipped_target, settings, avoid );
-    }
+    const pathfinding_target target{ t, requested.r };
     // First, check for a simple straight line on flat ground
     // Except when the line contains a pre-closed tile - we need to do regular pathing then
     if( f.z() == t.z() ) {

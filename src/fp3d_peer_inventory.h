@@ -680,6 +680,7 @@ struct inventory_snapshot {
         int pour_page = 0;
         bool more_pours = false;
         bool removable_cell = false;
+        int untreated_water = 0;
         bool dirty = false;
         std::vector<int> cell_targets{};
         struct study_option {

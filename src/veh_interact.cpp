@@ -149,8 +149,9 @@ player_activity veh_interact::serialize_activity( map &here )
     if( sel_cmd == 'p' ) {
         if( !parts_here.empty() ) {
             const vpart_reference part_here( *veh, parts_here[0] );
-            const vpart_reference displayed_part( *veh, veh->part_displayed_at( part_here.mount_pos() ) );
-            return veh_shape( here, *veh ).start( displayed_part.pos_bub( here ) );
+            if( const auto displayed = part_here.part_displayed() ) {
+                return veh_shape( here, *veh ).start( displayed->pos_bub( here ) );
+            }
         }
         return player_activity();
     }

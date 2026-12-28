@@ -331,6 +331,7 @@ struct admission_server::active_guest {
     std::uint64_t audio_sequence = 0;
     std::optional<peer_environment> environment;
     clock_type::time_point next_hud{};
+    std::uint64_t last_speed_offer = 0;
     bool announced = false;
     std::string last_roster;
 };
@@ -388,6 +389,11 @@ std::optional<fp3d_hud::activity_view> admission_server::local_activity()
 {
     return running_server ? fp3d_hud::room_activity_status( running_server->authority, get_avatar(), get_map() ) :
            fp3d_hud::activity_status( get_avatar(), get_map() );
+}
+
+bool admission_server::toggle_local_work_speed( std::uint64_t offer )
+{
+    return running_server && running_server->authority.toggle_work_speed( get_avatar(), offer );
 }
 
 std::vector<std::pair<const avatar *, std::string>> admission_server::visible_guests()
@@ -570,6 +576,10 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     }
     // Send transforms for known entities before building/compressing a map update.
     publish_map();
+    // Release or recapture everyone's pointer on the next reliable update.
+    if( viewer.last_speed_offer != authority.work_speed_offer() ) {
+        viewer.next_hud = {};
+    }
     const bool hit = realtime::guest_hit_pending( *viewer.player );
     if( hybrid && !hit && !viewer.resend_creatures && !realtime::guest_notice( *viewer.player ) &&
         viewer.terrain.payment_warning == realtime::spell_refusal::none &&
@@ -676,6 +686,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         };
         next_environment->write_changes( out, viewer.environment );
         viewer.next_hud = now + std::chrono::milliseconds( 200 );
+        viewer.last_speed_offer = authority.work_speed_offer();
         const fp3d_inventory::scoped_hotbar use( viewer.bar );
         auto hud = fp3d_hud::capture_peer( *viewer.player );
         viewer.inventory.append_markers( *viewer.player, hud );
@@ -687,10 +698,12 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         out.member( "time", hud.day_time );
         out.member( "temp", hud.temperature );
         out.member( "summary", hud.status );
+        out.member( "classic_rows", hud.expanded );
         const avatar &worker = authority.work_owner( *viewer.player );
         const auto work_id = worker.has_effect( efftype_id( "sleep" ) ) ?
                              std::string( "sleep" ) : worker.activity.id().str();
-        if( peer_activity_visible( work_id ) || &worker != viewer.player.get() ) {
+        if( peer_activity_visible( work_id ) || &worker != viewer.player.get() ||
+            ( viewer.last_speed_offer && worker.activity ) ) {
             if( const auto work = fp3d_hud::room_activity_status( authority, *viewer.player, area ) ) {
                 out.member( "work" );
                 out.start_array();
@@ -705,6 +718,10 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
                     out.write( work->assisting.work );
                 }
                 out.end_array();
+                if( work->speed_offer ) {
+                    out.member( "work_speed", work->speed_offer );
+                    out.member( "work_accelerated", work->accelerated );
+                }
             }
         }
         viewer.terrain.publish_payment( *viewer.player, out );
@@ -1200,6 +1217,7 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
         authority.detach_guest( guest.endpoint );
         join_order.erase( std::remove( join_order.begin(), join_order.end(), key ), join_order.end() );
         preparing.erase( key );
+        lobby_sent.erase( key );
         peers.erase( key );
         it = guests.erase( it );
     }
@@ -1607,6 +1625,31 @@ void admission_server::publish_roster()
             row.floors = delta.z();
         }
     };
+    // Waiting clients need phases, never map positions or character data.
+    // Connection IDs are already shared by the lobby, even for duplicate names.
+    std::ostringstream buffer;
+    JsonOut lobby( buffer );
+    lobby.start_array();
+    for( const auto &member : members ) {
+        const auto &key = member.connection_id;
+        if( member.host || key.empty() ) {
+            continue;
+        }
+        lobby.start_array();
+        lobby.write( key );
+        const auto stage = preparing.find( key );
+        lobby.write( guests.count( key ) ? std::string( "playing" ) :
+                     stage == preparing.end() ? std::string( "waiting" ) : stage->second );
+        lobby.end_array();
+    }
+    lobby.end_array();
+    const std::string phases = "lobby:" + buffer.str();
+    for( const auto &key : join_order ) {
+        if( !guests.count( key ) && lobby_sent[key] != phases &&
+            send_message( key, kind::roster, phases ) ) {
+            lobby_sent[key] = phases;
+        }
+    }
     relative_to( 0 );
     chat::publish_players( rows );
     for( const auto &[key, index] : recipients ) {
@@ -1795,6 +1838,7 @@ void admission_server::service()
             }
             join_order.erase( std::remove( join_order.begin(), join_order.end(), it->first ), join_order.end() );
             preparing.erase( it->first );
+            lobby_sent.erase( it->first );
             it = peers.erase( it );
         } else {
             ++it;
@@ -1917,7 +1961,15 @@ void admission_server::service()
                 {
                     const swap_map context( authority.guest_map( guest.endpoint ) );
                     const fp3d_inventory::scoped_hotbar use( guest.bar );
+                    const auto previous = guest.terrain.last_action;
                     if( !guest.terrain.interact( *guest.player, request->payload, &stairs, &walk, &authority ) ) {
+                        // A rejected menu action needs feedback on the initiating client.
+                        // Preserve a more specific refusal from the underlying game rule.
+                        if( guest.terrain.last_action != previous && !realtime::guest_notice( *guest.player ) ) {
+                            realtime::queue_guest_notice( *guest.player, fp3d_ui::text(
+                                "Action unavailable. Check the target, distance and requirements.",
+                                "当前无法操作，请检查目标、距离和所需条件。" ) );
+                        }
                         continue;
                     }
                     guest.interaction_inventory_revision = guest.inventory.revision;
@@ -1986,6 +2038,23 @@ void admission_server::service()
         }
     }
     publish_roster();
+}
+
+const char *admission_client::lobby_status( const fp3d_eos::member &member ) const
+{
+    using fp3d_ui::text;
+    const auto entry = lobby_states.find( member.connection_id );
+    const std::string_view stage = entry == lobby_states.end() ? "" : std::string_view( entry->second );
+    if( stage == "creating" ) {
+        return text( "Creating character", "创建角色中" );
+    }
+    if( stage == "loading" || ( member.self && entering && waiting ) ) {
+        return text( "Loading game", "载入游戏中" );
+    }
+    if( stage == "playing" || ( member.host && ready() ) || ( member.self && !admitted.id.empty() ) ) {
+        return text( "In game", "游戏中" );
+    }
+    return text( "In room", "房间中" );
 }
 
 void admission_client::report_preparation( const std::string &status ) const
@@ -2181,6 +2250,7 @@ void admission_client::service()
     if( connection.empty() ) {
         chat::clear();
         recovery_failed = false;
+        lobby_states.clear();
         connection = host.connection_id;
     }
     if( waiting && clock_type::now() > deadline ) {
@@ -2211,7 +2281,21 @@ void admission_client::service()
             return;
         }
         try {
-            if( !admitted.id.empty() && msg->type == kind::chat ) {
+            if( admitted.id.empty() && msg->type == kind::roster ) {
+                if( msg->payload == "loading" || msg->payload == "waiting" ) {
+                    lobby_states.clear();
+                    lobby_states[connection] = msg->payload;
+                } else if( msg->payload.compare( 0, 6, "lobby:" ) == 0 ) {
+                    std::map<std::string, std::string> next;
+                    const auto list = json_loader::from_string( msg->payload.substr( 6 ) ).get_array();
+                    for( const JsonArray row : list ) {
+                        if( row.size() == 2 && next.size() < fp3d_net::max_members ) {
+                            next.emplace( row.get_string( 0 ), row.get_string( 1 ) );
+                        }
+                    }
+                    lobby_states = std::move( next );
+                }
+            } else if( !admitted.id.empty() && msg->type == kind::chat ) {
                 chat::accept( connection, msg->payload );
             } else if( !admitted.id.empty() && msg->type == kind::roster ) {
                 chat::receive_players( msg->payload );
@@ -2239,6 +2323,7 @@ void admission_client::service()
                     obj.get_member( "host" ).get_uint64() && std::isfinite( obj.get_float( "x" ) ) &&
                     std::isfinite( obj.get_float( "y" ) ) ) {
                     world_id = id;
+                    lobby_states.erase( connection );
                 }
             } else if( waiting && entering && ( msg->type == kind::create || msg->type == kind::resume ) ) {
                 waiting = false;

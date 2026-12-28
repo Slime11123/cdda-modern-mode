@@ -34,6 +34,7 @@ struct room_chat {
     std::string composition;
     bool enabled = false;
     bool editing = false;
+    bool latest_pressed = false;
     std::weak_ptr<void> panel;
     int scroll = 0;
     struct speaker {
@@ -59,7 +60,7 @@ void wrap( std::vector<line> &result, const std::string &text, int columns );
 
 void append( const std::string &time, const std::string &name, const std::string &text )
 {
-    state.history.push_back( time + "  " + name + "  " + text );
+    state.history.push_back( time.empty() && name.empty() ? text : time + "  " + name + "  " + text );
     if( state.columns > 0 ) {
         const int before = static_cast<int>( state.wrapped.size() );
         wrap( state.wrapped, state.history.back(), state.columns );
@@ -260,6 +261,27 @@ bool active()
 bool typing()
 {
     return state.editing;
+}
+
+bool reading_history()
+{
+    return state.scroll > 0;
+}
+
+void latest()
+{
+    state.scroll = 0;
+}
+
+void scroll_history( int rows )
+{
+    const int limit = std::max( 0, static_cast<int>( state.wrapped.size() ) - state.visible );
+    state.scroll = std::clamp( state.scroll + rows, 0, limit );
+}
+
+bool empty_draft()
+{
+    return state.draft.empty() && state.composition.empty();
 }
 
 void clear()
@@ -516,24 +538,63 @@ void block_input_while_open( const std::shared_ptr<void> &panel )
     state.panel = panel;
 }
 
-bool input( const SDL_Event &event )
+bool input( const SDL_Event &event, pointer_target hit )
 {
     if( !active() || !state.panel.expired() ) {
         return false;
     }
     if( event.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
+        state.latest_pressed = false;
         state.editing = false;
         state.composition.clear();
         state.scroll = 0;
         return false;
     }
+    if( event.type == SDL_EVENT_MOUSE_WHEEL && hit != pointer_target::outside ) {
+        const float amount = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ?
+                             -event.wheel.y : event.wheel.y;
+        if( amount != 0 ) {
+            scroll_history( amount > 0 ? 1 : -1 );
+        }
+        return true;
+    }
+    if( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT &&
+        hit == pointer_target::latest && reading_history() ) {
+        state.latest_pressed = true;
+        latest();
+        return true;
+    }
+    if( event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT &&
+        state.latest_pressed ) {
+        state.latest_pressed = false;
+        return true;
+    }
     if( event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         ( event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ) ) {
         if( !typing() ) {
             state.editing = true;
-            state.scroll = 0;
         } else if( state.composition.empty() ) {
             const auto now = clock_type::now();
+            // Help is local, even for guests. Never send a speech bubble or enqueue a command.
+            const auto first = state.draft.find_first_not_of( ' ' );
+            if( first != std::string::npos && state.draft.compare( first,
+                    state.draft.find_last_not_of( ' ' ) - first + 1, "/help" ) == 0 ) {
+                using fp3d_ui::text;
+                notice( text( "Host commands", "房主指令（仅房主可执行）" ) );
+                append( "", "", text( "/tp name  Teleport to player", "/tp 玩家  传送到玩家身边" ) );
+                append( "", "", text( "/tp A B  Move A near B", "/tp A B  把 A 传送到 B 身边" ) );
+                append( "", "", text( "/kick name  Remove player", "/kick 玩家  踢出房间" ) );
+                append( "", "", text( "/setspawn  Set world spawn here", "/setspawn  设此处为世界重生点" ) );
+                state.editing = false;
+                state.draft.clear();
+                latest();
+                return true;
+            }
+            if( state.draft.empty() ) {
+                state.editing = false;
+                latest();
+                return true;
+            }
             if( !valid_text( state.draft ) || now < state.next_send ) {
                 return true;
             }
@@ -589,10 +650,7 @@ bool input( const SDL_Event &event )
             }
             return true;
         case SDL_EVENT_MOUSE_WHEEL:
-            if( event.wheel.y != 0 ) {
-                const int limit = std::max( 0, static_cast<int>( state.wrapped.size() ) - state.visible );
-                state.scroll = std::clamp( state.scroll + ( event.wheel.y > 0 ? 1 : -1 ), 0, limit );
-            }
+            // The HUD performs scaled hit testing before routing wheel events.
             return true;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -616,7 +674,8 @@ std::vector<line> lines( int columns, int history_rows )
     }
     std::vector<line> draft;
     if( typing() ) {
-        wrap( draft, "> " + state.draft + state.composition + "_", columns );
+        wrap( draft, "> " + state.draft + state.composition + "_",
+              reading_history() ? std::max( 1, columns - 4 ) : columns );
     }
     const int draft_rows = std::min( std::max( 1, history_rows ), static_cast<int>( draft.size() ) );
     state.visible = std::max( 1, history_rows - std::max( 0, draft_rows - 1 ) );

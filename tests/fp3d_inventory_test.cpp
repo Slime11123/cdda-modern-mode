@@ -1,8 +1,11 @@
 #include "fp3d_inventory.h"
+#include "fp3d_vehicle_tile.h"
+#include <cmath>
 #include "fp3d_drink.h"
 #include "realtime_creature_progress.h"
+#include "realtime_attack_style.h"
 #include "fp3d_attack_bar.h"
-#include "fp3d_zombie_fall.h"
+#include "fp3d_creature_motion.h"
 #include "fp3d_placement.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_peer_inventory.h"
@@ -62,6 +65,7 @@
 #include "basecamp.h"
 #include "mtype.h"
 #include "game.h"
+#include "inventory.h"
 #include "item.h"
 #include "item_info_viewer.h"
 #include "map.h"
@@ -248,6 +252,40 @@ TEST_CASE( "realtime_creature_progress_reaches_the_observer", "[creature_bar]" )
     FAIL( "No two active simulation steps were observed" );
 }
 
+TEST_CASE( "monster_falls_use_the_local_tileset_and_skin", "[zombie_fall]" )
+{
+    using namespace fp3d_creature_walk;
+    for( const auto pack : { "UNDEAD_PEOPLE_BASE", "UltimateCataclysm", "Chibi_Ultica", "Alternative Ultica" } ) {
+        CHECK( supports_falls( pack ) );
+    }
+    CHECK_FALSE( supports_falls( "RetroDays" ) );
+    for( const auto id : { "mon_zombie", "mon_zombie_dog", "mon_zombie_hulk" } ) {
+        const int species = ultica_species( id );
+        REQUIRE( species >= first_ultica );
+        for( int v = species; v < first_ultica + static_cast<int>( std::size( ultica_poses ) ) &&
+             movement_body( v ).id == id; ++v ) {
+            for( const bool atlas : { false, true } ) {
+                for( const bool mirror : { false, true } ) {
+                    for( const int frame : { realtime::monster_fall::first, realtime::monster_fall::first +
+                                             realtime::monster_fall::prone, realtime::monster_fall::last } ) {
+                        int count = 0;
+                        bool moved = false;
+                        bool valid = true;
+                        movement_mesh( v, frame, mirror, atlas, [&]( float u, float w, float x, float y ) {
+                            ++count;
+                            valid &= u >= -.0001f && w >= -.0001f && u <= 1.0001f && w <= 1.0001f;
+                            moved |= u != x || w != y;
+                        } );
+                        CHECK( valid );
+                        CHECK( count > 0 );
+                        CHECK( moved == ( frame == realtime::monster_fall::first + realtime::monster_fall::prone ) );
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE( "monster_falls_fit_the_authoritative_window", "[zombie_fall]" )
 {
     using namespace std::chrono_literals;
@@ -375,6 +413,500 @@ TEST_CASE( "ordinary_zombie_fall_follows_authority_and_recovers_on_guest", "[zom
     CHECK( poses[10].nod > poses[14].nod );
 }
 
+TEST_CASE( "hulk_smash_redraws_both_fists_and_plants_feet", "[hulk_attack][ultica_attack]" )
+{
+    namespace attack = realtime::monster_attack;
+    namespace hulk = fp3d_hulk_attack;
+    using namespace fp3d_creature_walk;
+    const int first = ultica_species( "mon_zombie_hulk" );
+    REQUIRE( first >= first_ultica );
+    CHECK( fp3d_creature_attack::species_for( "UNDEAD_PEOPLE_BASE", "mon_zombie_hulk" ) == first );
+    CHECK( fp3d_creature_attack::species_for( "UNDEAD_PEOPLE_BASE", "mon_zombie" ) == 0 );
+    int count = 0;
+    for( int v = first; v < first_ultica + int( std::size( ultica_poses ) ) &&
+         movement_body( v ).id == "mon_zombie_hulk"; ++v ) {
+        ++count;
+        const auto &body = movement_body( v );
+        const bool tall = body.height == 96;
+        const auto lift = hulk::sample( tall, 14 );
+        const auto smash = hulk::sample( tall, 20 );
+        CHECK( smash.fist.y - lift.fist.y >= 50 );
+        CHECK( smash.rear_fist.y - lift.rear_fist.y >= 50 );
+        CHECK( smash.lean.y - lift.lean.y >= 10 );
+        CHECK( smash.fist.x + 12 < smash.rear_fist.x );
+        CHECK( hulk::sample( tall, 23 ).fist.y == smash.fist.y );
+        CHECK( hulk::sample( tall, 26 ).fist.y < smash.fist.y );
+        // Above the raised head only the arms are visible. Check that
+        // both arms reuse skin texels rather than flat palette fills.
+        int near_pixels = 0, far_pixels = 0;
+        for( const auto &row : hulk::draw( body, 14 ) ) {
+            if( !row.solid && row.y < ( tall ? 21 : body.top - 3 ) ) {
+                ( row.x < ( tall ? 19 : 32 ) ? near_pixels : far_pixels ) += row.length;
+            }
+        }
+        CHECK( near_pixels > 40 );
+        CHECK( far_pixels > 40 );
+        for( int frame = attack::first; frame <= attack::zombie_last; ++frame ) {
+            const int tick = ( frame - attack::first ) % attack::span;
+            CAPTURE( frame, v );
+            const bool idle = tick < 3 || tick >= 48;
+            if( !idle ) {
+                // Each lower leg must keep every source row through the
+                // deepest crouch. Testing only the sole misses split knees.
+                const int knee = tall ? 64 : body.left == 4 ? 65 : 68;
+                int next = knee;
+                for( const auto &row : hulk::draw( body, frame - attack::first ) ) {
+                    if( row.v == next && row.y == next && row.x == body.left &&
+                        row.length == body.right - body.left && !row.solid ) {
+                        ++next;
+                    }
+                }
+                REQUIRE( next == body.bottom );
+            }
+            for( bool mirror : { false, true } ) {
+                for( bool atlas : { false, true } ) {
+                    int vertices = 0;
+                    bool valid = true, planted = false;
+                    movement_mesh( v, frame, mirror, atlas,
+                    [&]( float u, float t, float x, float y ) {
+                        ++vertices;
+                        valid &= u >= 0 && u <= 1 && t >= 0 && t <= 1 && std::isfinite( x + y );
+                        if( idle ) {
+                            valid &= u == x && t == y;
+                        }
+                        if( !atlas ) {
+                            // Consecutive strips must share the exact same edge,
+                            // even where SDL truncates destination coordinates.
+                            valid &= y == std::round( y * body.height ) / body.height;
+                            if( t > .90f && std::abs( x - u ) < .0001f && std::abs( y - t ) < .0001f ) {
+                                planted = true;
+                            }
+                        }
+                    } );
+                    CHECK( valid );
+                    CHECK( ( atlas || planted ) );
+                    // A single deformed grid cannot reproduce the painted runs.
+                    CHECK( ( idle ? vertices == 4 : vertices > 256 ) );
+                }
+            }
+        }
+    }
+    CHECK( count == 3 );
+}
+
+TEST_CASE( "ultica_melee_keeps_the_selected_foreground_and_feet", "[ultica_attack]" )
+{
+    namespace attack = realtime::monster_attack;
+    using namespace fp3d_creature_walk;
+    for( const auto pack : { "UltimateCataclysm", "Chibi_Ultica", "Alternative Ultica" } ) {
+        CHECK( fp3d_creature_attack::supports( pack ) );
+        CHECK_FALSE( fp3d_creature_attack::udp_zombie( pack, "mon_zombie", attack::impact, false, 35 ) );
+    }
+    CHECK( fp3d_creature_attack::supports( "UNDEAD_PEOPLE_BASE" ) );
+    for( const auto pack : { "retrodays", "SmashButton_iso", "Ultica_iso", "MshockXottoplus", "custom", "" } ) {
+        CHECK_FALSE( fp3d_creature_attack::supports( pack ) );
+    }
+    namespace pixels = fp3d_creature_attack;
+    on_out_of_scope clear_masks( [] { pixels::reset(); } );
+    CHECK( fp3d_creature_attack::udp_zombie( "UNDEAD_PEOPLE_BASE", "mon_zombie", attack::impact, false, 35 ) );
+    int variant = first_ultica;
+    for( const auto &rig : ultica_poses ) {
+        const auto &body = rig.body;
+        const int action = attack::classify( body.id, "", "" ) * attack::span;
+        CAPTURE( body.id, variant );
+        const int key = -2 - 2 * variant;
+        pixels::thread_images().cells[key] = pixels::trace( body.width, body.height, variant, [&]( int x, int y ) {
+            return x >= body.left && x < body.right && y >= body.top && y < body.bottom;
+        } );
+        for( const bool mirror : { false, true } ) {
+            for( const bool atlas : { false, true } ) {
+                for( const int phase : { attack::first, attack::first + 14, attack::impact, attack::last } ) {
+                    int count = 0;
+                    bool valid = true, moved = false;
+                    float x0 = 0, y0 = 0, prev_x = 0, prev_y = 0;
+                    movement_mesh( key, action + phase, mirror, atlas, [&]( float u, float v, float x, float y ) {
+                        // Check the same two triangles as SDL. Lifting a long arm
+                        // must not fold a cell back across the shoulder.
+                        if( count % 4 == 0 ) {
+                            x0 = x;
+                            y0 = y;
+                        } else if( count % 4 >= 2 ) {
+                            valid &= ( prev_x - x0 ) * ( y - y0 ) - ( prev_y - y0 ) * ( x - x0 ) <= 1e-7f;
+                        }
+                        prev_x = x;
+                        prev_y = y;
+                        ++count;
+                        valid &= std::isfinite( x ) && std::isfinite( y ) &&
+                                 u >= 0 && u <= 1 && v >= 0 && v <= 1;
+                        moved |= u != x || v != y;
+                        if( v == 1 && body.id == "mon_zombie" ) {
+                            valid &= u == x && v == y;
+                        }
+                    } );
+                    const bool idle = phase == attack::first || phase == attack::last;
+                    REQUIRE( valid );
+                    REQUIRE( count > 0 );
+                    CHECK( moved != idle );
+                    if( idle ) {
+                        CHECK( count == 4 );
+                    }
+                }
+            }
+        }
+        ++variant;
+    }
+}
+
+TEST_CASE( "udp_nonhuman_attack_poses_survive_deltas_and_late_join", "[zombie_attack]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    auto &dog = spawn_test_monster( "mon_dog", tripoint_bub_ms( 66, 65, 0 ) );
+    auto &bear = spawn_test_monster( "mon_bear", tripoint_bub_ms( 65, 66, 0 ) );
+    host.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.step( 50ms, {} );
+    const auto a = dog.realtime_entity_id();
+    const auto b = bear.realtime_entity_id();
+    REQUIRE( a != 0 );
+    REQUIRE( b != 0 );
+    override_option hide_locally( "FP3D_CREATURE_ATTACK_ANIMATION", "false" );
+    creature_progress::actions[a] = { 0ms, 400ms, .7f, true, monster_attack::bite };
+    creature_progress::actions[b] = { 0ms, 400ms, .7f, true, monster_attack::rake };
+    peer_view viewer;
+    creature_frame previous;
+    for( int tick = 1; tick <= 4; ++tick ) {
+        if( tick == 2 ) {
+            creature_progress::cooldown( a, 400ms, 1000ms, monster_attack::bite );
+            creature_progress::actions.erase( b );
+        } else if( tick > 2 ) {
+            creature_progress::begin_step( tick == 3 ? 700ms : 1000ms );
+        }
+        const auto frame = creature_frame::capture( host, tick );
+        REQUIRE( viewer.apply_creatures( frame.encode( previous ) ) );
+        peer_view joining;
+        REQUIRE( joining.apply_creatures( frame.encode( {} ) ) );
+        for( auto id : { a, b } ) {
+            REQUIRE( viewer.creatures.count( id ) );
+            REQUIRE( joining.creatures.count( id ) );
+            CHECK( viewer.creatures.at( id ).attack_frame == monster_attack::pose( id ) );
+            CHECK( joining.creatures.at( id ).attack_frame == monster_attack::pose( id ) );
+        }
+        if( tick == 1 ) {
+            CHECK( viewer.creatures.at( a ).attack_frame != viewer.creatures.at( b ).attack_frame );
+        } else {
+            CHECK( viewer.creatures.at( b ).attack_frame == -1 );
+            CHECK( ( viewer.creatures.at( a ).attack_frame >= 0 ) == ( tick < 4 ) );
+        }
+        previous = frame;
+    }
+}
+
+TEST_CASE( "udp_melee_styles_follow_the_action_and_recover", "[zombie_attack]" )
+{
+    namespace attack = realtime::monster_attack;
+    using namespace std::chrono_literals;
+    CHECK( attack::classify( "mon_zombie", "human", "bite_humanoid" ) == attack::bite );
+    CHECK( attack::classify( "mon_zombie", "human", "grab" ) == attack::grab );
+    CHECK( attack::classify( "mon_zombie", "human", "scratch_humanoid" ) == attack::rake );
+    CHECK( attack::classify( "mon_dog", "dog", "" ) == attack::bite );
+    CHECK( attack::classify( "mon_deer", "horse", "mutant_antler" ) == attack::ram );
+    CHECK( attack::classify( "mon_ant", "insect", "" ) == attack::clamp );
+    CHECK( attack::classify( "mon_blob", "blob", "" ) == attack::surge );
+    CHECK( attack::classify( "mon_zombie_spitter", "human", "ACID" ) == -1 );
+    namespace progress = realtime::creature_progress;
+    on_out_of_scope clear( [] { progress::actions.clear(); } );
+    progress::cooldown( 1, 0ms, 100ms );
+    CHECK( attack::pose( 1 ) == -1 );
+    namespace pixels = fp3d_creature_attack;
+    pixels::reset();
+    on_out_of_scope clear_masks( [] { pixels::reset(); } );
+    pixels::thread_images().cells[-2] = pixels::trace( 32, 32, 0, []( int x, int y ) {
+        return x > 2 && x < 29 && y >= 6;
+    } );
+    for( int style = 0; style < attack::count; ++style ) {
+        const int base = style * attack::span;
+        progress::cooldown( 1, 0ms, 1000ms, style );
+        CHECK( attack::pose( 1 ) == base + attack::impact );
+        progress::begin_step( 999ms );
+        CHECK( attack::pose( 1 ) == base + attack::last );
+        progress::begin_step( 1000ms );
+        CHECK( attack::pose( 1 ) == -1 );
+        for( const bool mirror : { false, true } ) {
+            for( const int phase : { attack::first, attack::impact, attack::last } ) {
+                bool moved = false;
+                int vertices = 0;
+                fp3d_creature_walk::movement_mesh( -2,
+                base + phase, mirror, false, [&]( float u, float v, float x, float y ) {
+                    moved |= u != x || v != y;
+                    ++vertices;
+                } );
+                REQUIRE( vertices > 0 );
+                CHECK( moved == ( phase == attack::impact ) );
+            }
+        }
+    }
+}
+
+TEST_CASE( "melee_landmarks_follow_foregrounds_at_both_resolutions", "[pixel_attack][ultica_attack]" )
+{
+    namespace pixels = fp3d_creature_attack;
+    namespace attack = realtime::monster_attack;
+    using form = pixels::anatomy;
+    uint32_t previous = 0;
+    REQUIRE( std::size( pixels::attack_joints ) >= 3073 );
+    for( const auto &skin : pixels::attack_joints ) {
+        CAPTURE( skin.signature );
+        REQUIRE( skin.signature > previous );
+        REQUIRE( pixels::find_joints( skin.signature ) == &skin );
+        previous = skin.signature;
+        const auto type = skin.form;
+        const bool hands = type == form::arm || type == form::pair || type == form::grip ||
+                           type == form::low || type == form::raised;
+        const bool teeth = type == form::jaw || type == form::fang;
+        const int style = hands ? attack::smash : teeth ? attack::bite :
+                          type == form::pincer ? attack::clamp : type == form::beak ? attack::peck :
+                          type == form::paw ? attack::rake : type == form::horn ? attack::ram :
+                          type == form::sting ? attack::sting : type == form::vine ? attack::lash :
+                          type == form::wing ? attack::dive : type == form::core ? attack::surge :
+                          type == form::tool ? attack::mechanical : type == form::kick ? attack::kick :
+                          attack::lunge;
+        for( int size : { 32, 64 } ) {
+            const pixels::strike wind( skin, size, size, style, 1.f, 0.f, 0.f );
+            const pixels::strike hit( skin, size, size, style, 0.f, 1.f, 1.f );
+            const auto travel = [&]( float u, float v ) {
+                const auto a = wind.at( skin.left ? 1 - u : u, v );
+                const auto b = hit.at( skin.left ? 1 - u : u, v );
+                return std::abs( std::round( a.x ) - std::round( b.x ) ) +
+                       std::abs( std::round( a.y ) - std::round( b.y ) );
+            };
+            CHECK( travel( hit.tx, hit.ty ) >= 1.f );
+            if( hands || type == form::paw || type == form::pincer || type == form::fang ) {
+                CHECK( travel( hit.sx, hit.sy ) >= 1.f );
+            }
+            if( hands || teeth || type == form::horn || type == form::beak ) {
+                CHECK( travel( .5f, .99f ) == 0.f );
+            }
+        }
+    }
+}
+
+TEST_CASE( "creature_pixel_attacks_keep_both_supporting_legs", "[pixel_attack][ultica_attack]" )
+{
+    namespace attack = realtime::monster_attack;
+    namespace pixels = fp3d_creature_attack;
+    for( const int size : { 10, 16, 20, 24, 32, 48, 64, 96, 128 } ) {
+        for( int x = 0; x <= size; ++x ) {
+            const float mirrored = 1.f - static_cast<float>( x ) / size;
+            REQUIRE( pixels::pixel_offset( mirrored, size, size ) == size - x );
+            for( int atlas : { size, 1536, 4096 } ) {
+                const int origin = atlas / size > 1 ? size : 0;
+                const float u = pixels::texel_edge( 1.f - mirrored, origin, size, atlas );
+                REQUIRE( static_cast<int>( u * atlas ) == origin + x );
+            }
+        }
+        const int left = size / 3, right = 2 * size / 3;
+        const int hip = size * 3 / 5;
+        const auto shape = pixels::trace( size, size, 0, [&]( int x, int y ) {
+            return y >= hip ? x == left || x == right :
+                   ( x >= left && x <= right ) || ( x > right && y == size / 3 );
+        } );
+        for( const auto style : { attack::smash, attack::grab, attack::bite, attack::ram,
+                                  attack::peck, attack::mechanical, attack::thrust } ) {
+            for( int tick = 1; tick < 48; ++tick ) {
+                CAPTURE( size, style, tick );
+                std::vector<unsigned char> painted( size * size );
+                for( const auto &row : pixels::draw( shape, attack::first + style * attack::span + tick ) ) {
+                    for( int i = 0; i < row.length; ++i ) {
+                        const int x = row.x + i;
+                        if( x >= 0 && x < size && row.y >= 0 && row.y < size ) {
+                            painted[row.y * size + x] = 1;
+                        }
+                    }
+                }
+                bool intact = true;
+                for( int y = hip; y < size; ++y ) {
+                    intact &= painted[y * size + left] && painted[y * size + right];
+                }
+                REQUIRE( intact );
+            }
+        }
+    }
+}
+
+TEST_CASE( "chibi_zombie_fingers_follow_the_whole_forearm", "[pixel_attack][ultica_attack]" )
+{
+    namespace pixels = fp3d_creature_attack;
+    namespace attack = realtime::monster_attack;
+    using namespace fp3d_creature_walk;
+    int count = 0;
+    for( const auto &skin : ultica_poses ) {
+        const auto &body = skin.body;
+        if( body.id != "mon_zombie" || body.width != 32 || body.height != 32 ) {
+            continue;
+        }
+        ++count;
+        const int rig = first_ultica + ( &skin - ultica_poses );
+        for( int scale : { 1, 2 } ) {
+            CAPTURE( rig, scale );
+            const auto shape = pixels::trace( 32 * scale, 32 * scale, rig, [&]( int x, int y ) {
+                x /= scale;
+                y /= scale;
+                return ( x >= body.left && x < 18 && y >= body.top ) ||
+                       ( x >= 18 && x < body.right && y >= 14 && y <= 20 );
+            } );
+            for( int phase : { attack::first + 14, attack::impact } ) {
+                const auto rows = pixels::draw( shape, phase );
+                const auto displacement = [&]( int x, int y ) {
+                    for( const auto &run : rows ) {
+                        if( run.v == y * scale && run.u <= x * scale && run.u + run.length > x * scale ) {
+                            return run.y - run.v;
+                        }
+                    }
+                    return -1000;
+                };
+                const int palm = displacement( 26, 16 );
+                const int finger = displacement( 26, 20 );
+                CHECK( palm == finger );
+                CHECK( finger == ( phase == attack::impact ? 4 : -8 ) * scale );
+                CHECK( displacement( 10, 30 ) == 0 );
+            }
+        }
+    }
+    CHECK( count == 12 );
+}
+
+TEST_CASE( "attack_keeps_corner_connected_limbs_on_the_selected_atlas_slot", "[pixel_attack][ultica_attack]" )
+{
+    namespace attack = realtime::monster_attack;
+    namespace pixels = fp3d_creature_attack;
+    on_out_of_scope clear_masks( [] { pixels::reset(); } );
+    const int key = pixels::atlas_key( 42 );
+    const auto sample = [&]( int frame ) {
+        std::vector<point> points;
+        int n = 0;
+        point begin;
+        fp3d_creature_walk::movement_mesh( key, frame, false, true,
+        [&]( float, float, float x, float y ) {
+            const point p( std::lround( x * 16 ), std::lround( y * 16 ) );
+            if( n % 4 == 0 ) {
+                begin = p;
+            } else if( n % 4 == 1 ) {
+                for( int i = begin.x; i < p.x; ++i ) {
+                    points.emplace_back( i, p.y );
+                }
+            }
+            ++n;
+        } );
+        return points;
+    };
+    pixels::thread_images().cells[key] = pixels::trace( 16, 16, 0, []( int x, int y ) {
+        return x == y;
+    } );
+    for( int style = 0; style < attack::count; ++style ) {
+        for( int tick = 1; tick < 48; ++tick ) {
+            CAPTURE( style, tick );
+            auto points = sample( attack::first + style * attack::span + tick );
+            REQUIRE_FALSE( points.empty() );
+            size_t connected = 1;
+            for( size_t i = 0; i < connected; ++i ) {
+                for( size_t j = connected; j < points.size(); ++j ) {
+                    if( std::abs( points[i].x - points[j].x ) <= 1 &&
+                        std::abs( points[i].y - points[j].y ) <= 1 ) {
+                        std::swap( points[connected++], points[j] );
+                    }
+                }
+            }
+            REQUIRE( connected == points.size() );
+        }
+    }
+    const auto before = sample( attack::impact );
+    pixels::forget_slot( 42 );
+    pixels::thread_images().cells[key] = pixels::trace( 16, 16, 0, []( int x, int ) {
+        return x == 8;
+    } );
+    CHECK( sample( attack::impact ) != before );
+}
+
+TEST_CASE( "udp_short_sleeve_knuckle_outline_stays_on_the_fist", "[zombie_attack]" )
+{
+    namespace attack = realtime::monster_attack;
+    for( int frame = attack::first; frame <= attack::zombie_last; ++frame ) {
+        for( bool mirror : { false, true } ) {
+            // The top edge of the far fist occupies x=23..27 on row 12.
+            // A head patch also sampling that row leaves a floating line.
+            int corners = 0;
+            int left = 0;
+            int bottom = 0;
+            int outlines = 0;
+            fp3d_zombie_attack::mesh( 15, frame, mirror, [&]( float u, float v, float, float ) {
+                const int x = std::lround( u * 32 );
+                const int y = std::lround( v * 32 );
+                if( corners % 4 == 0 ) {
+                    left = x;
+                    bottom = y;
+                } else if( corners % 4 == 2 && left <= ( mirror ? 4 : 23 ) &&
+                           x >= ( mirror ? 9 : 28 ) && y <= 12 && bottom > 12 ) {
+                    ++outlines;
+                    CHECK( bottom > 13 );
+                }
+                ++corners;
+            } );
+            CHECK( outlines == 1 );
+        }
+    }
+}
+
+TEST_CASE( "udp_zombie_attack_returns_to_the_selected_static_tile", "[zombie_attack]" )
+{
+    using namespace realtime::monster_attack;
+    CHECK( get_options().get_option( "FP3D_CREATURE_ATTACK_ANIMATION" ).getDefaultValue() == "false" );
+    override_option no_walk( "FP3D_CREATURE_ANIMATION", "false" );
+    override_option show( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+    CHECK( get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ) );
+    CHECK_FALSE( get_option<bool>( "FP3D_CREATURE_ANIMATION" ) );
+    for( int variant = 1; variant <= 35; ++variant ) {
+        for( bool mirror : { false, true } ) {
+            for( bool atlas : { false, true } ) {
+                for( int frame = first; frame <= zombie_last; ++frame ) {
+                    const int phase = first + ( frame - first ) % span;
+                    int count = 0;
+                    bool moved = false;
+                    bool valid = true;
+                    fp3d_creature_walk::movement_mesh( variant, frame, mirror, atlas,
+                    [&]( float u, float v, float x, float y ) {
+                        ++count;
+                        valid &= u >= 0 && u <= 1 && v >= 0 && v <= 1;
+                        moved |= u != x || v != y;
+                        if( v == 1 ) {
+                            valid &= x == u && y == v;
+                        }
+                    } );
+                    REQUIRE( valid );
+                    REQUIRE( count > 0 );
+                    if( phase == first || phase == realtime::monster_attack::last ) {
+                        CHECK( count == 4 );
+                        CHECK_FALSE( moved );
+                    } else if( phase == impact || phase == first + 14 ) {
+                        CHECK( moved );
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creature_bar]" )
 {
     using namespace realtime;
@@ -439,6 +971,18 @@ TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creat
         sim.step( 50ms, { { player_id{ mode == 2 ? 2u : 1u }, cmd } } );
         const auto id = zombie.realtime_entity_id();
         const bool winding = creature_progress::winding_up( id );
+        const int pose = monster_attack::pose( id );
+        const int style = skill == "grab" ? monster_attack::grab :
+                          skill == "scratch_humanoid" ? monster_attack::rake : monster_attack::smash;
+        const int base = style * monster_attack::span;
+        if( ranged ) {
+            CHECK( pose == -1 );
+        } else if( winding ) {
+            CHECK( pose >= base + monster_attack::first );
+            CHECK( pose < base + monster_attack::impact );
+        } else if( started ) {
+            CHECK( pose == ( outcome == 2 ? -1 : base + monster_attack::impact ) );
+        }
         if( !started && !winding ) {
             continue;
         }
@@ -447,6 +991,7 @@ TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creat
             REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
             REQUIRE( client.creatures.count( id ) );
             CHECK( client.creatures.at( id ).melee_windup == winding );
+            CHECK( client.creatures.at( id ).attack_frame == ( ranged ? -1 : pose ) );
             const auto &remote = client.creatures.at( id );
             REQUIRE( remote.action_progress.has_value() == creature_progress::get( id ).has_value() );
             if( remote.action_progress ) {
@@ -704,6 +1249,171 @@ TEST_CASE( "local_equipment_maintenance_in_solo_and_host_sessions", "[maintenanc
         REQUIRE( fp3d_inventory::wash_one( dirty, host, here ) );
         REQUIRE( host.activity.targets.size() == 2 );
         CHECK( host.activity.targets.front() == dirty );
+    }
+}
+
+TEST_CASE( "Vehicle mounts share both edge vertices through a turn", "[vehicle_seams]" )
+{
+    for( int degree = 0; degree < 360; degree++ ) {
+        const double angle = degree * .017453292519943295;
+        const auto corner = [&]( int x, int y, double u, double v ) {
+            return fp3d_vehicle_tile::corner( 324.25, 560.125, 47, 47, x, y,
+                                             std::cos( angle ), std::sin( angle ), u, v );
+        };
+        for( double side : { -.5, .5 } ) {
+            CHECK( corner( -1, 3, side, -.5 ) == corner( 0, 3, side, .5 ) );
+            CHECK( corner( -1, 3, .5, side ) == corner( -1, 4, -.5, side ) );
+        }
+    }
+}
+
+TEST_CASE( "Survival inventory acts on one chosen vessel or garment", "[mp_purify][mp_clothing]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87353 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const int mode = GENERATE( 0, 1, 2 );
+    CAPTURE( mode );
+    avatar &who = mode == 2 ? guest : host;
+    REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_room_work_clock( true );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    inventory_session server;
+    inventory_snapshot panel;
+    const auto row = [&]( const item_location &loc ) {
+        const auto found = std::find_if( panel.details.begin(), panel.details.end(),
+        [&]( const auto &d ) { return d.id && d.id == loc->realtime_item_id; } );
+        REQUIRE( found != panel.details.end() );
+        return static_cast<int>( found - panel.details.begin() );
+    };
+    SECTION( "tablets" ) {
+        auto tablet = who.i_add( item( itype_id( "pur_tablets" ) ) );
+        REQUIRE( tablet );
+        const int amount = GENERATE( 2, 6 );
+        CAPTURE( amount );
+        item vessel( itype_id( amount == 6 ? "bottle_twoliter" : "bottle_plastic" ) );
+        item water( itype_id( "water" ), calendar::turn, amount );
+        water.set_item_temperature( units::from_kelvin( 295 ) );
+        REQUIRE( vessel.put_in( water, pocket_type::CONTAINER ).success() );
+        auto bottle = who.i_add( vessel );
+        auto other = here.add_item_or_charges_ret_loc( who.pos_bub( here ), vessel );
+        REQUIRE( bottle );
+        REQUIRE( other );
+        tablet->realtime_item_id = 87601;
+        bottle->realtime_item_id = 87602;
+        other->realtime_item_id = 87603;
+        REQUIRE( fp3d_inventory::untreated_water( bottle, who, here ) == amount );
+        if( amount == 6 ) {
+            std::string feedback;
+            REQUIRE_FALSE( fp3d_inventory::purify( who, here, tablet, bottle, feedback ) );
+            CHECK( feedback.find( '2' ) != std::string::npos );
+            REQUIRE( tablet );
+            REQUIRE( fp3d_inventory::untreated_water( bottle, who, here ) == 6 );
+            REQUIRE( who.i_add( item( itype_id( "pur_tablets" ) ) ) );
+        }
+        bool stale = false;
+        if( mode == 2 ) {
+            REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+            const int slot = row( bottle );
+            REQUIRE( panel.details[slot].untreated_water == amount );
+            panel.request( row( tablet ), "purify", slot );
+            REQUIRE_FALSE( panel.pending.empty() );
+            stale = GENERATE( false, true );
+            if( stale ) {
+                bottle->only_item().charges = 1;
+            }
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+            CAPTURE( reply.feedback );
+            CHECK( static_cast<bool>( tablet ) == stale );
+        } else {
+            fp3d_inventory::operation op;
+            op.kind = fp3d_inventory::operation_kind::use;
+            op.use_method = fp3d_inventory::purify_selected;
+            op.items.emplace_back( tablet, 1 );
+            op.destination = bottle;
+            std::string error;
+            const bool started = fp3d_inventory::execute( op, who, here, &error );
+            INFO( error );
+            REQUIRE( started );
+            CHECK_FALSE( tablet );
+        }
+        CHECK( bottle->only_item().typeId() == itype_id( stale ? "water" : "water_purifying" ) );
+        CHECK( other->only_item().typeId() == itype_id( "water" ) );
+        if( !stale ) {
+            CHECK( bottle->only_item().charges == amount );
+            CHECK( who.crafting_inventory().count_item( itype_id( "pur_tablets" ) ) == 0 );
+        }
+    }
+    SECTION( "clothing" ) {
+        const itype_id type( GENERATE( "gloves_leather", "pants_faux_fur" ) );
+        CAPTURE( type.str() );
+        auto target = who.i_add( item( type ) );
+        auto other = here.add_item_or_charges_ret_loc( who.pos_bub( here ), item( type ) );
+        REQUIRE( target );
+        REQUIRE( other );
+        target->realtime_item_id = 87604;
+        other->realtime_item_id = 87605;
+        REQUIRE_FALSE( target->is_disassemblable() );
+        REQUIRE( fp3d_inventory::can_start_disassembly( *target ) );
+        REQUIRE_FALSE( fp3d_inventory::start_disassembly( who, here, target, 0, 1 ) );
+        REQUIRE( target );
+        auto scissors = who.i_add( item( itype_id( "scissors" ) ) );
+        REQUIRE( scissors );
+        if( mode == 2 ) {
+            REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+            const int slot = row( target );
+            REQUIRE( ( panel.details[slot].actions & inventory_snapshot::detail::disassemble ) != 0 );
+            panel.request( slot, "disassemble" );
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+            INFO( reply.feedback );
+            REQUIRE( guest.activity );
+        } else {
+            fp3d_inventory::operation op;
+            op.kind = fp3d_inventory::operation_kind::disassemble;
+            op.items.emplace_back( target, 1 );
+            REQUIRE( fp3d_inventory::execute( op, who, here ) );
+        }
+        REQUIRE( who.activity.id() == activity_id( "ACT_LONGSALVAGE" ) );
+        const bool cancel = GENERATE( false, true );
+        if( cancel ) {
+            scissors.remove_item();
+        }
+        for( int tick = 0; tick < 2000 && who.activity; ++tick ) {
+            sim.step( 50ms, {} );
+        }
+        CHECK_FALSE( who.activity );
+        CHECK( static_cast<bool>( target ) == cancel );
+        CHECK( other );
+        if( !cancel ) {
+            CHECK( here.i_at( who.pos_bub( here ) ).size() > 1 );
+        }
     }
 }
 

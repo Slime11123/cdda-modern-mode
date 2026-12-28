@@ -14,6 +14,8 @@
 #include "cata_assert.h"
 #include "cata_utility.h"
 #include "character.h"
+#include "realtime_session.h"
+#include "realtime_vehicle.h"
 #include "creature.h"
 #include "creature_tracker.h"
 #include "damage.h"
@@ -2168,7 +2170,12 @@ float map::vehicle_wheel_traction( const vehicle &veh, bool ignore_movement_modi
 
         int move_mod = move_cost_ter_furn( pp );
         if( move_mod == 0 ) {
-            return 0.0f; // Vehicle locked in wall, shouldn't happen, but does
+            // Rounded wheel positions may clip an obstacle after a turn or
+            // load. The continuous sweep still rejects deeper penetration.
+            if( veh.realtime_pose && get_creature_tracker().continuous_projection() ) {
+                continue;
+            }
+            return 0.0f;
         }
 
         if( ignore_movement_modifiers ) {
@@ -2217,7 +2224,19 @@ units::angle map::shake_vehicle( vehicle &veh, const int velocity_before,
 
         const tripoint_bub_ms rider_pos = rider->pos_bub( here );
         const tripoint_bub_ms part_pos = veh.bub_part_pos( here, ps );
-        if( rider->pos_bub() != part_pos ) {
+        Character *psg = dynamic_cast<Character *>( rider );
+        bool on_seat = rider_pos == part_pos;
+        // Continuous riders keep their fractional cabin offset across tiles.
+        // Apply the same bound as rider_offset, and require the exact seat ID.
+        if( !on_seat && continuous && psg && psg->in_vehicle &&
+            realtime::passenger_seat( veh, *psg ) == ps ) {
+            const auto center = realtime::mount_position( veh, ps );
+            const auto &fraction = psg->realtime_tile_position();
+            const double dx = psg->pos_abs().x() + fraction[0] - center.x;
+            const double dy = psg->pos_abs().y() + fraction[1] - center.y;
+            on_seat = psg->pos_abs().z() == center.z && dx * dx + dy * dy <= 2.000001;
+        }
+        if( !on_seat ) {
             debugmsg( "throw passenger: passenger at %d,%d,%d, part at %d,%d,%d",
                       rider_pos.x(), rider_pos.y(), rider_pos.z(),
                       part_pos.x(), part_pos.y(), part_pos.z() );
@@ -2225,7 +2244,6 @@ units::angle map::shake_vehicle( vehicle &veh, const int velocity_before,
             continue;
         }
 
-        Character *psg = dynamic_cast<Character *>( rider );
         monster *pet = dynamic_cast<monster *>( rider );
 
         bool throw_from_seat = false;

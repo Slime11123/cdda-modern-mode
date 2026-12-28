@@ -716,7 +716,8 @@ void set_dropdown_available( cataimgui::window &menu, const char *command, bool 
 
 std::optional<entry> take_dropdown_choice( cataimgui::window &menu )
 {
-    return static_cast<dropdown &>( menu ).take_choice();
+    auto *panel = dynamic_cast<dropdown *>( &menu );
+    return panel ? panel->take_choice() : std::nullopt;
 }
 
 std::optional<entry> show_dropdown( const std::vector<entry> &choices, const point &anchor )

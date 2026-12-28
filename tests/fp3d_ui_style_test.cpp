@@ -479,8 +479,7 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
         for( const std::string style : { "auto", "classic", "hud" } ) {
             CAPTURE( mode, style );
             override_option option( "FP3D_UI_STYLE", style );
-            const bool hud_visible = controls != fp3d_input::mode::original_2d &&
-                                     ( style == "hud" || ( style == "auto" && is_3d ) );
+            const bool hud_visible = style == "hud" || ( style == "auto" && is_3d );
             CHECK( fp3d_compositor::uses_hud() == hud_visible );
             CHECK( fp3d_compositor::controls() == controls );
             CHECK( fp3d_compositor::active() == is_3d );
@@ -558,18 +557,18 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 CHECK( fp3d_compositor::view_3d() == three_d );
                 CHECK( fp3d_compositor::active() == three_d );
                 CHECK( fp3d_compositor::controls() == expected );
-                CHECK( fp3d_compositor::uses_hud() == ( modern && style == "hud" ) );
-                check_inventory( true );
+                CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
+                check_inventory( style == "hud" );
                 if( three_d ) {
                     const std::string saved = fp3d_compositor::saved_view_mode();
                     fp3d_compositor::restore_view_mode( "first_person" );
                     CHECK_FALSE( fp3d_compositor::has_time_controls() );
                     fp3d_compositor::restore_view_mode( "overhead" );
-                    check_inventory( true );
-                    CHECK( fp3d_compositor::has_time_controls() == ( modern && style == "hud" ) );
+                    check_inventory( style == "hud" );
+                    CHECK( fp3d_compositor::has_time_controls() == ( style == "hud" ) );
                     fp3d_compositor::restore_view_mode( saved );
                 } else {
-                    CHECK( fp3d_compositor::has_time_controls() == ( modern && style == "hud" ) );
+                    CHECK( fp3d_compositor::has_time_controls() == ( style == "hud" ) );
                 }
                 SDL_Event settings_key{};
                 settings_key.type = SDL_EVENT_KEY_DOWN;
@@ -599,7 +598,7 @@ TEST_CASE( "fp3d_ui_style_is_independent_of_view_and_controls", "[.fp3d_ui_style
                 }
                 CHECK( fp3d_compositor::hud_lines() == before_popup );
                 CHECK_FALSE( fp3d_compositor::native_modal_hud_active() );
-                CHECK( fp3d_compositor::uses_hud() == ( modern && style == "hud" ) );
+                CHECK( fp3d_compositor::uses_hud() == ( style == "hud" ) );
                 CHECK( fp3d_compositor::view_3d() == three_d );
                 CHECK( ( fp3d_compositor::controls() == fp3d_input::mode::original_2d ) == !modern );
             }
@@ -2112,7 +2111,7 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
                 CHECK( fp3d_compositor::preferred_camera() == fp3d_camera::view_mode::third_person );
                 CHECK( fp3d_compositor::controls() == ( modern ? fp3d_input::mode::first_person_3d :
                                                        fp3d_input::mode::original_2d ) );
-                CHECK( fp3d_compositor::uses_hud() == ( modern && style != "classic" ) );
+                CHECK( fp3d_compositor::uses_hud() == ( style != "classic" ) );
                 CHECK( get_option<std::string>( "FP3D_VIEW" ) == "2d" );
                 CHECK( get_option<std::string>( "FP3D_CONTROLS" ) == "classic" );
                 CHECK( get_option<std::string>( "FP3D_UI_STYLE" ) == style );

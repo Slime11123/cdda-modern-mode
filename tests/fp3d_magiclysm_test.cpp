@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <SDL3_image/SDL_image.h>
 #include <cmath>
 #include <optional>
 #include <set>
@@ -22,7 +25,9 @@
 #include "event_bus.h"
 #include "event_subscriber.h"
 #include "explosion.h"
+#include "fp3d_spell_map.h"
 #include "fp3d_spell_preview.h"
+#include "imgui/imgui_impl_sdlrenderer3.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_spell_mode.h"
 #include "game.h"
@@ -52,6 +57,7 @@
 #include "realtime_regions.h"
 #include "realtime_spell_cast.h"
 #include "realtime_spell_choice.h"
+#include "realtime_spell_picker.h"
 #include "requirements.h"
 #include "rng.h"
 #include "scent_map.h"
@@ -219,6 +225,226 @@ TEST_CASE( "magiclysm_scroll_crosses_guest_map_windows", "[.][mp_magiclysm][magi
     CHECK_FALSE( guest.has_amount( itype_id( "forge_return_warp_scroll" ), 1 ) );
 }
 
+static void check_spell_pixels( fp3d_spell_mode::preview preview, int role, bool vortex,
+                                const tripoint_abs_ms &origin, const tripoint_abs_ms &side )
+{
+    using namespace fp3d_realtime_range;
+    const SDL_Rect view{ 0, 0, 480, 320 };
+    SDL_Surface *surface = SDL_CreateSurface( view.w, view.h, SDL_PIXELFORMAT_RGBA32 );
+    REQUIRE( surface );
+    const on_out_of_scope free_surface( [&] { SDL_DestroySurface( surface ); } );
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer( surface );
+    REQUIRE( renderer );
+    const on_out_of_scope free_renderer( [&] { SDL_DestroyRenderer( renderer ); } );
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    const on_out_of_scope restore_context( [&] {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = { 480.f, 320.f };
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer ) );
+    const on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    const float yaw = role == 2 ? 90.f : 0.f;
+    const fp3d_camera::pose cameras[] = {
+        fp3d_camera::orbit_pose( { 0, 60, 12 }, 0, 0 ),
+        { yaw, 18.f, {} },
+        fp3d_camera::third_person_pose( {}, yaw, 25.f, 4.f )
+    };
+    const auto flat = [&]( const tripoint_abs_ms &p, float sx, float sy ) {
+        return SDL_FPoint{ 240.f + ( p.x() - origin.x() + sx ) * 18.f,
+                           160.f + ( p.y() - origin.y() + sy ) * 18.f };
+    };
+    const auto sample = [&]( SDL_FPoint p ) {
+        SDL_Color c{};
+        REQUIRE( SDL_ReadSurfacePixel( surface, static_cast<int>( p.x ), static_cast<int>( p.y ),
+                                       &c.r, &c.g, &c.b, &c.a ) );
+        return c;
+    };
+    // Keep the color probe clear of the nine-pixel target reticle.
+    const auto probe = vortex ? preview.target + ( role == 2 ? point( 0, 2 ) : point( 2, 0 ) ) :
+                       preview.target;
+    for( int mode = 0; mode <= 3; ++mode ) {
+        CAPTURE( mode );
+        SDL_FPoint xy = flat( probe, 0, 0 );
+        if( mode ) {
+            const auto projected = fp3d_camera::project( cameras[mode - 1], 1.5f,
+                                   probe.x() - origin.x(), .06f, probe.y() - origin.y() );
+            REQUIRE( projected );
+            xy = { ( 1 + ( *projected )[0] ) * 240, ( 1 - ( *projected )[1] ) * 160 };
+        }
+        for( int state = 0; state < 3; ++state ) {
+            CAPTURE( state );
+            preview.valid = state == 0;
+            const auto *active = state == 2 ? nullptr : &preview;
+            SDL_SetRenderDrawColor( renderer, 20, 20, 20, 255 );
+            SDL_RenderClear( renderer );
+            if( mode ) {
+                draw_spell_3d( renderer, view, origin, cameras[mode - 1], 1.5f, active );
+            } else if( role != 2 ) {
+                draw_spell( renderer, view, origin.z(), active,
+                [&]( const tripoint_abs_ms &p, float x, float y ) -> std::optional<SDL_FPoint> {
+                    return flat( p, x, y );
+                } );
+            } else {
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui::NewFrame();
+                if( active ) {
+                    draw_spell_map( *ImGui::GetBackgroundDrawList(), *active, 18.f,
+                    [&]( double x, double y ) {
+                        return ImVec2( 240 + ( x - origin.x() - .5 ) * 18, 160 + ( y - origin.y() - .5 ) * 18 );
+                    } );
+                }
+                ImGui::Render();
+                ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer );
+            }
+            SDL_RenderPresent( renderer );
+            if( const char *dir = std::getenv( "CDDA_MAGIC_PIXEL_DIR" ); dir && state == 0 ) {
+                const auto path = std::string( dir ) + ( vortex ? "/vortex-" : "/storm-" ) +
+                                  std::to_string( role ) + "-" + std::to_string( mode ) + ".png";
+                REQUIRE( IMG_SavePNG( surface, path.c_str() ) );
+            }
+            const SDL_Color c = sample( xy );
+            CAPTURE( xy.x, xy.y, int( c.r ), int( c.g ), int( c.b ) );
+            if( state == 2 ) {
+                CHECK( c.r == 20 );
+                CHECK( c.g == 20 );
+                CHECK( c.b == 20 );
+            } else if( state == 1 ) {
+                CHECK( c.r > c.g * 2 );
+            } else if( vortex ) {
+                CHECK( c.r > c.g );
+                CHECK( c.g > c.b );
+                if( !mode ) {
+                    CHECK( sample( flat( preview.target, 0, 0 ) ).r == 20 );
+                }
+            } else {
+                CHECK( c.b > c.g );
+                CHECK( c.g > c.r );
+                if( !mode ) {
+                    const auto amber = sample( flat( side, 0, 0 ) );
+                    CHECK( amber.r > amber.g );
+                    CHECK( amber.g > amber.b );
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE( "magiclysm_private_spell_range_pixels", "[.][mp_magiclysm][magic_pixels]" )
+{
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    const isolated_spell_world world;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    map &here = get_map();
+    auto &primary = get_avatar();
+    avatar visitor;
+    const tripoint_bub_ms origin( 64, 65, 0 );
+    const auto ally = origin + point( 24, 0 );
+    prepare_mage( visitor, role == 2 ? origin : ally );
+    primary.setpos( here, role == 2 ? ally : origin );
+    auto &caster = role == 2 ? visitor : primary;
+    native_player_simulation sim( *g, here, primary, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, visitor, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( role ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    const bool vortex = GENERATE( false, true );
+    const std::string name = vortex ? "voidmage_horizon_vortex" : "storm_shipwrecker";
+    CAPTURE( name );
+    const spell_id id( name );
+    caster.magic->learn_spell( id, caster, true );
+    auto &sp = caster.magic->get_spell( id );
+    sp.set_level( caster, 25 );
+    sim.step( 50ms, {} );
+    const auto center = caster.pos_abs() + ( role == 2 ? point( 5, 0 ) : point( 0, -5 ) );
+    const auto side = caster.pos_abs() + ( role == 2 ? point( -3, 0 ) : point( 0, 3 ) );
+    const auto rng = rng_get_engine();
+    const auto aim = fp3d_spell_mode::footprint( caster, sp, center );
+    REQUIRE( aim.valid );
+    CHECK( aim.variable == vortex );
+    CHECK( bool( rng == rng_get_engine() ) );
+    const auto contains = []( const auto &layer, const auto &p ) {
+        return std::find( layer.begin(), layer.end(), p ) != layer.end();
+    };
+    CHECK( contains( aim.area, center ) == !vortex );
+    CHECK( contains( aim.wave, side ) == !vortex );
+    restore_on_out_of_scope local( fp3d_spell_mode::overlay );
+    if( role != 2 ) {
+        fp3d_spell_mode::overlay = aim;
+        check_spell_pixels( *fp3d_spell_mode::overlay, role, vortex, caster.pos_abs(), side );
+        return;
+    }
+    using namespace fp3d_multiplayer;
+    restore_on_out_of_scope selection( fp3d_spell_mode::selected );
+    fp3d_spell_mode::selected.emplace();
+    fp3d_spell_mode::selected->id = name;
+    const auto host_target = primary.pos_abs() + point( 0, -5 );
+    fp3d_spell_mode::overlay = fp3d_spell_mode::footprint( primary, sp, host_target );
+    peer_map authority;
+    authority.version = 1;
+    authority.aimed_spells[name] = sp.range( caster );
+    authority.cells[{ center.x(), center.y() }] = { "t_grass", "", "" };
+    for( const auto *layer : { &aim.area, &aim.wave } ) {
+        for( const auto &p : *layer ) {
+            authority.cells[{ p.x(), p.y() }] = { "t_grass", "", "" };
+        }
+    }
+    const auto hidden = side + point::west;
+    const auto memory = side + point( -2, 0 );
+    if( !vortex ) {
+        REQUIRE( contains( aim.wave, hidden ) );
+        REQUIRE( contains( aim.wave, memory ) );
+        authority.cells.erase( { hidden.x(), hidden.y() } );
+        authority.cells.at( { memory.x(), memory.y() } ).remembered = true;
+    }
+    peer_view screen;
+    screen.players.emplace_back();
+    auto &owner = screen.players.front();
+    owner.id = caster.realtime_entity_id();
+    owner.x = caster.pos_abs().x() + .5;
+    owner.y = caster.pos_abs().y() + .5;
+    owner.z = caster.posz();
+    screen.terrain = authority;
+    screen.preview_visible = true;
+    const auto request = screen.preview_request( name, center );
+    REQUIRE_FALSE( request.empty() );
+    const auto response = authority.spell_preview( caster, request );
+    REQUIRE_FALSE( response.empty() );
+    CHECK( ( response.find( "\"wave\"" ) != std::string::npos ) == !vortex );
+    screen.receive_inventory( response );
+    const auto *shown = screen.visible_spell_overlay();
+    REQUIRE( shown );
+    REQUIRE( shown->target == center );
+    CHECK( shown->valid );
+    CHECK( shown->variable == vortex );
+    CHECK( shown->area.size() == aim.area.size() );
+    CHECK( shown->wave.size() == aim.wave.size() - ( vortex ? 0 : 2 ) );
+    CHECK_FALSE( contains( shown->wave, hidden ) );
+    CHECK_FALSE( contains( shown->wave, memory ) );
+    CHECK( fp3d_spell_mode::overlay->target == host_target );
+    check_spell_pixels( *shown, role, vortex, caster.pos_abs(), side );
+    fp3d_spell_mode::selected->wand = "different_source";
+    CHECK_FALSE( screen.visible_spell_overlay() );
+    fp3d_spell_mode::selected->wand.clear();
+    owner.y += 1;
+    CHECK_FALSE( screen.visible_spell_overlay() );
+    owner.y -= 1;
+    screen.preview_visible = false;
+    CHECK_FALSE( screen.visible_spell_overlay() );
+}
+
 TEST_CASE( "magiclysm_secondary_flame_footprint_follows_living_targets", "[.][mp_magiclysm][magic_flames]" )
 {
     const int role = GENERATE( 0, 1, 2 );
@@ -294,17 +520,12 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
     for( const std::string &name : names ) {
         const spell_id id( name );
         const auto &effect = id->effect_name;
-        // Scripted item / branch pickers, blood payments and destination
-        // lists require a human locally. The guest can use an actual offer.
         const bool picker = name == "animist_slow_food_rotting_spell" ||
                             name == "earthshaper_repair_metal_stone" || name == "kelvinist_heat_food" ||
                             name == "magus_diamond_imbuement" || name == "technomancer_create_ups_connection" ||
                             name == "druid_disinfectant" || name == "druid_summon_brambles" ||
-                            name == "eshaper_spawn_tools";
-        if( !remote_cast && ( picker || effect == "translocate" ||
-                              spell( id ).energy_source() == magic_energy_type::hp ) ) {
-            continue;
-        }
+                            name == "eshaper_spawn_tools" || effect == "translocate" ||
+                            spell( id ).energy_source() == magic_energy_type::hp;
         DYNAMIC_SECTION( role << "/" << name ) {
             const isolated_spell_world world;
             clear_map();
@@ -352,7 +573,11 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                 caster.set_value( "magus_teleport_mark", here.get_abs( origin + point( 3, 0 ) ) );
             }
             if( name == "earthshaper_repair_metal_stone" || name == "magus_diamond_imbuement" ) {
-                caster.set_wielded_item( item( itype_id( "longsword" ) ) );
+                item blade( itype_id( "longsword" ) );
+                if( name == "earthshaper_repair_metal_stone" ) {
+                    blade.set_damage( 1000 );
+                }
+                caster.set_wielded_item( blade );
             }
             if( name == "technomancer_create_ups_connection" ) {
                 item light( itype_id( "flashlight" ) );
@@ -434,37 +659,72 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                 target = origin;
             }
             sim.step( 50ms, {} );
-            caster.magic->set_mana( 30000 );
+            // The payment assertions require a legal balance. A synthetic
+            // overfull mana pool gets clamped on its first debit.
+            caster.magic->set_mana( picker ? caster.magic->max_mana( caster ) : 30000 );
             caster.set_stamina( caster.get_stamina_max() );
             CAPTURE( range, self, random, caster.get_stamina(), known.energy_cost( caster ),
                      caster.is_armed(), caster.has_quality( quality_id( "CUT" ) ) );
             REQUIRE( known.can_cast( caster ) );
             REQUIRE( known.spell_fail( caster ) == 0.0f );
-            if( ( target && *target != origin ) || name == "cause_rot" ) {
-                const auto center = here.get_abs( target.value_or( origin ) );
+            const bool centered = ( !peer_personal_spell( known ) && peer_centered_spell( caster, known ) ) ||
+                                  ( peer_self_spell( known ) && peer_aimed_spell( known ) && range > 0 );
+            if( ( target && *target != origin ) || centered || random || script_aim( name ) ) {
+                const auto center = here.get_abs( script_aim( name ) ? adjacent : target.value_or( origin ) );
+                const auto before_preview = rng_get_engine();
                 const auto aim = fp3d_spell_mode::footprint( caster, known, center );
                 REQUIRE( aim.valid );
+                CHECK( bool( before_preview == rng_get_engine() ) );
+                if( random ) {
+                    CHECK( aim.variable );
+                    REQUIRE_FALSE( aim.area.empty() );
+                    CHECK( std::find( aim.area.begin(), aim.area.end(), center ) == aim.area.end() );
+                    CHECK_FALSE( fp3d_spell_mode::footprint( caster, known, here.get_abs( adjacent ) ).valid );
+                    if( effect == "summon" ) {
+                        CHECK( std::any_of( aim.area.begin(), aim.area.end(), [&]( const tripoint_abs_ms &p ) {
+                            return rl_dist( center, p ) > range;
+                        } ) );
+                    }
+                }
+                if( std::getenv( "CDDA_MAGIC_PIXEL_DIR" ) ) {
+                    std::cout << "spell-preview " << role << " " << name << " " << aim.area.size()
+                              << " " << aim.wave.size() << " " << aim.variable << std::endl;
+                }
+                if( name == "gamma_burst" || name == "magus_push_nearby_enemies_back" ||
+                    name == "technomancer_knifeshot_superior" || name == "necrotic_gaze" ) {
+                    // Even an empty tile in this beam or blast should be legible.
+                    CHECK( aim.area.size() > 1 );
+                }
                 if( name == "cause_rot" ) {
                     REQUIRE( aim.area.size() > 4096 );
                 }
-                if( name == "cause_rot" && remote_cast ) {
+                if( remote_cast ) {
                     using namespace fp3d_multiplayer;
                     restore_on_out_of_scope selection( fp3d_spell_mode::selected );
                     fp3d_spell_mode::selected.reset();
                     peer_map authority;
                     authority.version = 1;
-                    authority.self_spells = { name };
+                    if( centered || random || script_aim( name ) ) {
+                        authority.self_spells = { name };
+                    } else {
+                        authority.aimed_spells[name] = range;
+                    }
                     authority.cells[{ center.x(), center.y() }] = { "t_grass", "", "" };
                     std::set<tripoint_abs_ms> expected( aim.area.begin(), aim.area.end() );
                     for( const auto &p : expected ) {
                         authority.cells[{ p.x(), p.y() }] = { "t_grass", "", "" };
                     }
-                    const auto hidden = center + point( 2, 0 );
-                    const auto memory = center + point( -2, 0 );
-                    REQUIRE( expected.erase( hidden ) );
-                    REQUIRE( expected.erase( memory ) );
-                    authority.cells.erase( { hidden.x(), hidden.y() } );
-                    authority.cells.at( { memory.x(), memory.y() } ).remembered = true;
+                    for( const auto &p : aim.wave ) {
+                        authority.cells[{ p.x(), p.y() }] = { "t_grass", "", "" };
+                    }
+                    if( name == "cause_rot" ) {
+                        const auto hidden = center + point( 2, 0 );
+                        const auto memory = center + point( -2, 0 );
+                        REQUIRE( expected.erase( hidden ) );
+                        REQUIRE( expected.erase( memory ) );
+                        authority.cells.erase( { hidden.x(), hidden.y() } );
+                        authority.cells.at( { memory.x(), memory.y() } ).remembered = true;
+                    }
                     peer_view screen;
                     screen.players.emplace_back();
                     screen.players.front().id = caster.realtime_entity_id();
@@ -476,11 +736,23 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                     const auto request = screen.preview_request( name, center );
                     REQUIRE_FALSE( request.empty() );
                     const auto response = authority.spell_preview( caster, request );
-                    REQUIRE( response.find( "\"runs\"" ) != std::string::npos );
-                    CHECK( response.size() < aim.area.size() );
+                    REQUIRE_FALSE( response.empty() );
+                    if( name == "cause_rot" ) {
+                        REQUIRE( response.find( "\"runs\"" ) != std::string::npos );
+                        CHECK( response.size() < aim.area.size() );
+                    }
                     screen.receive_inventory( response );
                     const auto *shown = screen.visible_spell_overlay();
                     REQUIRE( shown );
+                    CHECK( shown->valid );
+                    CHECK( shown->variable == aim.variable );
+                    CHECK( shown->target == center );
+                    CHECK( shown->area.size() == expected.size() );
+                    CHECK( shown->wave.size() == aim.wave.size() );
+                    const std::set<tripoint_abs_ms> wave( shown->wave.begin(), shown->wave.end() );
+                    CHECK( std::all_of( aim.wave.begin(), aim.wave.end(), [&]( const tripoint_abs_ms &p ) {
+                        return wave.count( p );
+                    } ) );
                     const std::set<tripoint_abs_ms> received( shown->area.begin(), shown->area.end() );
                     CHECK( received.size() == expected.size() );
                     CHECK( std::equal( expected.begin(), expected.end(), received.begin(), received.end() ) );
@@ -488,41 +760,212 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
             }
             spell_outcome recorded;
             get_event_bus().subscribe( &recorded );
-            REQUIRE( caster.cast_spell( known, false, target ) );
-            if( script_aim( name ) ) {
-                REQUIRE( valid_script_tile( caster, known, here.get_abs( adjacent ) ) );
-                caster.activity.coord_set.insert( here.get_abs( adjacent ) );
-            }
-            if( remote_cast ) {
-                REQUIRE( valid_peer_cast( caster, caster.activity ) );
-            } else {
-                if( target && *target != origin && caster.activity.str_values.size() == 2 ) {
-                    const auto *victim = get_creature_tracker().creature_at( *target );
-                    caster.activity.str_values[1] = "pointer:" +
-                                                    std::to_string( victim ? victim->realtime_entity_id() : 0 );
+            std::uint64_t serial = 677;
+            const auto start_cast = [&] {
+                REQUIRE( caster.cast_spell( known, false, target ) );
+                if( script_aim( name ) ) {
+                    REQUIRE( valid_script_tile( caster, known, here.get_abs( adjacent ) ) );
+                    caster.activity.coord_set.insert( here.get_abs( adjacent ) );
                 }
-                REQUIRE( valid_spell_cast( caster, caster.activity ) );
+                if( remote_cast ) {
+                    REQUIRE( valid_peer_cast( caster, caster.activity ) );
+                } else {
+                    if( target && *target != origin && caster.activity.str_values.size() == 2 ) {
+                        const auto *victim = get_creature_tracker().creature_at( *target );
+                        caster.activity.str_values[1] = "pointer:" +
+                                                        std::to_string( victim ? victim->realtime_entity_id() : 0 );
+                    }
+                    REQUIRE( valid_spell_cast( caster, caster.activity ) );
+                }
+                caster.activity.realtime_work_id = ++serial;
+                caster.activity.moves_left = 0;
+            };
+            const int other_mana = other.magic->available_mana();
+            const auto begin_at = caster.pos_abs();
+            const int mana = caster.magic->available_mana();
+            const int cost = known.energy_cost( caster );
+            const bool blood = known.energy_source() == magic_energy_type::hp;
+            const bool uses_mana = known.energy_source() == magic_energy_type::mana;
+            std::optional<bodypart_id> part;
+            int before_hp = 0;
+            int before_max_hp = 0;
+            item_location subject;
+            bool extra_herb = false;
+            const auto first_choice = [&]( const spell_group &group ) {
+                REQUIRE_FALSE( group.options.empty() );
+                const auto &row = group.options.front();
+                if( group.kind == "hp" ) {
+                    part = bodypart_str_id( row.id ).id();
+                    before_hp = caster.get_part_hp_cur( *part );
+                    before_max_hp = caster.get_part_hp_max( *part );
+                    CHECK( row.count == cost );
+                } else if( group.kind == "food" || group.kind == "subject" ) {
+                    REQUIRE( row.sources.size() == 1 );
+                    subject = row.sources.front();
+                    if( group.kind == "food" ) {
+                        CHECK( group.options.size() == ( extra_herb ? 2 : 1 ) );
+                        REQUIRE( subject );
+                        if( !extra_herb ) {
+                            CHECK( subject->typeId() == itype_id( "apple" ) );
+                        }
+                    }
+                }
+            };
+            enum class response { cancel, stale, confirm };
+            const auto invalidate_choice = [&] {
+                if( name == "translocate_self" ) {
+                    here.furn_set( origin + point( 3, 0 ), furn_str_id( "f_null" ) );
+                } else {
+                    REQUIRE( subject );
+                    subject.remove_item();
+                    caster.i_add( item( itype_id( "apple" ) ) );
+                }
+            };
+            const auto resolve = [&]( response action ) {
+                const bool cancel = action == response::cancel;
+                fp3d_multiplayer::peer_map room;
+                if( remote_cast ) {
+                    std::ostringstream data;
+                    JsonOut out( data );
+                    out.start_object();
+                    room.publish_payment( caster, out );
+                    out.end_object();
+                }
+                if( const auto offer = room.payment ) {
+                    REQUIRE_FALSE( offer->groups.empty() );
+                    fp3d_multiplayer::peer_view::selection_list list;
+                    list.assignment = offer->assignment;
+                    list.steps.resize( offer->groups.size() );
+                    for( const auto &group : offer->groups ) {
+                        first_choice( group );
+                    }
+                    if( !cancel ) {
+                        list.answers.assign( offer->groups.size(), 1 );
+                        if( offer->groups.back().kind == "food" ) {
+                            auto &bits = list.steps.back().checked;
+                            bits.assign( offer->groups.back().options.size(), '1' );
+                        }
+                    }
+                    REQUIRE_FALSE( answer_spell_payment( other, *offer, list.answers ) );
+                    if( action == response::stale ) {
+                        invalidate_choice();
+                    }
+                    const auto request = list.reply( 1, 0 );
+                    const bool accepted = room.interact( caster, request, nullptr, nullptr, &sim );
+                    REQUIRE( accepted == ( action != response::stale ) );
+                    if( action == response::stale ) {
+                        CHECK( room.payment_warning == spell_refusal::changed );
+                    }
+                    CHECK_FALSE( room.interact( caster, request, nullptr, nullptr, &sim ) );
+                    CHECK_FALSE( room.payment );
+                } else if( !remote_cast && ( picker || known.has_components() ) ) {
+                    modal_input_state menu;
+                    menu.idle = [] {
+                        FAIL( "Unexpected interactive prompt" );
+                        return false;
+                    };
+                    auto previous = exchange_modal_input( std::move( menu ) );
+                    const on_out_of_scope restore_menu( [&] {
+                        exchange_modal_input( std::move( previous ) );
+                    } );
+                    int prompts = 0;
+                    finish_local_spell_cast( caster, [&]( Character &owner, const spell_group &group,
+                    const std::string &title ) {
+                        ++prompts;
+                        CHECK( &owner == &caster );
+                        CHECK( title == known.name() );
+                        first_choice( group );
+                        if( action == response::stale ) {
+                            invalidate_choice();
+                        }
+                        CHECK_FALSE( spell_cast_ready( caster.activity ) );
+                        if( extra_herb ) {
+                            return std::vector<int>{ 1, 2 };
+                        }
+                        return cancel ? std::vector<int>{} : std::vector<int>{ 1 };
+                    } );
+                    CHECK( prompts == ( picker ? 1 : 0 ) );
+                } else {
+                    REQUIRE_FALSE( picker );
+                    finish_spell_cast( caster );
+                }
+            };
+            if( picker ) {
+                start_cast();
+                resolve( response::cancel );
+                REQUIRE( recorded.success.empty() );
+                REQUIRE_FALSE( caster.activity );
+                REQUIRE( caster.magic->available_mana() == mana );
+                REQUIRE( caster.pos_abs() == begin_at );
+                REQUIRE( other.magic->available_mana() == other_mana );
+                if( part ) {
+                    CHECK( caster.get_part_hp_cur( *part ) == before_hp );
+                }
+                REQUIRE( known.can_cast( caster ) );
             }
-            caster.activity.realtime_work_id = 677;
-            caster.activity.moves_left = 0;
-            if( const auto offer = remote_cast ? offer_spell_payment( caster ) : nullptr ) {
-                REQUIRE_FALSE( offer->groups.empty() );
-                REQUIRE( answer_spell_payment( caster, *offer, std::vector<int>( offer->groups.size(), 1 ) ) );
-            } else if( !remote_cast && known.has_components() ) {
-                // Supply one valid option per group. Run the normal live selector
-                // and fail if it ever needs an interactive tick.
-                modal_input_state menu;
-                menu.idle = [] {
-                    FAIL( "Unexpected interactive prompt" );
-                    return false;
-                };
-                auto previous = exchange_modal_input( std::move( menu ) );
-                const on_out_of_scope restore_menu( [&] {
-                    exchange_modal_input( std::move( previous ) );
-                } );
-                finish_spell_cast( caster );
-            } else {
-                finish_spell_cast( caster );
+            if( name == "kelvinist_heat_food" || name == "animist_slow_food_rotting_spell" ||
+                name == "translocate_self" ) {
+                start_cast();
+                resolve( response::stale );
+                REQUIRE( recorded.success.empty() );
+                REQUIRE_FALSE( caster.activity );
+                REQUIRE( caster.magic->available_mana() == mana );
+                REQUIRE( caster.pos_abs() == begin_at );
+                if( name == "translocate_self" ) {
+                    here.furn_set( origin + point( 3, 0 ), furn_str_id( "f_magiclysm_translocator_gate" ) );
+                }
+            }
+            if( name == "animist_slow_food_rotting_spell" ) {
+                caster.i_add( item( itype_id( "wild_herbs" ), calendar::turn, 1 ) );
+                extra_herb = true;
+            }
+            start_cast();
+            resolve( response::confirm );
+            if( extra_herb ) {
+                int protected_count = 0;
+                for( const auto &food : caster.all_items_loc() ) {
+                    if( food && ( food->typeId() == itype_id( "wild_herbs" ) ||
+                                  food->typeId() == itype_id( "apple" ) ) ) {
+                        ++protected_count;
+                        CHECK( food->has_flag( flag_id( "IRRADIATED" ) ) );
+                    }
+                }
+                CHECK( protected_count == 2 );
+            }
+            if( picker ) {
+                CHECK( other.magic->available_mana() == other_mana );
+                if( blood ) {
+                    REQUIRE( part );
+                    // Demonic possession changes body size after paying.
+                    // Character::calc_all_parts_hp scales current HP upward.
+                    const float ratio = static_cast<float>( caster.get_part_hp_max( *part ) ) / before_max_hp;
+                    CAPTURE( before_hp, before_max_hp, ratio, cost );
+                    CHECK( caster.get_part_hp_cur( *part ) ==
+                           static_cast<int>( std::ceil( ( before_hp - cost ) * ratio ) ) );
+                } else if( uses_mana ) {
+                    CHECK( caster.magic->available_mana() == mana - cost );
+                }
+                if( name == "translocate_self" ) {
+                    CHECK( caster.pos_abs() == begin_at + point( 3, 0 ) );
+                } else if( name == "druid_disinfectant" ) {
+                    CHECK( caster.has_effect( efftype_id( "disinfected" ), bodypart_id( "arm_l" ) ) );
+                    CHECK_FALSE( other.has_effect( efftype_id( "disinfected" ) ) );
+                } else if( name == "druid_summon_brambles" ) {
+                    CHECK( here.furn( adjacent ) == furn_str_id( "f_druid_brambles" ).id() );
+                } else if( name == "eshaper_spawn_tools" ) {
+                    CHECK( caster.has_amount( itype_id( "eshaper_hammer" ), 1 ) );
+                    CHECK_FALSE( other.has_amount( itype_id( "eshaper_hammer" ), 1 ) );
+                } else if( name == "earthshaper_repair_metal_stone" ) {
+                    REQUIRE( subject );
+                    CHECK( subject->damage() < 1000 );
+                } else if( name == "magus_diamond_imbuement" || name == "technomancer_create_ups_connection" ||
+                           name == "kelvinist_heat_food" || name == "animist_slow_food_rotting_spell" ) {
+                    REQUIRE( subject );
+                    const std::string flag = name == "magus_diamond_imbuement" ? "NO_REPAIR" :
+                                             name == "technomancer_create_ups_connection" ? "USE_UPS" :
+                                             name == "kelvinist_heat_food" ? "HOT" : "IRRADIATED";
+                    CHECK( subject->has_flag( flag_id( flag ) ) );
+                }
             }
             CHECK_FALSE( spell_cast_ready( caster.activity ) );
             CHECK( std::count( recorded.success.begin(), recorded.success.end(),

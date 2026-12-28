@@ -518,6 +518,15 @@ std::vector<vehicle_device> devices_for( vehicle &car, map &area, const avatar &
             }
         }
     }
+    if( realtime::driven_vehicle( area, viewer ) == &car ) {
+        if( car.engine_on && !car.skidding && !car.is_towed() ) {
+            result.push_back( { "CRUISE_UP", fp3d_ui::text( "Increase cruise speed", "提高巡航目标速度" ), true } );
+            result.push_back( { "CRUISE_DOWN", fp3d_ui::text( "Decrease cruise speed", "降低巡航目标速度" ), true } );
+        }
+        if( car.realtime_cruise_controls ) {
+            result.push_back( { "CRUISE_CANCEL", fp3d_ui::text( "Cancel cruise", "取消巡航" ), true } );
+        }
+    }
     if( locked_station( car, area, viewer ) >= 0 ) {
         result.push_back( { "HOTWIRE", fp3d_ui::text( "Hotwire", "车辆接线" ),
                             !viewer.activity && hotwire_car_activity_actor::has_tools( viewer ) } );
@@ -1092,7 +1101,14 @@ bool vehicle_session::execute( avatar &viewer, map &area, std::uint64_t vehicle_
     if( devices_for( *car, area, viewer, &actions ) != current.devices ) {
         return false;
     }
-    if( current.devices[row].action == "HOTWIRE" ) {
+    const auto &id = current.devices[row].action;
+    if( id == "CRUISE_UP" || id == "CRUISE_DOWN" || id == "CRUISE_CANCEL" ) {
+        using fp3d_interaction::driving_action;
+        const auto change = id == "CRUISE_UP" ? driving_action::cruise_up :
+                            id == "CRUISE_DOWN" ? driving_action::cruise_down : driving_action::cancel_cruise;
+        return station->apply_driving_action( viewer, area, change );
+    }
+    if( id == "HOTWIRE" ) {
         const int control = locked_station( *car, area, viewer );
         if( control < 0 ) {
             return false;

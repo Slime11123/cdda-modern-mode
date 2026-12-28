@@ -279,7 +279,8 @@ struct weapon_wheel_state {
                                  magic && overlay && overlay->variable && magic->id == "druid_summon_brambles" ?
                                  text( " · Arc / line", " · 弧形或直线" ) :
                                  magic && overlay && overlay->variable ? text( " · Variable area", " · 范围可变" ) :
-                                 magic ? text( "  [X] Weapon", "  [X] 武器" ) :
+                                 magic && magic->locked_monster ? text( "  Locked · Hold LMB", "  已锁定 · 长按左键" ) :
+                                 magic ? text( "  [X] Cancel", "  [X] 取消" ) :
                                  choices.size() > 1 ? text( "  [MMB]", "  [中键]" ) : "";
         const bool defense = weapon_mode::defensive( choices[current].id );
         const bool held_down = defense && !weapon_mode::wheel_open &&

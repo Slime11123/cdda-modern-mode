@@ -1,6 +1,8 @@
 #include "fp3d_materials.h"
 #include "fp3d_material_worker.h"
+#include "fp3d_atlas_sampling.h"
 #include "fp3d_ultica_walk.h"
+#include "fp3d_creature_attack.h"
 #include "fp3d_horizons.h"
 #include "fp3d_stone.h"
 #include "fp3d_model_profile.h"
@@ -133,6 +135,7 @@ void clear_slots()
     painted_slots.reset();
     symbol_slots.reset();
     sprite_alpha_masks.clear();
+    fp3d_creature_attack::reset();
     plant_alpha_masks.clear();
     fitted_sprite_aspects.clear();
     actor_body_bounds.clear();
@@ -885,7 +888,9 @@ int monster_fall_profile( const std::string &id, const tileset *pack )
     std::string key = id;
     for( int jump = 0; pack && !key.empty() && jump < 10; ++jump ) {
         if( pack->find_tile_type_by_season( key, season ) ) {
-            const int profile = fp3d_creature_walk::movement_profile( key );
+            const int profile = fp3d_creature_walk::is_ultica( pack->get_tileset_id() ) ?
+                                fp3d_creature_walk::ultica_species( key ) :
+                                fp3d_creature_walk::movement_profile( key );
             return profile ? profile : -1;
         }
         const mtype_id type( key );
@@ -894,9 +899,81 @@ int monster_fall_profile( const std::string &id, const tileset *pack )
     return -1;
 }
 
-bool using_undead_people()
+bool supports_monster_falls()
 {
-    return selected && selected->get_tileset_id() == "UNDEAD_PEOPLE_BASE";
+    return selected && fp3d_creature_walk::supports_falls( selected->get_tileset_id() );
+}
+
+int monster_fall_profile( const fp3d_snapshot::sprite &image, unsigned frame_roll )
+{
+    const int profile = monster_fall_profile( image.id );
+    if( profile < fp3d_creature_walk::first_ultica ) {
+        return profile;
+    }
+    const tile_type *tile = resolve_sprite( *selected, image, season );
+    if( !tile ) {
+        return -1;
+    }
+    const sprite_choice art = tile->animated ? choose_sprites_at( *tile, frame_roll ) :
+                              image.monster_sprite_roll ?
+                              choose_sprites_at( *tile, *image.monster_sprite_roll ) :
+                              choose_sprites( *tile, image.id );
+    return fp3d_creature_walk::fall_art( selected, profile, art.foreground );
+}
+
+static unsigned sprite_slot( const uv_rect &uv );
+
+int attack_variant( const fp3d_snapshot::sprite &image, unsigned frame_roll, const uv_rect &uv )
+{
+    if( !selected || !fp3d_creature_attack::supports( selected->get_tileset_id() ) ||
+        image.kind != fp3d_snapshot::sprite_kind::monster || image.id == "unknown_monster" ) {
+        return 0;
+    }
+    const auto &pack = selected->get_tileset_id();
+    if( pack == "UNDEAD_PEOPLE_BASE" && image.id == "mon_zombie" &&
+        image.attack_frame <= realtime::monster_attack::zombie_last ) {
+        if( const int rig = zombie_walk_variant( image ) ) {
+            return rig;
+        }
+    }
+    const tile_type *tile = resolve_sprite( *selected, image, season );
+    if( !tile ) {
+        return 0;
+    }
+    const auto art = tile->animated ? choose_sprites_at( *tile, frame_roll ) :
+                     image.monster_sprite_roll ? choose_sprites_at( *tile, *image.monster_sprite_roll ) :
+                     choose_sprites( *tile, image.id );
+    if( art.foreground < 0 ) {
+        return 0;
+    }
+    namespace attack = fp3d_creature_attack;
+    const int native = attack::art( selected, art.foreground, attack::species_for( pack, image.id ),
+                                    image.attack_frame );
+    if( native >= 0 ) {
+        return native;
+    }
+    // The GPU already holds the exact alpha of the painted slot. Use that
+    // for small, isometric and oversize cells instead of assuming a 32px tile.
+    const unsigned slot = sprite_slot( uv );
+    const auto mask = sprite_alpha_masks.find( slot );
+    if( mask == sprite_alpha_masks.end() ) {
+        return native;
+    }
+    const int key = attack::atlas_key( slot );
+    auto &cells = attack::thread_images().cells;
+    auto it = cells.find( key );
+    if( it == cells.end() ) {
+        const auto &source = cells.at( native );
+        const auto &alpha = mask->second;
+        auto slot_mask = attack::trace( alpha.width, alpha.height, source.rig,
+        [&]( int x, int y ) {
+            return alpha.opaque( x, y );
+        } );
+        // Match the original skin before resizing, cropping or removing the shadow.
+        slot_mask.joints = source.joints;
+        it = cells.emplace( key, std::move( slot_mask ) ).first;
+    }
+    return it->second.visible() ? key : 0;
 }
 
 int zombie_walk_variant( const fp3d_snapshot::sprite &image )
@@ -1423,7 +1500,7 @@ std::vector<field_frame> sprite_animation_gpu( const fp3d_snapshot::sprite &imag
 }
 
 std::optional<uv_rect> sprite_frame_uv( const fp3d_snapshot::sprite &image,
-                                       std::int64_t now_ms, unsigned phase )
+                                       std::int64_t now_ms, unsigned phase, unsigned *frame_roll )
 {
     const sprite_animation &animation = animation_for( image );
     if( animation.total_ticks <= 0 ) {
@@ -1439,11 +1516,17 @@ std::optional<uv_rect> sprite_frame_uv( const fp3d_snapshot::sprite &image,
         const unsigned duration = static_cast<unsigned>( std::max( 0, frame.ticks ) );
         if( tick < duration ) {
             if( auto uv = lookup_gpu( frame.key ) ) {
+                if( frame_roll ) {
+                    *frame_roll = frame.loc_rand;
+                }
                 return uv;
             }
             break;
         }
         tick -= duration;
+    }
+    if( frame_roll ) {
+        *frame_roll = animation.frames.front().loc_rand;
     }
     // A reclaimed frame slot must still show the creature rather than a purple
     // billboard: fall back to the sprite's own resident or first-frame art.
@@ -2121,6 +2204,7 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
     SDL_SetRenderViewport( renderer, nullptr );
     SDL_SetRenderClipRect( renderer, nullptr );
     SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE );
+    const atlas_copy_scope copy_pixels( renderer );
     unsigned missing = 0;
     for( const request &entry : pending ) {
         const std::string &id = entry.key;
@@ -2218,11 +2302,13 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
         if( potted_crop && !native_potted_crop && !fp3d_models::family() ) {
             tile = resolve_vegetation( *selected, "t_shrub", season );
         }
-        if( id == "$furniture:f_planter_seedling" || id == "$furniture:f_planter_mature" ||
+        if( ( udp_furniture && id == "$furniture:f_planter_seed" ) ||
+            id == "$furniture:f_planter_seedling" || id == "$furniture:f_planter_mature" ||
             id == "$furniture:f_planter_harvest" ||
             id == "$furniture:f_planter_unharvested_overgrown" ) {
             // The box and soil use the empty planter; foliage is a separate cutout.
-            if( const auto *soil = resolve_vegetation( *selected, "f_planter", season ) ) {
+            if( const auto *soil = resolve_vegetation( *selected, "f_planter", season,
+                                    udp_furniture ? &undead_recipe : nullptr ) ) {
                 tile = soil;
             }
         }
@@ -2288,11 +2374,26 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
             if( sprite ) {
                 const auto [w, h] = sprite->dimension();
                 if( w == undead_recipe->width && h == undead_recipe->height ) {
-                    face_slots[index] = { undead_recipe, false };
+                    face_slots[index] = { undead_recipe, false, panel_origin( *undead_recipe ) };
                 }
             }
         }
-        if( tile && face_slots[index].recipe ) {
+        if( tile && face_slots[index].native_origin ) {
+            // One atlas texel per source pixel. Stretching a 32px sprite to
+            // 60px before projecting it interpolates the printed details.
+            const auto &binding = face_slots[index];
+            const auto &recipe = *binding.recipe;
+            const auto *sprite = selected->get_tile( model_frame( *tile, recipe ) );
+            const SDL_Rect dst{ slot.x + binding.native_origin->x, slot.y + binding.native_origin->y,
+                                recipe.width, recipe.height };
+            const SDL_Rect clip{ slot.x + 2, slot.y + 2, slot.w - 4, slot.h - 4 };
+            const bool trim = dst.w > clip.w || dst.h > clip.h;
+            if( !trim || SDL_SetRenderClipRect( renderer, &clip ) ) {
+                painted = sprite->render_copy_ex( *renderer_owner, &dst, 0, nullptr, SDL_FLIP_NONE ) == 0;
+                if( trim ) { SDL_SetRenderClipRect( renderer, nullptr ); }
+                if( painted && opaque ) { opaque = sprite->preserves_opaque_destination(); }
+            }
+        } else if( tile && face_slots[index].recipe ) {
             painted = paint( model_frame( *tile, *face_slots[index].recipe ), slot, &opaque );
         } else if( tile && wood_wall_art ) {
             const unsigned seed = stable_seed( id );
@@ -2510,6 +2611,7 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
                 }
             }
         }
+        fp3d_creature_attack::forget_slot( index );
         if( painted && entry.image && ( entry.image->kind == fp3d_snapshot::sprite_kind::monster ||
                                         entry.image->kind == fp3d_snapshot::sprite_kind::item || actor_body ) ) {
             // Once per newly populated atlas slot, including animation frames.
@@ -3195,16 +3297,9 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
         const auto faces = part_index >= 6 ? rubber : metal;
         return { part_index >= 6 ? rubber : rim, faces, faces, faces };
     }
+    // A different sprite layout cannot safely use the UDP wood swatches.
     if( mannequin ) {
-        // Each piece uses opaque wood pixels from the corresponding body region.
-        static constexpr std::array<std::array<int, 4>, 9> wood{{
-                {{ 17, 26, 19, 27 }}, {{ 13, 21, 16, 21 }}, {{ 14, 13, 19, 17 }},
-                {{ 14, 18, 19, 20 }}, {{ 15, 2, 18, 7 }}, {{ 11, 23, 13, 25 }},
-                {{ 18, 22, 19, 25 }}, {{ 7, 16, 8, 20 }}, {{ 23, 17, 23, 20 }}
-            }};
-        const auto &patch = wood[std::min<size_t>( part_index, wood.size() - 1 )];
-        const auto art = crop( patch[0], patch[1], patch[2], patch[3] );
-        return { art, art, art, art };
+        return {};
     }
     // The remaining layouts are specific to the Undead People artwork.
     const bool trashcan = uses( "f_trashcan" );
@@ -3787,6 +3882,16 @@ static furniture_uv furniture_surfaces( const std::string &id, unsigned part_ind
     return result;
 }
 
+
+bool has_undead_panels( const std::string &id )
+{
+    const auto found = slots.find( "$furniture:" + id );
+    if( found == slots.end() || !painted_slots[found->second] ) {
+        return false;
+    }
+    const auto *recipe = face_slots[found->second].recipe;
+    return recipe && recipe->mask == 8 && recipe->details[0].first >= 0;
+}
 
 furniture_uv lookup_furniture_gpu( const std::string &id, unsigned part_index )
 {

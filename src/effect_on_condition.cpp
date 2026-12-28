@@ -90,6 +90,45 @@ namespace
 // attached only to the FP3D sources, not to the common EOC loader.
 #if defined(TILES)
 std::set<effect_on_condition_id> verified_health_scripts;
+std::set<effect_on_condition_id> verified_form_scripts;
+
+// These Magiclysm forms run nested EOCs. Check each loaded callback too,
+// since another mod can replace an inline EOC independently of its parent.
+void register_form_script( const JsonObject &jo, const effect_on_condition_id &id )
+{
+    static const std::map<std::string, std::uint64_t> forms = {
+        { "EOC_DRUID_SHIFTER_BEAR_FORM_activated", 0xca44db678af16ce6ULL },
+        { "EOC_DRUID_SHIFTER_BEAR_FORM_activated_2", 0x46b945136572f34eULL },
+        { "EOC_DRUID_SHIFTER_BEAR_FORM_activated_3", 0xec44c2e1bfffbd5eULL },
+        { "EOC_DRUID_SHIFTER_BEAR_FORM_deactivate_future", 0xb2d6959bfd67bd96ULL },
+        { "EOC_DRUID_SHIFTER_BEAR_FORM_deactivated", 0xc5ca6a1aa9573172ULL },
+        { "EOC_DRUID_SHIFTER_COUGAR_FORM_activated", 0x1c556d45ab6f4ea6ULL },
+        { "EOC_DRUID_SHIFTER_COUGAR_FORM_activated_2", 0xe5adfc3f37127318ULL },
+        { "EOC_DRUID_SHIFTER_COUGAR_FORM_activated_3", 0x4e335797d9be2a8fULL },
+        { "EOC_DRUID_SHIFTER_COUGAR_FORM_deactivate_future", 0xde0e5dd18738d108ULL },
+        { "EOC_DRUID_SHIFTER_COUGAR_FORM_deactivated", 0xe33c0eba1640d221ULL },
+        { "EOC_DRUID_SHIFTER_DEER_FORM_activated", 0x1ed68140b70ecfa1ULL },
+        { "EOC_DRUID_SHIFTER_DEER_FORM_activated_2", 0xaece3bf06775c0b5ULL },
+        { "EOC_DRUID_SHIFTER_DEER_FORM_activated_3", 0x8e9e83a732fd677ULL },
+        { "EOC_DRUID_SHIFTER_DEER_FORM_deactivate_future", 0x352a5ebf2d715ac2ULL },
+        { "EOC_DRUID_SHIFTER_DEER_FORM_deactivated", 0xc645bb80e124f50eULL },
+        { "EOC_DRUID_SHIFTER_RAVEN_FORM_activated", 0x4d8b68199e8d8cddULL },
+        { "EOC_DRUID_SHIFTER_RAVEN_FORM_activated_2", 0x972493dd2bec0f9dULL },
+        { "EOC_DRUID_SHIFTER_RAVEN_FORM_activated_3", 0x54db69af00f80056ULL },
+        { "EOC_DRUID_SHIFTER_RAVEN_FORM_deactivate_future", 0xf2314a5fa2171136ULL },
+        { "EOC_DRUID_SHIFTER_RAVEN_FORM_deactivated", 0x1020be1bc7410527ULL },
+    };
+    const auto expected = forms.find( id.str() );
+    if( expected != forms.end() ) {
+        std::uint64_t value = 14695981039346656037ULL;
+        for( const unsigned char byte : jo.str() ) {
+            value = ( value ^ byte ) * 1099511628211ULL;
+        }
+        if( value == expected->second ) {
+            verified_form_scripts.insert( id );
+        }
+    }
+}
 
 bool health_condition( const JsonObject &cond, unsigned depth = 0 )
 {
@@ -1062,6 +1101,11 @@ void effect_on_condition::load( const JsonObject &jo, std::string_view src )
         mandatory( jo, was_loaded, "required_event", required_event );
     }
 #if defined(TILES)
+    verified_form_scripts.erase( id );
+    if( src == "magiclysm" && type == eoc_type::ACTIVATION && !global && !was_loaded &&
+        !jo.has_member( "copy-from" ) && !has_deactivate_condition ) {
+        register_form_script( jo, id );
+    }
     // IDs alone are insufficient: installed mods can replace either branch.
     if( id.str() == "EOC_bio_blood_filter" || id.str() == "EOC_BIO_SONAR_activated" ||
         id.str() == "EOC_BIO_SONAR_deactivated" ) {
@@ -1519,6 +1563,18 @@ const std::vector<effect_on_condition> &effect_on_conditions::get_all()
 #if defined(TILES)
 namespace fp3d_abilities
 {
+bool verified_form( const trait_id &id )
+{
+    const std::string prefix = "EOC_" + id.str() + "_";
+    for( const char *suffix : { "activated", "activated_2", "activated_3", "deactivated", "deactivate_future" } ) {
+        const effect_on_condition_id step( prefix + suffix );
+        if( !verified_form_scripts.count( step ) || !step.is_valid() ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool peer_self_scripts( const std::vector<effect_on_condition_id> &effects )
 {
     return std::all_of( effects.begin(), effects.end(), []( const effect_on_condition_id &id ) {
@@ -1595,6 +1651,7 @@ void effect_on_conditions::reset()
     verified_spell_failures.clear();
 #if defined(TILES)
     verified_health_scripts.clear();
+    verified_form_scripts.clear();
 #endif
     effect_on_condition_factory.reset();
 }

@@ -219,6 +219,116 @@ void init_crash_handlers()
     std::set_terminate( crash_terminate_handler );
 }
 
+#elif defined(_WIN32)
+
+// Release builds without the optional backtrace libraries still need a
+// location for native faults. Avoid SDL, game state and heap allocations
+// while writing the report. Offsets are relative to the matching binary.
+#include "platform_win.h"
+#include <atomic>
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include "get_version.h"
+#include "path_info.h"
+
+namespace
+{
+std::wstring report_path;
+std::atomic_flag reporting = ATOMIC_FLAG_INIT;
+LPTOP_LEVEL_EXCEPTION_FILTER previous_filter;
+std::terminate_handler previous_terminate;
+
+void report_fault( const char *reason, const EXCEPTION_RECORD *fault )
+{
+    if( reporting.test_and_set() ) {
+        return;
+    }
+    HANDLE file = CreateFileW( report_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr );
+    if( file == INVALID_HANDLE_VALUE ) {
+        return;
+    }
+    const auto write = [file]( std::string_view s ) {
+        DWORD written = 0;
+        WriteFile( file, s.data(), static_cast<DWORD>( s.size() ), &written, nullptr );
+    };
+    const auto number = [&]( auto value, int base = 10 ) {
+        char buf[32];
+        auto result = std::to_chars( buf, buf + sizeof( buf ), value, base );
+        write( { buf, static_cast<size_t>( result.ptr - buf ) } );
+    };
+    const auto address = [&]( void *pc ) {
+        MEMORY_BASIC_INFORMATION info{};
+        if( VirtualQuery( pc, &info, sizeof( info ) ) && info.Type == MEM_IMAGE ) {
+            char module[MAX_PATH] = {};
+            const DWORD length = GetModuleFileNameA( static_cast<HMODULE>( info.AllocationBase ),
+                                 module, MAX_PATH );
+            const std::string_view path( module, length );
+            write( path.substr( path.find_last_of( "\\/" ) + 1 ) );
+            write( "+0x" );
+            number( reinterpret_cast<uintptr_t>( pc ) - reinterpret_cast<uintptr_t>( info.AllocationBase ), 16 );
+            write( "\r\n" );
+        }
+    };
+    write( "VERSION: " );
+    write( getVersionString() );
+    write( "\r\nTYPE: " );
+    write( reason );
+    if( fault ) {
+        write( " 0x" );
+        number( fault->ExceptionCode, 16 );
+        write( "\r\nFAULT: " );
+        address( fault->ExceptionAddress );
+    }
+    const crash_stage &stage = scoped_crash_stage::current;
+    if( stage.label ) {
+        write( "\r\nSTAGE: " );
+        write( stage.label );
+        for( int n : { stage.x, stage.y, stage.z } ) {
+            write( " " );
+            number( n );
+        }
+    }
+    write( "\r\nSTACK:\r\n" );
+    void *frames[32];
+    const USHORT count = CaptureStackBackTrace( 1, 32, frames, nullptr );
+    for( USHORT i = 0; i < count; ++i ) {
+        address( frames[i] );
+    }
+    CloseHandle( file );
+}
+
+LONG WINAPI native_fault( EXCEPTION_POINTERS *exception )
+{
+    report_fault( "Windows exception", exception->ExceptionRecord );
+    return previous_filter ? previous_filter( exception ) : EXCEPTION_CONTINUE_SEARCH;
+}
+
+[[noreturn]] void cpp_terminate()
+{
+    report_fault( "std::terminate", nullptr );
+    previous_terminate();
+    std::abort();
+}
+} // namespace
+
+void init_crash_handlers()
+{
+    if( report_path.empty() ) {
+        report_path = std::filesystem::u8path( PATH_INFO::crash() ).wstring();
+        // Leave room for the handler even when pathfinding exhausts the main stack.
+        ULONG reserved = 64 * 1024;
+        SetThreadStackGuarantee( &reserved );
+        previous_filter = SetUnhandledExceptionFilter( native_fault );
+        previous_terminate = std::set_terminate( cpp_terminate );
+    }
+}
+
 #else // !BACKTRACE
 
 void init_crash_handlers()

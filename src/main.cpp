@@ -705,7 +705,9 @@ int main( int argc, const char *argv[] )
 {
 #endif
     ordered_static_globals();
+#if !defined(_WIN32) || defined(BACKTRACE)
     init_crash_handlers();
+#endif
     reset_floating_point_mode();
 #if defined(FLATBUFFERS_LOCALE_INDEPENDENT) && (FLATBUFFERS_LOCALE_INDEPENDENT > 0)
     flatbuffers::ClassicLocale::Get();
@@ -827,6 +829,10 @@ int main( int argc, const char *argv[] )
     setupDebug( DebugOutput::std_err );
 #else
     setupDebug( DebugOutput::file );
+#endif
+#if defined(_WIN32) && !defined(BACKTRACE)
+    // Resolve --userdir and the config directory before caching the log path.
+    init_crash_handlers();
 #endif
     // NOLINTNEXTLINE(cata-tests-must-restore-global-state)
     json_error_output_colors = json_error_output_colors_t::color_tags;

@@ -24,6 +24,7 @@
 #include "ammo.h"
 #include "ammo_effect.h"
 #include "avatar.h"
+#include "crash.h"
 #include "fp3d_curtain_sight.h"
 #include "basecamp.h"
 #include "bodypart.h"
@@ -1233,8 +1234,11 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
         return 0.0f;
     }
 
-    const float dmg1_part = dmg_veh1 / coll_parts_cnt;
-    const float dmg2_part = dmg_veh2 / coll_parts_cnt;
+    // A continuous sweep reports only the first contacting pair, even on
+    // a wide chassis. Keep the native momentum exchange and soften the hit.
+    const float part_scale = same_contact_level ? 2.0f / 3.0f : 1.0f;
+    const float dmg1_part = dmg_veh1 * part_scale / coll_parts_cnt;
+    const float dmg2_part = dmg_veh2 * part_scale / coll_parts_cnt;
 
     //damage colliding parts (only veh1 and veh2 parts)
     for( const veh_collision &veh_veh_coll : collisions ) {
@@ -7719,9 +7723,10 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
     bool ( map:: * f_transparent )( const tripoint_bub_ms & p ) const =
         with_fields ? &map::is_transparent : &map::is_transparent_wo_fields;
     lru_cache_t &skew_cache = with_fields ? skew_vision_cache : skew_vision_wo_fields_cache;
-    if( std::abs( F.z() - T.z() ) > fov_3d_z_range ||
-        ( range >= 0 && range < rl_dist( F, T ) ) ||
-        !inbounds( T ) ) {
+    // An observer and target can belong to different player regions. Both
+    // endpoints must be local before packing a key or indexing a planar ray.
+    if( !inbounds( F ) || !inbounds( T ) || std::abs( F.z() - T.z() ) > fov_3d_z_range ||
+        ( range >= 0 && range < rl_dist( F, T ) ) ) {
         bresenham_slope = 0;
         return false; // Out of range!
     }
@@ -8102,7 +8107,7 @@ std::vector<tripoint_bub_ms> map::reachable_flood_steps( const tripoint_bub_ms &
 bool map::clear_path( const tripoint_bub_ms &f, const tripoint_bub_ms &t, const int range,
                       const int cost_min, const int cost_max ) const
 {
-    if( std::abs( f.z() - t.z() ) > fov_3d_z_range ) {
+    if( !inbounds( f ) || std::abs( f.z() - t.z() ) > fov_3d_z_range ) {
         return false;
     }
 
@@ -8238,6 +8243,7 @@ void map::save()
 void map::load( const tripoint_abs_sm &w, const bool update_vehicle,
                 const bool pump_events )
 {
+    const scoped_crash_stage stage( "map load (sm)", w.x(), w.y(), w.z() );
     map &main_map = get_map();
     if( this == &main_map && get_creature_tracker().continuous_projection() ) {
         // Invalidate before actualizing items on the newly loaded map.
@@ -8390,6 +8396,8 @@ bool use_legacy_map_shift_scan()
 
 void map::shift( const point_rel_sm &sp )
 {
+    const scoped_crash_stage stage( "map shift (sm)", abs_sub.x() + sp.x(), abs_sub.y() + sp.y(),
+                                    abs_sub.z() );
     if( !zlevels ) {
         debugmsg( "map::shift called from map that doesn't support Z levels" );
         return;

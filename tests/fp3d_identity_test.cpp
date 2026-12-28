@@ -117,6 +117,7 @@
 #include "player_helpers.h"
 #include "realtime_messages.h"
 #include "realtime_player_simulation.h"
+#include "realtime_session.h"
 #include "realtime_regions.h"
 #include "fp3d_projectile_fx.h"
 #include "fp3d_peer_impacts.h"
@@ -140,6 +141,7 @@
 
 #include "fp3d_hit_layout.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_vehicle_status.h"
 #include "fp3d_player_hit.h"
 #include "fp3d_hit_marker.h"
 #include "fp3d_input.h"
@@ -1155,7 +1157,7 @@ TEST_CASE( "multiplayer_chat_keeps_wrapped_history_outside_text_entry", "[direct
     key.type = SDL_EVENT_KEY_DOWN;
     key.key.key = SDLK_RETURN;
     REQUIRE( chat::input( key ) );
-    REQUIRE( chat::input( wheel ) );
+    REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
     const auto older = chat::lines( 8, 2 );
     REQUIRE( older.size() == 3 );
     CHECK( older.front().text != recent.front().text );
@@ -9976,6 +9978,34 @@ TEST_CASE( "guest_fills_a_carried_jug_at_the_selected_water_tile", "[mp_job][mp_
     const auto src = here.get_abs( tile );
     const auto browse = string_format( R"({"verb":"browse","x":%d,"y":%d,"z":%d})",
                                        src.x(), src.y(), src.z() );
+    SECTION( "finite source transfers only the selected amount" ) {
+        here.ter_set( tile, ter_str_id( "t_floor" ) );
+        here.furn_set( tile, furn_str_id( "f_toilet" ) );
+        here.i_clear( tile );
+        item &water = here.add_item_or_charges( tile, item( itype_id( "water" ), calendar::turn, 5 ) );
+        water.set_item_temperature( units::from_kelvin( 295 ) );
+        water.realtime_item_id = 10103251;
+        here.build_map_cache( 0, true );
+        REQUIRE( panel.read( server.handle( guest, here, browse ) ) );
+        REQUIRE( panel.water_source );
+        const auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &entry ) {
+            return entry.id == 10103250;
+        } );
+        REQUIRE( row != panel.details.end() );
+        REQUIRE( row->supplies.size() == 1 );
+        panel.request( row - panel.details.begin(), "draw_supply", 0, 2 );
+        server.next_request = {};
+        server.handle( guest, here, panel.pending );
+        REQUIRE( guest.activity );
+        for( int i = 0; i < 200 && guest.activity; ++i ) {
+            sim.step( 50ms, {} );
+        }
+        REQUIRE_FALSE( guest.activity );
+        REQUIRE( here.i_at( tile ).size() == 1 );
+        CHECK( here.i_at( tile ).only_item().charges == 3 );
+        CHECK( guest.get_wielded_item()->total_contained_volume() == 500_ml );
+        return;
+    }
     SECTION( "guest terminal opens the local door without prompting the host" ) {
         here.ter_set( tile, ter_str_id( "t_floor" ) );
         auto *terminal = here.add_computer( tile, "Security", 0 );
@@ -16650,6 +16680,24 @@ TEST_CASE( "multiplayer_dashboard_follows_one_station_and_one_driver", "[direct_
     refresh();
     const auto id = display.vehicle_id;
     const auto rev = display.revision;
+    // The popup tracks the guest station and expires on replacement.
+    {
+        peer_view view;
+        view.dashboard = display;
+        view.hud.driving = fp3d_hud::vehicle_status( guest, here );
+        view.device_menu = display;
+        auto status = std::make_shared<fp3d_vehicle_status_window>( fp3d_hud::vehicle_view{}, false );
+        view.menu = status;
+        view.service_menu( "" );
+        REQUIRE( view.menu == status );
+        CHECK( status->info.name == view.hud.driving->name );
+        CHECK_FALSE( status->info.controlling );
+        ++view.dashboard.revision;
+        view.service_menu( "" );
+        CHECK_FALSE( view.menu );
+        CHECK_FALSE( view.device_menu );
+        CHECK( car->get_driver( here ) == &host );
+    }
     // Keep the unlocked dashboard path in the generator matrix.
     if( GENERATE( false, true ) ) {
         host.controlling_vehicle = false;
@@ -17984,6 +18032,242 @@ TEST_CASE( "guest_perspective_interaction_binds_one_press_to_one_visible_tile",
     CHECK( view.poll_tile_press( pos, false, true, start + delay + 1ms ) == gesture::none );
 }
 
+TEST_CASE( "guest_context_checks_trap_identity_and_actor", "[mp_context_menu]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    map &area = get_map();
+    avatar &host = get_avatar();
+    host.setpos( area, tripoint_bub_ms( 60, 60, 0 ) );
+    const auto home = host.pos_abs();
+    const tripoint_bub_ms p( 64, 63, 0 );
+    area.trap_set( p, trap_id( "tr_bubblewrap" ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( area, p + point::west );
+    guest.add_known_trap( p, area.tr_at( p ) );
+    REQUIRE( area.tr_at( p ).can_see( p, guest ) );
+    guest.recalc_sight_limits();
+    native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    area.build_map_cache( 0, true );
+    const auto target = area.get_abs( p );
+    peer_map offer;
+    offer.version = 1;
+    auto &cell = offer.cells[{ target.x(), target.y() }];
+    cell.first = area.ter( p ).id().str();
+    cell.trap_id = "tr_bubblewrap";
+    const auto request = string_format(
+                             R"({"sequence":1,"version":1,"token":0,"x":%d,"y":%d,"disarm":"tr_bubblewrap"})",
+                             target.x(), target.y() );
+    const bool stale = GENERATE( false, true );
+    if( stale ) {
+        area.trap_set( p, trap_id( "tr_beartrap" ) );
+    }
+    CHECK( offer.interact( guest, request, nullptr, nullptr, &sim ) == !stale );
+    CHECK( area.tr_at( p ).loadid == trap_id( stale ? "tr_beartrap" : "tr_null" ) );
+    CHECK( host.pos_abs() == home );
+}
+
+TEST_CASE( "guest_swipes_own_card_without_prompting_the_host", "[mp_context_menu]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    avatar &host = get_avatar();
+    host.setpos( get_map(), tripoint_bub_ms( 60, 60, 0 ) );
+    set_time_to_day();
+    auto &area = get_map();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    const tripoint_bub_ms tile( 63, 63, 0 );
+    guest.setpos( area, tile + point::west );
+    guest.recalc_sight_limits();
+    realtime::native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    const realtime::player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    const bool valid_card = GENERATE( true, false );
+    host.set_wielded_item( item( itype_id( "id_science" ) ) );
+    guest.set_wielded_item( item( itype_id( valid_card ? "id_science" : "rock" ) ) );
+    const auto door = tile + point::east;
+    area.ter_set( tile, ter_str_id( "t_card_science" ) );
+    area.ter_set( door, ter_str_id( "t_door_metal_locked" ) );
+    area.build_map_cache( 0, true );
+    const auto pos = area.get_abs( tile );
+    peer_map offer;
+    offer.version = 1;
+    offer.cells[{ pos.x(), pos.y() }].first = "t_card_science";
+    const auto request = string_format(
+                             R"({"sequence":1,"version":1,"token":0,"x":%d,"y":%d,"site":true})",
+                             pos.x(), pos.y() );
+    REQUIRE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+    CHECK( area.ter( door ) == ter_str_id( valid_card ? "t_door_metal_c" : "t_door_metal_locked" ) );
+    REQUIRE( host.get_wielded_item() );
+    CHECK( host.get_wielded_item()->typeId() == itype_id( "id_science" ) );
+}
+
+TEST_CASE( "guest_ground_menu_revalidates_item_before_acting", "[mp_context_menu]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    avatar &host = get_avatar();
+    host.setpos( get_map(), tripoint_bub_ms( 60, 60, 0 ) );
+    set_time_to_day();
+    auto &area = get_map();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    const tripoint_bub_ms tile( 63, 63, 0 );
+    guest.setpos( area, tile + point::west );
+    guest.recalc_sight_limits();
+    realtime::native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    const realtime::player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    const auto action = GENERATE( ACTION_WIELD, ACTION_WEAR, ACTION_USE );
+    const itype_id type( action == ACTION_WEAR ? "backpack" : action == ACTION_USE ? "bandages" : "rock" );
+    auto &object = area.add_item_or_charges( tile, item( type ) );
+    object.realtime_item_id = 987654;
+    area.build_map_cache( 0, true );
+    const auto pos = area.get_abs( tile );
+    const auto key = std::make_pair( pos.x(), pos.y() );
+    visible_map cells;
+    auto &cell = cells[key];
+    cell.first = "t_floor";
+    cell.item = type.str();
+    cell.token = 1;
+    cell.stack_ids = { object.realtime_item_id };
+    cell.ground_actions = action == ACTION_WEAR ? peer_tile::can_wear :
+                          action == ACTION_USE ? peer_tile::can_use : peer_tile::can_hold;
+    std::ostringstream payload;
+    JsonOut out( payload );
+    out.start_object();
+    out.member( "version", 1 );
+    out.member( "base", 0 );
+    out.member( "z", 0 );
+    peer_map sender;
+    sender.write_cells( out, cells, true );
+    out.end_object();
+    peer_view ui;
+    REQUIRE( ui.terrain.apply( payload.str(), true ) );
+    REQUIRE( ui.terrain.cells.at( key ).ground_actions == cell.ground_actions );
+    const bool stale = GENERATE( false, true );
+    ui.ground_action_id = stale ? 987653 : object.realtime_item_id;
+    ui.inventory_start_action = action;
+    ui.inventory_deadline = std::chrono::steady_clock::now() + 10s;
+    inventory_session bag;
+    ui.receive_inventory( bag.handle( guest, area, browse_request( pos ) ) );
+    if( stale ) {
+        CHECK_FALSE( ui.inventory );
+    } else {
+        REQUIRE( ui.inventory );
+        REQUIRE_FALSE( ui.inventory->pending.empty() );
+        bag.next_request = {};
+        const auto reply = bag.handle( guest, area, ui.inventory->pending );
+        if( action == ACTION_USE ) {
+            inventory_snapshot options;
+            REQUIRE( options.read( reply ) );
+            REQUIRE( options.use_index );
+            CHECK( options.details.at( *options.use_index ).id == 987654 );
+            CHECK_FALSE( options.use_choices.empty() );
+        } else if( action == ACTION_WEAR ) {
+            CHECK( guest.is_wearing( type ) );
+            CHECK_FALSE( host.is_wearing( type ) );
+            CHECK( area.i_at( tile ).empty() );
+        } else {
+            REQUIRE( guest.get_wielded_item() );
+            CHECK( guest.get_wielded_item()->typeId() == type );
+            CHECK( area.i_at( tile ).empty() );
+        }
+    }
+    CHECK_FALSE( get_avatar().get_wielded_item() );
+}
+
+TEST_CASE( "guest_vault_uses_live_furniture_or_terrain_and_preserves_host", "[mp_vault]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    map &area = get_map();
+    avatar &host = get_avatar();
+    host.setpos( area, tripoint_bub_ms( 60, 60, 0 ) );
+    const auto home = host.pos_abs();
+    const tripoint_bub_ms p( 64, 63, 0 );
+    const bool furniture = GENERATE( false, true );
+    if( furniture ) {
+        area.furn_set( p, furn_str_id( "f_barricade_road" ) );
+    } else {
+        area.ter_set( p, ter_str_id( "t_chainfence" ) );
+    }
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.add_proficiency( proficiency_id( "prof_parkour" ) );
+    guest.setpos( area, p + point::west );
+    guest.recalc_sight_limits();
+    native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    area.build_map_cache( 0, true );
+    const auto target = area.get_abs( p );
+    peer_map offer;
+    offer.version = 1;
+    auto &cell = offer.cells[{ target.x(), target.y() }];
+    cell.first = area.ter( p ).id().str();
+    cell.second = furniture ? "f_barricade_road" : "";
+    REQUIRE( cell.offers_vault() );
+    const auto request = string_format(
+                             R"({"sequence":1,"version":1,"token":0,"x":%d,"y":%d,"vault":true})",
+                             target.x(), target.y() );
+    const bool stale = GENERATE( false, true );
+    CAPTURE( furniture, stale );
+    if( stale ) {
+        area.furn_set( p, furn_str_id( "f_null" ) );
+        area.ter_set( p, ter_str_id( "t_floor" ) );
+        CHECK_FALSE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        CHECK( guest.pos_abs() != target );
+        return;
+    }
+    {
+        REQUIRE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        CHECK( guest.pos_abs() == target );
+        CHECK_FALSE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        player_command cmd;
+        cmd.movement.x = 1;
+        for( int i = 0; i < 80; ++i ) {
+            ++cmd.sequence;
+            sim.step( 50ms, { { remote, cmd } } );
+            if( i == 0 ) {
+                CHECK( guest.pos_abs() == target );
+            }
+        }
+        CHECK( guest.pos_abs().x() > target.x() );
+        CHECK( host.pos_abs() == home );
+    }
+}
+
 TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_actions",
            "[mp_approach][mp_walk_corpse][mp_corpse]" )
 {
@@ -18136,6 +18420,10 @@ TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_acti
     REQUIRE( ui.inventory );
     REQUIRE( ui.inventory->focused );
     CHECK( ui.pending_corpse_menu == 0 );
+    REQUIRE( ui.menu );
+    const auto backpack = fp3d_modern_ui::open_peer_inventory( ui.inventory );
+    REQUIRE( backpack );
+    CHECK( typeid( *ui.menu ) != typeid( *backpack ) );
     CHECK_FALSE( guest.activity );
     CHECK_FALSE( host.activity );
     CHECK_FALSE( second.activity );
@@ -20819,6 +21107,7 @@ TEST_CASE( "guest_tile_spells_bind_ground_and_revalidate_area_before_payment",
         const spell_id id( name );
         guest.magic->learn_spell( id, guest, true );
         guest.magic->get_spell( id ).set_level( guest, 10 );
+        guest.set_skill_level( guest.magic->get_spell( id ).skill(), 20 );
         server.aimed_spells = peer_map::aimed_options( guest );
         REQUIRE( server.aimed_spells.count( name ) );
         return R"({"sequence":1,"version":1,"token":0,"ground_spell":")" + name +
@@ -21416,6 +21705,118 @@ TEST_CASE( "magiclysm_guest_book_and_training_belong_to_the_caster", "[.][mp_mag
     REQUIRE( client.spell_book.spells.size() == 1 );
     CHECK( client.spell_book.spells.front().id == id.str() );
     CHECK( client.spell_book.spells.front().cost == guest.magic->get_spell( id ).energy_cost( guest ) );
+    SECTION( "modern pointer casts bind a hostile or automatically select the caster" ) {
+        const int role = GENERATE( 0, 1, 2 );
+        const bool automatic = GENERATE( false, true );
+        CAPTURE( role, automatic );
+        fp3d_spell_mode::selection selected;
+        selected.automatic = automatic;
+        CHECK( selected.lock_on_press( 84210 ) == !automatic );
+        CHECK_FALSE( selected.lock_on_press( 84211 ) );
+        CHECK( selected.locked_monster == ( automatic ? 0 : 84210 ) );
+        if( role == 0 ) {
+            sim.detach_guest( remote );
+        }
+        auto &caster = role == 2 ? guest : host;
+        const spell_id chosen( automatic ? "acid_resistance_greater" : "magic_missile" );
+        if( !caster.magic->knows_spell( chosen ) ) {
+            caster.magic->learn_spell( chosen, caster, true );
+        }
+        auto &known = caster.magic->get_spell( chosen );
+        known.set_level( caster, known.get_max_level( caster ) );
+        caster.set_skill_level( known.skill(), 20 );
+        caster.set_int_bonus( 45 );
+        caster.magic->set_mana( 1500 );
+        REQUIRE( known.spell_fail( caster ) == 0.0f );
+        const auto site = caster.pos_bub() + point( 3, 0 );
+        auto &victim = spawn_test_monster( "mon_zombie", site );
+        victim.set_realtime_entity_id( 84210 );
+        const int hp = victim.get_hp();
+        here.build_map_cache( 0, true );
+        here.update_visibility_cache( 0 );
+        const auto pos = automatic ? caster.pos_abs() : here.get_abs( site );
+        if( role == 2 ) {
+            peer_view screen;
+            screen.players.emplace_back();
+            auto &owner = screen.players.front();
+            owner.id = caster.realtime_entity_id();
+            owner.x = caster.pos_abs().x() + .5;
+            owner.y = caster.pos_abs().y() + .5;
+            owner.z = caster.posz();
+            auto &map_view = screen.terrain;
+            map_view.version = 1;
+            map_view.z = pos.z();
+            map_view.cells[{ pos.x(), pos.y() }] = { here.ter( here.get_bub( pos ) ).id().str(), "", "" };
+            map_view.aimed_spells = peer_map::aimed_options( caster );
+            if( automatic ) {
+                REQUIRE( peer_personal_spell( known ) );
+                map_view.self_spells.push_back( chosen.str() );
+            }
+            const auto entity = victim.realtime_entity_id();
+            REQUIRE( entity );
+            auto &actor = screen.creatures[entity];
+            actor.id = entity;
+            actor.x = here.get_abs( site ).x() + .5;
+            actor.y = here.get_abs( site ).y() + .5;
+            actor.z = pos.z();
+            fp3d_spell_mode::entry row;
+            row.id = chosen.str();
+            const auto aim = resolve_spell_aim( screen, row, automatic ? std::nullopt :
+                                                std::make_optional( pos ), automatic ? 0 : entity );
+            REQUIRE( aim.valid );
+            CHECK( aim.self == automatic );
+            CHECK( aim.entity == ( automatic ? 0 : entity ) );
+            if( !automatic ) {
+                CHECK_FALSE( resolve_spell_aim( screen, row, pos, entity + 1 ).valid );
+            }
+            std::ostringstream data;
+            JsonOut out( data );
+            out.start_object();
+            out.member( "sequence", 1 );
+            out.member( "version", 1 );
+            out.member( "token", 0 );
+            out.member( "held_spell", true );
+            out.member( aim.self ? "self_spell" : "aimed_spell", chosen.str() );
+            if( aim.entity ) {
+                out.member( "monster_lock", true );
+                victim.setpos( here, site + point::east );
+                map_view.cells[{ pos.x() + 1, pos.y() }] = map_view.cells.at( { pos.x(), pos.y() } );
+                out.member( "spell_entity", aim.entity );
+            }
+            out.member( "x", pos.x() );
+            out.member( "y", pos.y() );
+            out.end_object();
+            REQUIRE( map_view.interact( guest, data.str() ) );
+        } else {
+            if( !automatic ) {
+                CHECK_FALSE( fp3d_spell_mode::begin_pointer_spell( caster, chosen.str(), std::nullopt ) );
+                CHECK_FALSE( fp3d_spell_mode::begin_pointer_spell( caster, chosen.str(), site + point::east ) );
+            }
+            REQUIRE( fp3d_spell_mode::begin_pointer_spell( caster, chosen.str(), automatic ?
+                     std::nullopt : std::make_optional( site ) ) );
+            if( !automatic ) {
+                REQUIRE( bind_spell_monster( caster, victim.realtime_entity_id() ) );
+            }
+        }
+        if( !automatic ) {
+            victim.setpos( here, site + point::south );
+            REQUIRE( follow_spell_monster( caster ) );
+            REQUIRE( caster.activity.coords.front() == victim.pos_abs() );
+            victim.setpos( here, site + point::north );
+        }
+        REQUIRE( caster.activity.id().str() == "ACT_SPELLCASTING" );
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK_FALSE( caster.activity );
+        CHECK( caster.magic->available_mana() < 1500 );
+        if( automatic ) {
+            CHECK( caster.has_effect( efftype_id( "effect_acid_res_aura_greater" ) ) );
+            CHECK_FALSE( ( role == 2 ? host : guest ).has_effect( efftype_id( "effect_acid_res_aura_greater" ) ) );
+        } else {
+            CHECK( victim.get_hp() < hp );
+        }
+        return;
+    }
     SECTION( "script spell preview shows its branch reach and possible impact tiles" ) {
         const spell_id brambles( "druid_summon_brambles" );
         REQUIRE( brambles.is_valid() );
@@ -23151,6 +23552,9 @@ TEST_CASE( "magiclysm_guest_book_and_training_belong_to_the_caster", "[.][mp_mag
         caster.magic->learn_spell( cure, caster, true );
         auto &known = caster.magic->get_spell( cure );
         known.set_level( caster, 10 );
+        caster.set_skill_level( known.skill(), 20 );
+        caster.set_int_bonus( 45 );
+        REQUIRE( known.spell_fail( caster ) == 0.0f );
         caster.magic->set_mana( 1500 );
         REQUIRE( caster.cast_spell( known, false, patient.pos_bub() ) );
         REQUIRE( valid_peer_cast( caster, caster.activity ) );
@@ -23166,7 +23570,9 @@ TEST_CASE( "magiclysm_guest_book_and_training_belong_to_the_caster", "[.][mp_mag
         const auto preview = fp3d_spell_mode::footprint( guest, vortex, here.get_abs( tile ) );
         CHECK( preview.valid );
         CHECK( preview.variable );
-        CHECK( preview.area.empty() );
+        REQUIRE_FALSE( preview.area.empty() );
+        CHECK( std::find( preview.area.begin(), preview.area.end(), here.get_abs( tile ) ) ==
+               preview.area.end() );
     }
     SECTION( "all three electrolaser stages contribute to the displayed footprint" ) {
         const spell laser( spell_id( "magnetismmage_electrolaser" ) );
@@ -23560,6 +23966,7 @@ TEST_CASE( "guest_aimed_spell_binds_the_visible_entity_until_payment", "[mp_job]
     const auto local = host.pos_abs();
     const spell_id id( transposition ? "test_peer_transposition" : "test_spell_pew" );
     guest.magic->learn_spell( id, guest, true );
+    guest.set_skill_level( guest.magic->get_spell( id ).skill(), 20 );
     guest.magic->set_mana( 500 );
     guest.magic->get_spell( id ).set_level( guest, 10 );
     const int mana = guest.magic->available_mana();
@@ -24726,6 +25133,166 @@ TEST_CASE( "guest_disassembly_rechecks_and_resumes_the_same_partial",
     }
     CHECK_FALSE( host.activity );
     sim.detach_guest( remote );
+}
+
+TEST_CASE( "guest_work_speed_replaces_stale_buttons_on_reliable_hud_updates", "[work_speed]" )
+{
+    fp3d_multiplayer::peer_view ui;
+    const auto update = [&]( int tick, const std::string &fields ) {
+        return ui.apply_poses( R"({"tick":)" + std::to_string( tick ) + R"(,"version":)" +
+                               std::to_string( tick ) + R"(,"players":[{"id":3,"x":1.25,"y":-0.5,
+        "z":0,"name":"QA","left":false,"layers":["player_male"]}],"hud":{"ping":12,"time":"",
+        "temp":"","mission":"","movement":"","noise":"","held":"","variant":"","weapon":"",
+        "empty":true,"warnings":[],"effects":[],"body":[[1,1,"white"],[1,1,"white"],[1,1,"white"],
+        [1,1,"white"],[1,1,"white"],[1,1,"white"]],"status":[["","",0,0],["","",0,0],
+        ["","",0,0],["","",0,0],["","",0,0]],"sounds":[],"survey":0)" + fields + "}}" );
+    };
+    REQUIRE( update( 43, R"(,"work":["ACT_BUILD","build",0.2,"8s",true,"hammer"],"work_speed":17)" ) );
+    REQUIRE( ui.work );
+    CHECK( ui.work->speed_offer == 17 );
+    CHECK_FALSE( ui.work->accelerated );
+    REQUIRE( update( 44, R"(,"work":["ACT_BUILD","help",0.4,"2s",true,"hammer",9,3],
+                           "work_speed":18,"work_accelerated":true)" ) );
+    REQUIRE( ui.work );
+    CHECK( ui.work->assisting.entity == 9 );
+    CHECK( ui.work->speed_offer == 18 );
+    CHECK( ui.work->accelerated );
+    REQUIRE( update( 45, R"(,"work":["ACT_BUILD","build",0.6,"4s",true,"hammer"])" ) );
+    REQUIRE( ui.work );
+    CHECK_FALSE( ui.work->speed_offer );
+    CHECK_FALSE( ui.work->accelerated );
+    REQUIRE( update( 46, "" ) );
+    CHECK_FALSE( ui.work );
+}
+
+TEST_CASE( "work_speed_tracks_participants_and_stops_on_the_first_finished_tick", "[work_speed]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81991 ) );
+    guest.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_room_work_clock( true );
+    local_transport transport;
+    game_session session( sim, transport );
+    fp3d_multiplayer::admission_server server( sim, session );
+    const int mode = GENERATE( 0, 1, 2 ); // solo, independent jobs, helping
+    CAPTURE( mode );
+    const player_id remote{ 2 };
+    if( mode ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( mode ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    const auto start = [&]( avatar &who ) {
+        REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+        item_location tool = who.i_add( item( itype_id( "flashlight" ) ) );
+        item_location mod = who.i_add( item( itype_id( "battery_ups" ) ) );
+        who.toolmod_add( tool, mod );
+        REQUIRE( who.activity.id().str() == "ACT_TOOLMOD_ADD" );
+        who.activity.moves_total = who.activity.moves_left = 200;
+        return tool;
+    };
+    const auto light = start( host );
+    for( int i = 0; i < 6; ++i ) {
+        sim.step( 50ms, {} );
+    }
+    if( mode ) {
+        CHECK_FALSE( sim.work_speed_offer() );
+        if( mode == 1 ) {
+            start( guest );
+        } else {
+            REQUIRE( sim.assist( guest, { host.realtime_entity_id(), sim.work_for( host ).work } ) );
+        }
+    }
+    sim.step( 50ms, {} );
+    const auto offer = sim.work_speed_offer();
+    REQUIRE( offer != 0 );
+    const auto host_bar = fp3d_multiplayer::admission_server::local_activity();
+    REQUIRE( host_bar );
+    CHECK( host_bar->speed_offer == offer );
+    if( mode ) {
+        const auto bar = fp3d_hud::room_activity_status( sim, guest, here );
+        REQUIRE( bar );
+        CHECK( bar->speed_offer == offer );
+        CHECK( static_cast<bool>( bar->assisting.entity ) == ( mode == 2 ) );
+        fp3d_multiplayer::peer_map controls;
+        const auto click = R"({"sequence":1,"work_speed":)" + std::to_string( offer ) + "}";
+        REQUIRE( controls.interact( guest, click, nullptr, nullptr, &sim ) );
+        CHECK_FALSE( controls.interact( guest, click, nullptr, nullptr, &sim ) );
+    } else {
+        REQUIRE( fp3d_multiplayer::admission_server::toggle_local_work_speed( offer ) );
+    }
+    CHECK_FALSE( sim.toggle_work_speed( host, offer ) );
+    REQUIRE( sim.work_accelerated() );
+    const auto before = sim.time();
+    CHECK( sim.estimated_activity_time() == 1650ms );
+    sim.step( 50ms, {} );
+    CHECK( sim.time().action_time == before.action_time + 200ms );
+    CHECK( sim.time().calendar_elapsed == before.calendar_elapsed + 9600ms );
+    // The actor spends credit in whole turns, even while its timer advances every tick.
+    CHECK( sim.estimated_activity_time() == 1450ms );
+    const auto fast_bar = fp3d_hud::room_activity_status( sim, host, here );
+    REQUIRE( fast_bar );
+    CHECK( fast_bar->accelerated );
+    CHECK( fast_bar->remaining == fp3d_hud::format_remaining( 1450ms / 4 ) );
+    SECTION( "manual stop and restart" ) {
+        REQUIRE( fp3d_multiplayer::admission_server::toggle_local_work_speed( sim.work_speed_offer() ) );
+        CHECK_FALSE( sim.work_accelerated() );
+        REQUIRE( fp3d_multiplayer::admission_server::toggle_local_work_speed( sim.work_speed_offer() ) );
+    }
+    SECTION( "interrupted" ) {
+        if( mode == 2 ) {
+            REQUIRE( sim.assist( guest, { host.realtime_entity_id(), sim.work_for( host ).work }, true ) );
+        } else {
+            host.cancel_activity();
+        }
+        sim.step( 50ms, {} );
+        CHECK_FALSE( sim.work_speed_offer() );
+        CHECK_FALSE( sim.work_accelerated() );
+        CHECK( sim.time().action_time == before.action_time + 250ms );
+        return;
+    }
+    SECTION( "roster change" ) {
+        if( mode ) {
+            sim.set_guest_active( remote, false );
+            sim.step( 50ms, {} );
+            CHECK_FALSE( sim.work_accelerated() );
+            CHECK( sim.time().action_time == before.action_time + 250ms );
+            return;
+        }
+    }
+    for( int i = 0; i < 8; ++i ) {
+        sim.step( 50ms, {} );
+    }
+    CHECK( sim.time().action_time == 2s );
+    CHECK_FALSE( sim.work_accelerated() );
+    CHECK_FALSE( sim.work_speed_offer() );
+    CHECK_FALSE( host.activity );
+    REQUIRE( light );
+    CHECK( light->toolmods().size() == 1 );
+    if( mode == 1 ) {
+        CHECK( guest.activity );
+    }
+    sim.step( 50ms, {} );
+    CHECK( sim.time().action_time == 2050ms );
 }
 
 TEST_CASE( "room_work_scales_with_a_two_second_minimum_per_assignment", "[mp_assist][interaction_scale]" )

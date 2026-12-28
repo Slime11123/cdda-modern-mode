@@ -9,6 +9,7 @@
 #include "activity_type.h"
 #include "avatar.h"
 #include "bodypart.h"
+#include "character_martial_arts.h"
 #include "catacharset.h"
 #include "construction.h"
 #include "creature_tracker.h"
@@ -99,7 +100,7 @@ std::optional<activity_view> room_activity_status( realtime::native_player_simul
     const avatar &worker = authority.work_owner( viewer );
     auto view = activity_status( worker, here );
     const auto status = authority.work_for( worker );
-    if( !view && status.work ) {
+    if( !view && ( status.work || ( authority.work_speed_offer() && worker.activity ) ) ) {
         view = activity_view{ worker.activity.get_verb().translated(), "wristwatch", std::nullopt, {},
                               realtime::can_cancel_activity_by_input( worker.activity ) };
     }
@@ -111,8 +112,11 @@ std::optional<activity_view> room_activity_status( realtime::native_player_simul
         view->icon = status.listening ? "acoustic_guitar" :
                      status.activity == "ACT_SALINE_INFUSE" ? "saline_bag_250" : "smart_phone_locked";
     }
+    view->speed_offer = authority.work_speed_offer();
+    view->accelerated = authority.work_accelerated();
     if( const auto remaining = authority.remaining_for( worker ) ) {
-        view->remaining = format_remaining( *remaining );
+        const int rate = view->accelerated ? realtime::native_player_simulation::work_speed_factor : 1;
+        view->remaining = format_remaining( *remaining / rate );
         // Single-move work has no intermediate move count. Use the room timer.
         if( status.work && worker.activity.moves_total == 1 ) {
             view->progress = std::clamp( 1.f - remaining->count() /
@@ -758,6 +762,47 @@ static data capture_impl( avatar &you, bool remote )
                                  held->has_itype_variant() ? held->itype_variant().id : std::string() };
     }
     if( remote ) {
+        // Only the authority has this avatar. Never evaluate guest widgets
+        // against the local player or forward the host's message log.
+        auto &rows = result.expanded;
+        rows.push_back( fp3d_ui::text( "Str ", "力量 " ) + std::to_string( you.get_str() ) +
+                        fp3d_ui::text( "  Dex ", "  敏捷 " ) + std::to_string( you.get_dex() ) +
+                        fp3d_ui::text( "  Int ", "  智力 " ) + std::to_string( you.get_int() ) +
+                        fp3d_ui::text( "  Per ", "  感知 " ) + std::to_string( you.get_per() ) );
+        rows.push_back( fp3d_ui::text( "Speed ", "速度 " ) + std::to_string( you.get_speed() ) +
+                        fp3d_ui::text( "  Focus ", "  专注 " ) + std::to_string( you.get_focus() ) +
+                        fp3d_ui::text( "  Morale ", "  士气 " ) + std::to_string( you.get_morale_level() ) );
+        rows.push_back( fp3d_ui::text( "Sleepiness ", "困倦 " ) + display::sleepiness_text_color( you ).first +
+                        fp3d_ui::text( "  Weariness ", "  疲劳 " ) + display::weariness_text_color( you ).first );
+        rows.push_back( fp3d_ui::text( "Activity ", "活动 " ) + display::activity_text_color( you ).first +
+                        fp3d_ui::text( "  Load ", "  负重 " ) + display::carry_weight_text_color( you ).first );
+        if( you.get_max_power_level() > 0_kJ ) {
+            rows.push_back( fp3d_ui::text( "Power ", "电量 " ) + display::power_text_color( you ).first );
+        }
+        rows.push_back( fp3d_ui::text( "Wielding ", "手持 " ) + you.weapname() );
+        const char *const moon[] = { _( "New moon" ), _( "Waxing crescent" ), _( "Half moon" ),
+                                     _( "Waxing gibbous" ), _( "Full moon" ), _( "Waning gibbous" ),
+                                     _( "Half moon" ), _( "Waning crescent" ) };
+        const int phase = get_moon_phase( calendar::turn );
+        rows.push_back( display::date_string() + ( phase >= 0 && phase < MOON_PHASE_MAX ?
+                        std::string( "  " ) + moon[phase] : std::string() ) );
+        rows.push_back( fp3d_ui::text( "Style ", "武术 " ) + you.martial_arts_data->selected_style_name( you ) );
+        map &area = get_map();
+        if( area.inbounds( you.pos_bub( area ) ) ) {
+            rows.push_back( display::current_position_text( you.pos_abs_omt() ) );
+            rows.push_back( display::weather_text_color( you ).first + "  " + display::wind_text_color( you ).first );
+            rows.push_back( _( "Lighting: " ) + get_light_level( std::max( 1.0,
+                            LIGHT_AMBIENT_LIT - area.ambient_light_at( you.pos_bub( area ) ) + 1.0 ) ).first );
+        }
+        // Match the outer armor slots of the classic sidebar.
+        for( const auto &slot : { body_part_head, body_part_torso, body_part_arm_r,
+                                  body_part_hand_r, body_part_leg_r, body_part_foot_r } ) {
+            const auto part = slot.id();
+            const auto armor = you.worn.get_armor_display( part );
+            if( armor != "-" ) {
+                rows.push_back( body_part_name( part ) + "  " + armor );
+            }
+        }
         capture_mission_markers( you, result );
         return result;
     }

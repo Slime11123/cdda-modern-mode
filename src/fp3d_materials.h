@@ -61,14 +61,15 @@ std::vector<field_frame> sprite_animation_gpu( const fp3d_snapshot::sprite &imag
 // now_ms follows cata_tiles: one animation tick per 17 ms of wall clock, so the
 // 3D view never runs faster or slower with the frame rate. phase desynchronises
 // equal creatures standing on different tiles. Null when nothing is resident.
-// One-based native weighted entry, or zero for unsupported art.
+// Resolve the attack against the exact visible atlas frame.
+int attack_variant( const fp3d_snapshot::sprite &image, unsigned frame_roll, const uv_rect &uv );
 int zombie_walk_variant( const fp3d_snapshot::sprite &image );
 float sprite_aspect( const std::optional<uv_rect> &uv );
 sprite_quad sprite_billboard( const fp3d_snapshot::sprite &image, const std::optional<uv_rect> &uv );
 const sprite_alpha_mask *sprite_alpha( const fp3d_snapshot::sprite &image, std::int64_t now_ms,
                                        sprite_quad *billboard = nullptr );
 std::optional<uv_rect> sprite_frame_uv( const fp3d_snapshot::sprite &image,
-                                       std::int64_t now_ms, unsigned phase );
+                                       std::int64_t now_ms, unsigned phase, unsigned *frame_roll = nullptr );
 
 // Resource lookups only; never consult the map or consume gameplay RNG.
 const tile_type *resolve_terrain( const tileset &set, std::string id, season_type season,
@@ -100,7 +101,8 @@ sprite_choice choose_sprites( const tile_type &tile, const std::string &id );
 // The same weighted-list selection driven by an explicit native animation
 // tick instead of a stable per-ID seed: one real 2D frame per tick offset.
 sprite_choice choose_sprites_at( const tile_type &tile, unsigned loc_rand );
-bool using_undead_people();
+bool supports_monster_falls();
+int monster_fall_profile( const fp3d_snapshot::sprite &image, unsigned frame_roll );
 int monster_fall_profile( const std::string &id, const tileset *pack = nullptr );
 void set_tileset( std::shared_ptr<const tileset> set, const SDL_Renderer_Ptr &renderer );
 void prepare( const fp3d_snapshot::scene_snapshot &scene,
@@ -167,6 +169,8 @@ struct furniture_uv {
 // Some packs combine a top and a front view in one pseudo-3D sprite.
 furniture_uv lookup_furniture( const std::string &id, unsigned part_index = 0 );
 furniture_uv lookup_furniture_gpu( const std::string &id, unsigned part_index );
+// True only for a painted, dimension-checked set of UDP part materials.
+bool has_undead_panels( const std::string &id );
 furniture_uv rolling_trash_can_uv();
 // Opaque metal patches from the native vp_box artwork.
 furniture_uv vehicle_wire_box_uv( const fp3d_vehicle::part_view &part );

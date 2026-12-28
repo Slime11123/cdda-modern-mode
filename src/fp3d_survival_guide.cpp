@@ -608,14 +608,14 @@ void show( std::vector<chapter> chapters, bool first_visit )
                 "<color_yellow>Classic turn-based</color>\nTime advances when you take an action that costs time, such as moving, waiting, or using an item. Standing still without issuing a command gives you time to plan.",
                 "<color_yellow>原版回合制</color>\n移动、等待、使用物品等耗时行动会推进游戏时间。停在原地不下指令，可以先观察和规划。" ),
             fp3d_ui::text(
-                "<color_yellow>Modern Real-Time</color>\nTime and creatures keep moving while you stand still. Solo and multiplayer work uses the world's interaction speed (default 10×). Tasks under 2 seconds finish immediately. All other tasks take at least 2 real seconds regardless of day length.",
-                "<color_yellow>现代实时制</color>\n即使角色停在原地，时间也会继续走，附近生物仍会行动。单人和联机的互动与工作使用世界倍率（默认 10 倍）。原耗时不足 2 秒的动作即时完成，其余至少用现实 2 秒。耗时以现实秒显示，不受游戏日长度影响。" ),
+                "<color_yellow>Modern Real-Time</color>\nTime and creatures keep moving while you stand still. Solo and multiplayer work uses the world's interaction speed (new worlds default to 20×). Tasks under 2 seconds finish immediately. All other tasks take at least 2 real seconds regardless of day length.",
+                "<color_yellow>现代实时制</color>\n即使角色停在原地，时间也会继续走，附近生物仍会行动。单人和联机的互动与工作使用世界倍率（新世界默认 20 倍）。原耗时不足 2 秒的动作即时完成，其余至少用现实 2 秒。耗时以现实秒显示，不受游戏日长度影响。" ),
             fp3d_ui::text(
                 "<color_yellow>Death in solo Modern Real-Time</color>\nYour world and character save are kept. Choose Respawn to return with the same character, or New character to start a separate survivor in this world. You can also save and return to the main menu, then load the original character to choose again. Keep inventory on death lets the original survivor retain equipment and carried items. When off, look for them in the corpse. A new survivor starts with their own gear.",
                 "<color_yellow>单人现代实时制下的死亡</color>\n死亡后会保留世界和角色存档。选择「复活」继续使用原角色，或选「新建角色」在同一世界另建幸存者。也可以保存后返回主菜单，下次载入原角色时再选。开启「死亡不掉落」后，原角色复活时保留装备和随身物品。关闭时可回到遗体处找回物品。新角色使用自己的初始装备。" ),
             fp3d_ui::text(
-                "<color_yellow>2D driving in Modern Real-Time</color>\nOpen Vehicle Devices from the driver seat to take control. While driving, use the wheel to raise, lower or cancel cruise speed. You can steer while cruising. Manual acceleration, reversing or braking cancels cruise control.",
-                "<color_yellow>现代实时模式下的 2D 驾驶</color>\n坐在驾驶座上，打开「载具设备」即可接管车辆。驾驶时可以在轮盘里提高或降低巡航目标速度，也可以取消巡航。巡航中仍可转向，手动加速、倒车或刹车会取消巡航。" ),
+                "<color_yellow>Driving in Modern Real-Time</color>\nOpen Vehicle Devices from the driver seat to take control. While driving, use the wheel to raise, lower or cancel cruise speed. You can steer while cruising. Manual acceleration, reversing or braking cancels cruise control.",
+                "<color_yellow>现代实时模式下的驾驶</color>\n坐在驾驶座上，打开「载具设备」即可接管车辆。驾驶时可以在轮盘里提高或降低巡航目标速度，也可以取消巡航。巡航中仍可转向，手动加速、倒车或刹车会取消巡航。" ),
             fp3d_ui::text(
                 "<color_yellow>Moving inside a vehicle</color>\nIn Modern Real-Time, aim at a free seat or aisle as a passenger. Hold Interact (default E) in 3D or right-click in 2D and choose Walk Here Inside Vehicle. You can change seats while the vehicle moves. To get out, wait for a full stop and select a clear spot next to you.",
                 "<color_yellow>车内移动</color>\n现代实时模式下，乘客可以对准空座位或过道，在 3D 视角长按互动键（默认 E），或在 2D 视角点击右键，选择「在车内走到这里」。行驶中也能换座。下车时先等车辆停稳，再选择身旁的安全空地。" ),

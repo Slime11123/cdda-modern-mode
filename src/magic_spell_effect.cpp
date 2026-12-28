@@ -1762,8 +1762,8 @@ void spell_effect::translocate( const spell &sp, Creature &caster, const tripoin
         return;
     }
     const auto *choice = realtime::choice_for( you );
-    if( choice && choice->remote ) {
-        // The server resolved this named gate from the caster’s own list.
+    if( choice && ( choice->remote || ( choice->spell_name == "translocate_self" && choice->tile ) ) ) {
+        // The live cast resolved this named gate from the caster's own list.
         if( choice->tile && you->translocators.knows_translocator(
                 project_to<coords::omt>( *choice->tile ) ) ) {
             teleport::teleport_to_point( *you, get_map().get_bub( *choice->tile ), true, false );

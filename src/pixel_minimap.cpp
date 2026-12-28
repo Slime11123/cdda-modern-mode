@@ -99,7 +99,9 @@ SDL_Color get_map_color_at( const tripoint_bub_ms &p )
     const map &here = get_map();
     if( const optional_vpart_position vp = here.veh_at( p ) ) {
         const vpart_display vd = vp->vehicle().get_display_of_tile( vp->mount_pos() );
-        return curses_color_to_SDL( vd.color );
+        if( !vd.id.is_null() ) {
+            return curses_color_to_SDL( vd.color );
+        }
     }
 
     if( const furn_id &furn_id = here.furn( p ) ) {

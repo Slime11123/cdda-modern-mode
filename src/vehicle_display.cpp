@@ -35,9 +35,13 @@ std::string vehicle::disp_name() const
     return string_format( _( "the %s" ), name );
 }
 
+// An empty or occluded mount has no variant. Keep a stable value even
+// when the null part has no registered art (including during data reload).
+static const vpart_variant empty_display_variant{};
+
 vpart_display::vpart_display()
     : id( vpart_id::NULL_ID() )
-    , variant( vpart_id::NULL_ID()->variants.begin()->second ) {}
+    , variant( empty_display_variant ) {}
 
 vpart_display::vpart_display( const vehicle_part &vp )
     : id( vp.info().id )
@@ -46,6 +50,9 @@ vpart_display::vpart_display( const vehicle_part &vp )
 
 std::string vpart_display::get_tileset_id() const
 {
+    if( id.is_null() ) {
+        return {};
+    }
     std::string res;
     const size_t variant_size = variant.id.size();
     res.reserve( 4 + id.str().size() + variant_size );
@@ -63,7 +70,8 @@ vpart_display vehicle::get_display_of_tile( const point_rel_ms &dp, bool rotate,
 {
     const int part_idx = part_displayed_at( dp, include_fake, below_roof, roof );
     if( part_idx == -1 ) {
-        debugmsg( "no display part at mount (%d, %d)", dp.x(), dp.y() );
+        // A collision mount may have only a roof hidden from its occupants,
+        // an inactive fake part, or parts pending removal after an impact.
         return {};
     }
 
@@ -73,6 +81,9 @@ vpart_display vehicle::get_display_of_tile( const point_rel_ms &dp, bool rotate,
     }
     const vpart_info &vpi = vp.info();
 
+    if( vpi.variants.empty() ) {
+        return {};
+    }
     auto variant_it = vpi.variants.find( vp.variant );
     if( variant_it == vpi.variants.end() ) {
         // shouldn't happen but just in case...

@@ -341,6 +341,26 @@ TEST_CASE( "realtime_right_drag_pans_then_returns_without_a_secondary_click", "[
     CHECK_FALSE( drag.release_at( center ) );
 }
 
+TEST_CASE( "right_drag_pan_starts_in_the_outer_six_and_a_half_percent", "[fp3d][camera][edge_pan]" )
+{
+    for( const point size : { point( 1920, 1080 ), point( 1280, 720 ), point( 800, 1200 ) } ) {
+        const int short_side = std::min( size.x, size.y );
+        for( const point dir : { point::north, point::south, point::east, point::west } ) {
+            CAPTURE( size, dir );
+            const point edge = size / 2 + point( dir.x * ( size.x / 2 - 1 ), dir.y * ( size.y / 2 - 1 ) );
+            modern_2d_camera camera;
+            for( int frame = 0; frame < 60; ++frame ) {
+                camera.update( true, edge - dir * ( short_side * 7 / 100 ), size, .016f );
+            }
+            CHECK( camera.pixels() == point::zero );
+            for( int frame = 0; frame < 60; ++frame ) {
+                camera.update( true, edge - dir * ( short_side * 55 / 1000 ), size, .016f );
+            }
+            CHECK( camera.pixels().x * dir.x + camera.pixels().y * dir.y > 0 );
+        }
+    }
+}
+
 TEST_CASE( "modern_2d_edge_camera_peeks_and_returns_without_grid_steps", "[fp3d][camera][edge_pan]" )
 {
     modern_2d_camera camera;
@@ -442,13 +462,13 @@ TEST_CASE( "modern_2d_look_around_has_a_circular_limit_at_every_angle", "[fp3d][
         }
         CHECK( camera.pixels() == point::zero );
     }
-    // At 800 pixels high the outer 40 pixels are active, even along the long axis.
+    // At 800 pixels high the outer 52 pixels are active, even along the long axis.
     modern_2d_camera near;
     modern_2d_camera far;
     const point size( 1000, 800 );
-    CHECK_FALSE( near.update( true, point( 959, 400 ), size, .05f ) );
+    CHECK_FALSE( near.update( true, point( 947, 400 ), size, .05f ) );
     for( int frame = 0; frame < 180; ++frame ) {
-        near.update( true, point( 969, 400 ), size, .016f );
+        near.update( true, point( 959, 400 ), size, .016f );
         far.update( true, point( 989, 400 ), size, .016f );
     }
     CHECK( near.pixels().x > 0 );

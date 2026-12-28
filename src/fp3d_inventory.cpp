@@ -33,6 +33,7 @@
 #include "vehicle_selector.h"
 #include "vpart_position.h"
 #include "item.h"
+#include "water_tablet_dose.h"
 #include "item_info_viewer.h"
 #include "item_contents.h"
 #include "item_pocket.h"
@@ -314,6 +315,7 @@ bool is_realtime_native_use( const operation &request )
     if( request.kind != operation_kind::use || request.items.size() != 1 ||
         !request.items.front().first || request.use_method == reload_from_inventory ||
         request.use_method == eject_cell || request.use_method == wash_selected ||
+        request.use_method == purify_selected ||
         request.use_method == "heal" || request.use_method == "E_FILE_DEVICE" ||
         request.use_method == "learn_spell" || request.use_method == "MEDITATE" ) {
         return false;
@@ -608,6 +610,66 @@ bool inspectable( const item_location &location, const avatar &you, const map &h
     return !you.is_blind() && p.z() == you.posz() && here.inbounds( p ) &&
            square_dist( p, you.pos_bub( here ) ) <= 1 && sees_nearby_items( you, here, p ) &&
            here.accessible_items( p ) && here.could_see_items( p, you );
+}
+
+static item_location water_in( item_location vessel, const avatar &who, const map &here )
+{
+    if( !vessel || !vessel->is_container() || vessel->num_item_stacks() != 1 ||
+        !accessible( vessel, who, here ) || !vessel->is_owned_by( who, true ) ) {
+        return {};
+    }
+    item &water = vessel->only_item();
+    if( water.typeId() != itype_id( "water" ) || !water.made_of( phase_id::LIQUID ) ||
+        water.charges <= 0 || !water.is_owned_by( who, true ) ) {
+        return {};
+    }
+    item_location source( vessel, &water );
+    const item_pocket *pocket = source.parent_pocket();
+    if( !pocket || !pocket->is_type( pocket_type::CONTAINER ) || pocket->is_forbidden() ||
+        pocket->sealed() ) {
+        return {};
+    }
+    return source;
+}
+
+int untreated_water( item_location vessel, const avatar &who, const map &here )
+{
+    const auto water = water_in( vessel, who, here );
+    return water ? water->charges : 0;
+}
+
+bool purify( avatar &who, map &here, item_location tablets, item_location vessel,
+             std::string &feedback )
+{
+    auto water = water_in( vessel, who, here );
+    if( !water || !accessible( tablets, who, here ) || who.is_mounted() || who.activity ||
+        !tablets->is_owned_by( who, true ) || tablets->typeId() != itype_id( "pur_tablets" ) ||
+        !tablets->type->can_use( "WATER_TABLETS" ) ) {
+        feedback = fp3d_ui::text( "Check the tablets and the open water container.",
+                                   "请检查净水药片和装有生水的未密封容器。" );
+        return false;
+    }
+    who.invalidate_crafting_inventory();
+    const int amount = water->charges;
+    const int required = water_tablet_dose::required( amount, water_tablet_dose::capacity( tablets.get_item() ) );
+    const int available = who.crafting_inventory().count_item( tablets->typeId() );
+    if( available < required ) {
+        feedback = string_format( fp3d_ui::text( "%d water needs %d tablets. Available: %d.",
+                                  "%d 份水需要 %d 片净水药片，当前可用 %d 片。" ),
+                                  amount, required, available );
+        return false;
+    }
+    // The native handler consumes the tablets itself and returns nullopt even on success.
+    iuse::purify_water( &who, tablets.get_item(), water );
+    who.invalidate_crafting_inventory();
+    if( !water || water->typeId() != itype_id( "water_purifying" ) ) {
+        feedback = fp3d_ui::text( "Could not start water purification.", "无法开始净化这份水。" );
+        return false;
+    }
+    vessel.on_contents_changed();
+    feedback = fp3d_ui::text( "Water is being purified. Wait before drinking.",
+                               "已加入净水药片，请等待净化完成后再饮用。" );
+    return true;
 }
 
 item_location contained_serving( item_location vessel, const avatar &who )
@@ -1357,11 +1419,46 @@ bool can_insert( const operation &action, avatar &you, const map &here, std::str
     return true;
 }
 
+// Tailoring recipes often have no reverse recipe. In that case use native
+// material recovery on just this piece, never the whole stack underfoot.
+static bool cut_clothing( avatar &who, item_location target )
+{
+    if( who.in_vehicle || who.is_mounted() || who.is_underwater() || who.activity ||
+        who.is_worn( *target ) || who.is_wielding( *target ) ||
+        !can_start_disassembly( *target ) || !realtime_transfer_reachable( target, who ) ) {
+        return false;
+    }
+    for( item_location tool : who.all_items_loc() ) {
+        if( !tool || tool == target || tool->is_broken() || !tool.held_by( who ) ||
+            !realtime_transfer_reachable( tool, who ) ) {
+            continue;
+        }
+        const auto *use = tool->get_use( "salvage" );
+        const auto *method = use ? dynamic_cast<const salvage_actor *>( use->get_actor_ptr() ) : nullptr;
+        if( !method || !method->valid_to_cut_up( nullptr, *target ) ) {
+            continue;
+        }
+        if( !get_creature_tracker().continuous_projection() ) {
+            return method->try_to_cut_up( who, *tool, target ).has_value();
+        }
+        player_activity job{ longsalvage_activity_actor( tool ) };
+        job.targets = { tool, target };
+        job.str_values = { "selected_clothing" };
+        who.assign_activity( job );
+        return who.activity.id() == job.id();
+    }
+    return false;
+}
+
 bool can_start_disassembly( const item &object )
 {
-    if( object.is_favorite || object.has_var( "activity_var" ) || !object.is_disassemblable() ||
+    if( object.is_favorite || object.has_var( "activity_var" ) ||
         object.active || !object.get_var( "contained_name" ).empty() ) {
         return false;
+    }
+    if( !object.is_disassemblable() ) {
+        return !object.ethereal && object.is_armor() && object.empty() &&
+               !object.count_by_charges() && object.is_salvageable();
     }
     if( object.typeId() == itype_id( "disassembly" ) ) {
         return object.is_craft() && object.components.size() == 1 &&
@@ -1403,6 +1500,10 @@ bool start_disassembly( avatar &viewer, map &here, const item_location &loc,
 {
     if( !loc || viewer.activity || !loc->is_owned_by( viewer, true ) ) {
         return false;
+    }
+    if( !loc->is_disassemblable() ) {
+        return shown == 1 && loc->count() == 1 && ( requested == 0 || requested == 1 ) &&
+               cut_clothing( viewer, loc );
     }
     const bool cargo = loc.where() == item_location::type::vehicle;
     const auto site = cargo ? realtime::disassembly_cargo_site( viewer, loc ) : std::string();
@@ -1590,8 +1691,13 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
     auto loc = action.items.front().first;
     switch( action.kind ) {
         case operation_kind::disassemble: {
-            if( action.items.size() != 1 || !loc->is_disassemblable() ) {
+            if( action.items.size() != 1 ) {
                 return fail( fp3d_ui::text( "Select one disassemblable item.", "请选择一件可拆解的物品。" ) );
+            }
+            if( !loc->is_disassemblable() ) {
+                return cut_clothing( you, loc ) ||
+                       fail( fp3d_ui::text( "Carry scissors or a cutting tool, remove and empty the garment.",
+                                           "请携带剪刀等可剪裁工具，脱下并清空衣物，且不要手持该衣物。" ) );
             }
             if( !get_creature_tracker().continuous_projection() ) {
                 return you.disassemble( loc );
@@ -1789,6 +1895,17 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                     return fail( _( "You can't do that right now." ) );
                 }
                 you.mend_item( item_location( loc ) );
+                return true;
+            }
+            if( action.use_method == purify_selected ) {
+                std::string message;
+                const bool ok = purify( you, here, loc, action.destination, message );
+                if( !ok ) {
+                    return fail( message );
+                }
+                if( error ) {
+                    *error = message;
+                }
                 return true;
             }
             if( action.use_method == eject_cell ) {

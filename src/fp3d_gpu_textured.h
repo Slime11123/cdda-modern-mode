@@ -368,17 +368,15 @@ class textured_pipeline
             sampler.address_mode_u = sampler.address_mode_v = sampler.address_mode_w =
                                          SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
             sampler_ = SDL_CreateGPUSampler( device_, &sampler );
-            // Preserve near pixel art while reducing texture shimmer in the
-            // native scene, including during shader loading and fallback.
+            // Colour slots contain pixel art. Keep point sampling in both
+            // directions, including during shader loading and fallback.
             const bool shadow_caster = state == mesh_pass::shadow_caster;
             if( !shadow_caster ) {
                 sampler.min_filter = SDL_GPU_FILTER_LINEAR;
-                sampler.max_lod = .25f;
-                atlas_sampler_ = SDL_CreateGPUSampler( device_, &sampler );
                 sampler.max_lod = 6.f;
                 material_sampler_ = SDL_CreateGPUSampler( device_, &sampler );
             }
-            if( !sampler_ || ( !shadow_caster && ( !atlas_sampler_ || !material_sampler_ ) ) ) {
+            if( !sampler_ || ( !shadow_caster && !material_sampler_ ) ) {
                 reset();
                 return false;
             }
@@ -439,7 +437,7 @@ class textured_pipeline
                 SDL_PushGPUFragmentUniformData( cmd, 0, &atmosphere, sizeof( atmosphere ) );
             }
             const SDL_GPUTextureSamplerBinding textures[] = {
-                { atlas, texture_sampler ? texture_sampler : ( atlas_sampler_ ? atlas_sampler_ : sampler_ ) },
+                { atlas, texture_sampler ? texture_sampler : sampler_ },
                 { maps.beam ? maps.beam : atlas, sampler_ },
                 { maps.sun ? maps.sun : atlas, sampler_ },
                 { maps.far_sun ? maps.far_sun : atlas, sampler_ },
@@ -459,11 +457,9 @@ class textured_pipeline
         void reset() {
             if( pipeline_ ) SDL_ReleaseGPUGraphicsPipeline( device_, pipeline_ );
             if( sampler_ ) SDL_ReleaseGPUSampler( device_, sampler_ );
-            if( atlas_sampler_ ) SDL_ReleaseGPUSampler( device_, atlas_sampler_ );
             if( material_sampler_ ) SDL_ReleaseGPUSampler( device_, material_sampler_ );
             pipeline_ = nullptr;
             sampler_ = nullptr;
-            atlas_sampler_ = nullptr;
             material_sampler_ = nullptr;
             device_ = nullptr;
         }
@@ -471,7 +467,6 @@ class textured_pipeline
         SDL_GPUDevice *device_ = nullptr;
         SDL_GPUGraphicsPipeline *pipeline_ = nullptr;
         SDL_GPUSampler *sampler_ = nullptr;
-        SDL_GPUSampler *atlas_sampler_ = nullptr;
         SDL_GPUSampler *material_sampler_ = nullptr;
         bool shadow_caster_ = false;
 };

@@ -20,6 +20,9 @@
 #include "monster.h"
 #include "pathfinding.h"
 #include "point.h"
+#if defined(ENABLE_FP3D)
+#include "realtime_regions.h"
+#endif
 #include "type_id.h"
 
 static void clear_map_caches( map &m )
@@ -28,6 +31,63 @@ static void clear_map_caches( map &m )
     m.set_pathfinding_cache_dirty( 0 );
     m.build_map_cache( 0 );
 }
+
+#if defined(ENABLE_FP3D)
+TEST_CASE( "single_storey_region_rejects_unloaded_floors_without_recursion",
+           "[pathfinding][mp_region][mp_route_boundary]" )
+{
+    clear_map();
+    map &primary = get_map();
+    const auto home = primary.get_abs( tripoint_bub_ms( 60, 60, 0 ) );
+    const auto center = home + point( MAPSIZE * SEEX, 0 );
+    const auto region = realtime::region_for( primary, center );
+    REQUIRE( region );
+    const auto start = region->get_bub( center );
+    REQUIRE( region->inbounds( start ) );
+    pathfinding_settings settings;
+    settings.max_dist = 30;
+    settings.max_length = 100;
+    for( const int dz : { -1, 1 } ) {
+        const auto other = start + tripoint( 2, 0, dz );
+        REQUIRE_FALSE( region->inbounds( other ) );
+        CHECK( region->straight_route( start, other ).empty() );
+        CHECK( region->route( start, pathfinding_target::point( other ), settings ).empty() );
+        CHECK( region->route( start, pathfinding_target::adjacent( other ), settings ).empty() );
+        CHECK( region->route( other, pathfinding_target::point( start ), settings ).empty() );
+        CHECK( primary.inbounds( primary.get_bub( home ) + tripoint( 2, 0, dz ) ) );
+    }
+    // Host and guest can see different map windows on the same storey.
+    // An adjacent source beyond the edge has no intermediate ray cells.
+    for( map *area : { &primary, region.get() } ) {
+        const tripoint_bub_ms edge( 0, 60, 0 );
+        for( const bool fields : { false, true } ) {
+            CHECK_FALSE( area->sees( edge + point::west, edge, -1, fields ) );
+            CHECK_FALSE( area->sees( edge - point( 240, 0 ), edge, -1, fields ) );
+            CHECK_FALSE( area->sees( edge, edge + point::west, -1, fields ) );
+            CHECK( area->sees( edge, edge + point::east, -1, fields ) );
+        }
+        CHECK_FALSE( area->clear_path( edge + point::west, edge, -1, 1, 100 ) );
+    }
+    // An ordinary off-map destination should still route to the nearest edge.
+    for( map *area : { &primary, region.get() } ) {
+        const int width = area->getmapsize() * SEEX;
+        const tripoint_bub_ms from( width - 3, 60, 0 );
+        const tripoint_bub_ms edge( width - 1, 60, 0 );
+        const tripoint_bub_ms past( width + 8, 60, 0 );
+        for( int x = from.x(); x <= edge.x(); ++x ) {
+            const tripoint_bub_ms tile( x, 60, 0 );
+            area->ter_set( tile, ter_id( "t_pavement" ) );
+            area->furn_set( tile, furn_id( "f_null" ) );
+        }
+        area->set_pathfinding_cache_dirty( 0 );
+        const auto line = area->straight_route( from, past );
+        REQUIRE_FALSE( line.empty() );
+        CHECK( line.back() == edge );
+        CHECK( area->route( from, pathfinding_target::point( past ), settings ) == line );
+        CHECK( area->straight_route( edge, past ).empty() );
+    }
+}
+#endif
 
 static Character &place_player_at( const tripoint_bub_ms &p )
 {

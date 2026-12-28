@@ -1353,20 +1353,8 @@ const std::vector<part> *catalog_parts( kind shape )
             };
             return &geometry;
         }
-        case kind::udp_mannequin: {
-            static const std::vector<part> geometry{
-                { 0.f, 0.f, 0.36f, 0.36f, 0.f, 0.14f },
-                { 0.f, 0.f, 0.12f, 0.12f, 0.14f, 0.34f, true },
-                { 0.f, 0.f, 0.39f, 0.22f, 0.77f, 1.53f },
-                { 0.f, 0.f, 0.24f, 0.25f, 0.58f, 0.86f },
-                { 0.f, 0.f, 0.26f, 0.26f, 1.53f, 1.8f, true },
-                { -0.15f, 0.f, 0.095f, 0.1f, 0.12f, 0.61f },
-                { 0.15f, 0.f, 0.095f, 0.1f, 0.12f, 0.61f },
-                { -.245f, 0.f, .11f, .10f, .78f, 1.35f },
-                { .245f, 0.f, .11f, .10f, .78f, 1.35f },
-            };
-            return &geometry;
-        }
+        case kind::udp_mannequin:
+            return &fp3d_mannequin::bounds();
         case kind::udp_grave: {
             static const std::vector<part> geometry{
                 { 0.f, 0.f, 0.59f, 0.38f, 0.f, 0.12f },

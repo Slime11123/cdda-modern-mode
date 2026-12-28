@@ -70,6 +70,7 @@
 #include "inventory.h"
 #include "inventory_ui.h"
 #include "item.h"
+#include "water_tablet_dose.h"
 #include "item_contents.h"
 #include "item_location.h"
 #include "item_pocket.h"
@@ -2566,9 +2567,7 @@ std::optional<int> iuse::water_purifier( Character *p, item *it, const tripoint_
 // Part of iuse::water_tablets, but with the user interaction split out so it can be unit tested
 std::optional<int> iuse::purify_water( Character *p, item *purifier, item_location &water )
 {
-    const double default_ratio = 4; // Existing pur_tablets will not have the var
-    const int max_water_per_tablet = static_cast<int>( purifier->get_var( "water_per_tablet",
-                                     default_ratio ) );
+    const int max_water_per_tablet = water_tablet_dose::capacity( purifier );
     if( max_water_per_tablet < 1 ) {
         debugmsg( "ERROR: %s set to purify only %i water each.  Nothing was purified.",
                   purifier->typeId().str(), max_water_per_tablet );
@@ -2586,8 +2585,12 @@ std::optional<int> iuse::purify_water( Character *p, item *purifier, item_locati
     to_consume_f /= max_water_per_tablet;
 
     const int available = p->crafting_inventory().count_item( itype_pur_tablets );
-    if( available * max_water_per_tablet >= charges_of_water ) {
-        int to_consume = std::ceil( to_consume_f );
+    const int required = water_tablet_dose::required( charges_of_water, max_water_per_tablet );
+    if( required == 0 ) {
+        return std::nullopt;
+    }
+    if( available >= required ) {
+        int to_consume = required;
         p->add_msg_if_player( m_info, _( "Purifying %i water using %i %s" ), charges_of_water, to_consume,
                               purifier->tname( to_consume ) );
         // Pull from surrounding map first because it will update to_consume
@@ -2599,7 +2602,7 @@ std::optional<int> iuse::purify_water( Character *p, item *purifier, item_locati
     } else {
         p->add_msg_if_player( m_info,
                               _( "You need %i tablets to purify that.  You only have %i" ),
-                              charges_of_water / max_water_per_tablet,  available );
+                              required, available );
         return std::nullopt;
     }
 

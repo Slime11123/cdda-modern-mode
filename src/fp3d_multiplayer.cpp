@@ -1,6 +1,8 @@
 #include "fp3d_multiplayer.h"
 #include "fp3d_identity.h"
 
+#include <set>
+
 namespace fp3d_multiplayer
 {
 namespace
@@ -9,6 +11,18 @@ method selected = method::eos;
 phase current_phase = phase::lobby;
 std::string active_world_id;
 fp3d_eos::member active_host;
+std::set<std::string> notified_loading;
+
+void notify_loading()
+{
+    for( const auto &member : view().members ) {
+        const auto &key = member.connection_id;
+        if( !member.host && !key.empty() && !notified_loading.count( key ) &&
+            transport_open( key ) && send_message( key, fp3d_net::kind::roster, "loading" ) ) {
+            notified_loading.insert( key );
+        }
+    }
+}
 }
 
 bool has_saved_name( const std::string &saved, const std::string &draft )
@@ -120,6 +134,8 @@ bool begin_loading( const std::filesystem::path &world )
     }
     active_host = room.members.front();
     current_phase = phase::loading;
+    notified_loading.clear();
+    notify_loading();
     return true;
 }
 
@@ -136,6 +152,9 @@ void finish_loading( bool success )
 {
     if( current_phase == phase::loading ) {
         if( !success ) {
+            for( const auto &key : notified_loading ) {
+                send_message( key, fp3d_net::kind::roster, "waiting" );
+            }
             active_host = {};
             active_world_id.clear();
         }
@@ -168,6 +187,9 @@ void tick()
     fp3d_eos::tick();
     if( is_direct() ) {
         fp3d_lan::tick();
+    }
+    if( current_phase == phase::loading ) {
+        notify_loading();
     }
 }
 

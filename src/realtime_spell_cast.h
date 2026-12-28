@@ -17,6 +17,7 @@
 
 class Character;
 class Creature;
+class monster;
 class player_activity;
 class spell;
 
@@ -31,6 +32,9 @@ bool step_guest_dash( Character &who, const tripoint_bub_ms &tile );
 std::optional<tripoint_bub_ms> spell_followup_target( const spell &parent, const spell &child,
         Creature &source, const tripoint_bub_ms &origin );
 bool pointer_spell_target( Character &who, const spell &sp, const tripoint_bub_ms &tile );
+monster *visible_spell_monster( Character &who, std::uint64_t id );
+bool bind_spell_monster( Character &who, std::uint64_t id );
+bool follow_spell_monster( Character &who );
 bool valid_spell_cast( Character &who, const player_activity &job );
 bool spell_cast_ready( const player_activity &job );
 // A guest may select payment after the timer expires, without opening any

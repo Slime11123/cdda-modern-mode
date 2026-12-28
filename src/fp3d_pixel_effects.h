@@ -219,12 +219,22 @@ class frame
                                        here.get_visibility_variables_cache() ) == visibility_type::CLEAR;
             const float ambient = lighting ? here.ambient_light_at( p ) : 0.f;
             add_cell( point( x, y ), here.get_abs( p ).xy(), base, outside, open, above,
-                      ambient, ambient - std::max( LIGHT_AMBIENT_LOW, cache.natural_light_level_cache ), solid );
+                      ambient, ambient - std::max( LIGHT_AMBIENT_LOW, cache.natural_light_level_cache ), solid,
+            [&]( int i, int j ) {
+                if( i < 0 || j < 0 || i >= MAPSIZE_X || j >= MAPSIZE_Y ||
+                    !cache.transparent_cache_wo_fields[i][j] || ( p.z() >= 0 && cache.outside_cache[i][j] ) != outside ||
+                    here.get_visibility( cache.visibility_cache[i][j],
+                                         here.get_visibility_variables_cache() ) != visibility_type::CLEAR ) {
+                    return std::make_pair( -1.f, 0.f );
+                }
+                const float value = here.ambient_light_at( tripoint_bub_ms( i, j, p.z() ) );
+                return std::make_pair( value, value - std::max( LIGHT_AMBIENT_LOW, cache.natural_light_level_cache ) );
+            } );
         }
 
-        template<typename Solid>
+        template<typename Solid, typename Sample>
         void add_cell( point local, point_abs_ms world, point base, bool outside, bool open,
-                       bool above, float ambient, float excess, Solid solid ) {
+                       bool above, float ambient, float excess, Solid solid, Sample sample ) {
             const int x = local.x;
             const int y = local.y;
             const int left = base.x;
@@ -245,7 +255,41 @@ class frame
             wash( amber, outside ? 1.f : .3f );
             wash( blue, outside ? 1.f : .3f );
             if( lighting ) {
-                if( !outside || daylight < 1.f ) {
+                // Average only visible, connected cells. A blocked corner cannot transmit light.
+                if( open && !isometric ) {
+                    const auto corner = [&]( int dx, int dy ) {
+                        const auto side = sample( x + dx, y );
+                        const auto end = sample( x, y + dy );
+                        float sum = ambient;
+                        float extra = excess;
+                        int count = 1;
+                        const auto include = [&]( const auto &v ) {
+                            if( v.first >= 0 ) {
+                                sum += v.first;
+                                extra += v.second;
+                                ++count;
+                            }
+                        };
+                        include( side );
+                        include( end );
+                        if( count == 3 ) {
+                            include( sample( x + dx, y + dy ) );
+                        }
+                        return std::make_pair( sum / count, extra / count );
+                    };
+                    const auto a = corner( -1, -1 ), b = corner( 1, -1 );
+                    const auto c = corner( 1, 1 ), d = corner( -1, 1 );
+                    const auto dim = []( const auto &v ) {
+                        return SDL_FColor{ .035f, .045f, .14f, .14f * std::clamp( 1.f - v.first / 5.f, 0.f, 1.f ) };
+                    };
+                    const auto warm = []( const auto &v ) {
+                        return SDL_FColor{ 1.f, .88f, .63f, .04f * std::clamp( v.second / 30.f, 0.f, 1.f ) };
+                    };
+                    if( !outside || daylight < 1.f ) {
+                        gradient( left, top, left + width, top + h, dim( a ), dim( b ), dim( c ), dim( d ) );
+                    }
+                    gradient( left, top, left + width, top + h, warm( a ), warm( b ), warm( c ), warm( d ) );
+                } else if( !outside || daylight < 1.f ) {
                     const float dim = std::clamp( 1.f - ambient / 5.f, 0.f, 1.f );
                     wash( { .035f, .045f, .14f, dim * .14f } );
                 }
@@ -256,12 +300,14 @@ class frame
                 }
                 // Retain distant light and beams from the native light map.
                 // This continuous base also runs underneath local pools.
-                wash( { 1.f, .88f, .63f, .04f * std::clamp( excess / 30.f, 0.f, 1.f ) } );
+                if( !open || isometric ) {
+                    wash( { 1.f, .88f, .63f, .04f * std::clamp( excess / 30.f, 0.f, 1.f ) } );
+                }
                 const receiver cell = receivers.empty() ? receiver{} : receivers[x * MAPSIZE_Y + y];
                 if( cell.source >= 0 ) {
                     const emitter &light = sources[cell.source];
                     const float scale = outside ? 1.f - .56f * daylight : 1.f;
-                    if( isometric || width < 12 || sources.size() > 128 ) {
+                    if( isometric ) {
                         wash( light.color, light.at( x, y ) * scale );
                     } else {
                         pool( cell, left, top, x, y, scale );
@@ -439,37 +485,41 @@ class frame
             return true;
         }
 
-        // Quantized, integer-aligned bands. Merge equal runs within each row.
+        void gradient( int l, int t, int r, int b, SDL_FColor a, SDL_FColor tr,
+                       SDL_FColor br, SDL_FColor bl ) {
+            if( std::max( { a.a, tr.a, br.a, bl.a } ) < .003f ) {
+                return;
+            }
+            quad( l, t, r, t, r, b, l, b, a );
+            vertices[vertices.size() - 3].color = tr;
+            vertices[vertices.size() - 2].color = br;
+            vertices.back().color = bl;
+        }
+
         void pool( const receiver &cell, int left, int top, int x, int y, float scale ) {
-            constexpr int grid = 6;
             const emitter &light = sources[cell.source];
             const emitter *other = cell.second < 0 ? nullptr : &sources[cell.second];
-            for( int j = 0; j < grid; ++j ) {
-                const float ty = y - .5f + ( j + .5f ) / grid;
-                const int y0 = top + j * height / grid;
-                int begin = 0;
-                int a = 0;
-                int b = 0;
+            const int grid = width >= 12 && height >= 12 && sources.size() <= 128 ? 2 : 1;
+            SDL_FColor samples[3][3];
+            for( int j = 0; j <= grid; ++j ) {
                 for( int i = 0; i <= grid; ++i ) {
-                    const float tx = x - .5f + ( i + .5f ) / grid;
-                    const int next_a = i == grid ? 0 : std::lround( light.at( tx, ty ) * scale * 32 );
-                    const int next_b = i == grid || !other ? 0 : std::lround( other->at( tx, ty ) * scale * 32 );
-                    if( next_a != a || next_b != b ) {
-                        if( a + b > 0 ) {
-                            SDL_FColor color = light.color;
-                            if( b > 0 ) {
-                                const float mix = float( b ) / ( a + b );
-                                color.r += mix * ( other->color.r - color.r );
-                                color.g += mix * ( other->color.g - color.g );
-                                color.b += mix * ( other->color.b - color.b );
-                            }
-                            color.a = std::min( 13, a + b ) / 32.f;
-                            rect( left + begin, y0, i * width / grid - begin,
-                                  top + ( j + 1 ) * height / grid - y0, color );
-                        }
-                        begin = i * width / grid;
-                        a = next_a;
-                        b = next_b;
+                    const float tx = x - .5f + float( i ) / grid;
+                    const float ty = y - .5f + float( j ) / grid;
+                    const float a = light.at( tx, ty );
+                    const float b = other ? other->at( tx, ty ) : 0.f;
+                    auto &color = samples[j][i];
+                    color = light.color;
+                    if( b > 0 ) {
+                        const float mix = b / ( a + b );
+                        color.r += mix * ( other->color.r - color.r );
+                        color.g += mix * ( other->color.g - color.g );
+                        color.b += mix * ( other->color.b - color.b );
+                    }
+                    color.a = std::min( 13.f / 32.f, ( a + b ) * scale );
+                    if( i && j ) {
+                        gradient( left + ( i - 1 ) * width / grid, top + ( j - 1 ) * height / grid,
+                                  left + i * width / grid, top + j * height / grid,
+                                  samples[j - 1][i - 1], samples[j - 1][i], color, samples[j][i - 1] );
                     }
                 }
             }

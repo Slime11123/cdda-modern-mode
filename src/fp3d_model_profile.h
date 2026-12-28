@@ -71,7 +71,7 @@ inline const std::vector<fp3d_furniture::part> &object_parts( fp3d_furniture::ki
         };
         return id == "f_counter_gate_c" ? counter : door;
     }
-    if( family() || ( k == fp3d_furniture::kind::bed && undead() && bunk_levels( id ) > 1 ) ) {
+    if( family() || undead() ) {
         return native_object_parts( k, id );
     }
     return fp3d_furniture::parts( k );

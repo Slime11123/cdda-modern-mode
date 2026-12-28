@@ -9,13 +9,41 @@ struct face_recipe {
         face_target target = face_target::front;
         std::array<int, 4> bounds{};
     };
-    panel details[6]{};
+    panel details[16]{};
 };
 struct face_binding {
     const face_recipe *recipe = nullptr;
     bool stock = false;
+    // Signed sprite origin inside the slot. Large transparent margins can
+    // extend outside it. Only the referenced pixels must fit.
+    std::optional<SDL_Point> native_origin = std::nullopt;
 };
 std::array<face_binding, max_slots> face_slots{};
+
+std::optional<SDL_Point> panel_origin( const face_recipe &recipe )
+{
+    int left = recipe.width, top = recipe.height, right = 0, bottom = 0;
+    const auto include = [&]( const std::array<int, 4> &rect ) {
+        left = std::min( left, rect[0] );
+        top = std::min( top, rect[1] );
+        right = std::max( right, rect[2] );
+        bottom = std::max( bottom, rect[3] );
+    };
+    include( recipe.top );
+    include( recipe.front );
+    include( recipe.side );
+    for( const auto &detail : recipe.details ) {
+        if( detail.first < 0 ) { break; }
+        include( detail.bounds );
+    }
+    constexpr int padding = 2;
+    constexpr int last = slot_size - padding - 1;
+    if( right - left > last - padding || bottom - top > last - padding ) {
+        return std::nullopt;
+    }
+    return SDL_Point{ std::clamp( ( slot_size - recipe.width ) / 2, padding - left, last - right ),
+                      std::clamp( ( slot_size - recipe.height ) / 2, padding - top, last - bottom ) };
+}
 
 template<size_t N>
 const face_recipe *find_faces( const face_recipe ( &faces )[N], const std::string &id, int bit )
@@ -72,7 +100,7 @@ const tile_type *model_source( const tileset &set, std::string id, season_type w
                 // A whole pseudo-3D sprite is never safe to wrap onto a solid.
                 // Try the next same-pack alias if the source art changed.
                 if( w != recipe->width || h != recipe->height ) { return nullptr; }
-                face_slots[slot] = { recipe, false };
+                face_slots[slot] = { recipe, false, panel_origin( *recipe ) };
                 return &tile;
             }
         }
@@ -139,6 +167,14 @@ furniture_uv pack_faces( const std::string &key, unsigned part = 0 )
     const int x = ( found->second % slots_per_row ) * slot_size;
     const int y = ( found->second / slots_per_row ) * slot_size;
     const auto face = [&]( const std::array<int, 4> &r ) {
+        if( binding.native_origin ) {
+            const int u = x + binding.native_origin->x;
+            const int v = y + binding.native_origin->y;
+            // Keep edge pixels almost full width, even on one-pixel trim.
+            constexpr float inset = .03125f;
+            return uv_rect{ ( u + r[0] + inset ) / atlas_size, ( v + r[1] + inset ) / atlas_size,
+                            ( u + r[2] + 1 - inset ) / atlas_size, ( v + r[3] + 1 - inset ) / atlas_size };
+        }
         return uv_rect{ center( x, recipe->width, r[0] ), center( y, recipe->height, r[1] ),
                         center( x, recipe->width, r[2] ), center( y, recipe->height, r[3] ) };
     };

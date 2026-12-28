@@ -2,6 +2,7 @@
 #include "fp3d_ui_language.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_hud.h"
+#include "fp3d_compositor.h"
 #include "fp3d_menu_startup.h"
 #include "fp3d_menu_demo.h"
 #include "fp3d_performance.h"
@@ -2206,7 +2207,7 @@ void options_manager::add_options_interface()
                                  "水面泛起流动的像素波纹，浅水隐约透出水底纹理，深水和浑水透得更少。" ), false );
         add( "FP3D_2D_LIGHTING", page_id, modern_option_text( "Pixel Lighting", "像素光影" ),
              modern_option_text( "Show pixel shadows and pools of light from active lamps, fires, creatures and other emitters.",
-                                 "显示像素投影，以及灯具、火焰、发光生物等光源照亮周围的效果。" ), false );
+                                 "显示像素投影、平滑环境光，以及灯具、火焰和发光生物周围的渐变光照。" ), false );
         add( "FP3D_2D_TIME_TINT", page_id, modern_option_text( "Time of Day Tint", "时段滤镜" ),
              modern_option_text( "Add subtle dawn, sunset and nighttime colors.",
                                  "根据日出、日落和夜晚轻微调整地图色调。" ), false );
@@ -2214,10 +2215,14 @@ void options_manager::add_options_interface()
              modern_option_text( "Player and NPC Walking Animation", "玩家与 NPC 行走动画" ),
              modern_option_text( "Animate movement of player and NPC tile sprites.", "为玩家和 NPC 的贴图角色播放行走动画。" ),
              false );
+        add( "FP3D_CREATURE_ATTACK_ANIMATION", page_id,
+             modern_option_text( "Creature Attack Animation", "生物攻击动画" ),
+             modern_option_text( "Animate monster attacks in sync with realtime melee warnings for UndeadPeople, UltiCa, AltiCa and ChibiUltica.",
+                                 "实时制下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物贴图随近战预警条播放挥击、扑咬、冲撞等动作。" ), false );
         add( "FP3D_MONSTER_FALL", page_id,
              modern_option_text( "Monster Knockdown Animation", "怪物倒地动画" ),
-             modern_option_text( "Animate knockdowns and recovery in realtime with UndeadPeople.",
-                                 "使用不死人贴图时，在实时制中显示怪物摔倒、伏地和挣扎起身的动作。" ),
+             modern_option_text( "Animate knockdowns and recovery in realtime with UndeadPeople, UltiCa, ChibiUltica or AltiCa.",
+                                 "使用 UDP、UltiCa、ChibiUltica 或 AltiCa 贴图时，在实时制中显示怪物摔倒、伏地和挣扎起身的动作。" ),
              false );
         add( "FP3D_CREATURE_ANIMATION", page_id,
              modern_option_text( "Creature Animation", "生物动画" ),
@@ -3631,12 +3636,23 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
     if( world_generator->active_world == nullptr ) {
         ingame = false;
     }
-    const bool menu_layout = !ingame && !world_options_only;
+    bool menu_layout = !ingame && !world_options_only;
+#if defined(TILES) && defined(ENABLE_FP3D)
+    menu_layout |= ingame && !world_options_only && fp3d_compositor::uses_hud();
+#endif
+    const auto page_title = [&]( int page ) {
+        return ingame && page == iWorldOptPage ? std::string( _( "Current world" ) ) :
+               pages_[page].name_.translated();
+    };
     bool apply_changes = false;
     std::map<int, inclusive_rectangle<point>> footer_map;
     int list_width = 0;
     int row_height = 1;
-    int header_height = 1;
+    int nav_width = 0;
+    int nav_step = 1;
+    int help_height = 0;
+    std::string description;
+    constexpr int list_top = 5;
 
     size_t sel_worldgen_tab = 1;
     std::map<size_t, inclusive_rectangle<point>> worldgen_tab_map;
@@ -3727,24 +3743,23 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                                                 point( 1 + iOffsetX, iTooltipHeight + 2 + iWorldOffset ) );
 
         if( menu_layout ) {
-            // Full-width tabs above a two-column settings / description body.
-            int tab_width = 0;
-            for( const Page &p : pages_ ) {
-                tab_width += utf8_width( p.name_.translated(), true ) + 4;
-            }
-            header_height = 2 + ( tab_width + iMinScreenWidth - 5 ) / ( iMinScreenWidth - 4 );
-            const int body_y = header_height + 1;
-            const int body_height = dialog_height - body_y - 4;
-            row_height = body_height >= 30 ? 2 : 1;
+            // Reserve a fixed navigation column and footer. Only the list scrolls.
+            nav_width = std::max( 14, ( iMinScreenWidth - 4 ) * 23 / 100 );
+            list_width = iMinScreenWidth - nav_width - 7;
+            help_height = std::clamp( dialog_height / 8, 3, 6 );
+            const int help_y = dialog_height - help_height - 4;
+            const int body_height = std::max( 1, help_y - list_top - 1 );
+            row_height = body_height >= 10 ? 2 : 1;
             iContentHeight = body_height / row_height;
-            list_width = ( iMinScreenWidth - 5 ) * 2 / 3;
-            w_options_header = catacurses::newwin( header_height, iMinScreenWidth - 4,
-                                                 point( iOffsetX + 2, iOffsetY + 1 ) );
-            w_options = catacurses::newwin( body_height, list_width, point( iOffsetX + 2, iOffsetY + body_y ) );
-            w_options_tooltip = catacurses::newwin( body_height, iMinScreenWidth - list_width - 7,
-                                                  point( iOffsetX + list_width + 5, iOffsetY + body_y ) );
-            w_options_footer = catacurses::newwin( 2, iMinScreenWidth - 4,
-                                                  point( iOffsetX + 2, iOffsetY + dialog_height - 3 ) );
+            nav_step = help_y - 4 >= 2 * static_cast<int>( pages_.size() ) ? 2 : 1;
+            w_options_header = catacurses::newwin( help_y - 4, nav_width,
+                                                 point( iOffsetX + 2, iOffsetY + 3 ) );
+            w_options = catacurses::newwin( body_height, list_width,
+                                           point( iOffsetX + nav_width + 5, iOffsetY + list_top ) );
+            w_options_tooltip = catacurses::newwin( help_height, iMinScreenWidth - 4,
+                                                   point( iOffsetX + 2, iOffsetY + help_y ) );
+            w_options_footer = catacurses::newwin( 1, iMinScreenWidth - 4,
+                                                  point( iOffsetX + 2, iOffsetY + dialog_height - 2 ) );
         }
 
         ui.position_from_window( w_options_border );
@@ -3771,10 +3786,19 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         }
 
         if( menu_layout ) {
-            draw_border( w_options_border, BORDER_COLOR, _( "Options" ) );
-            mvwhline( w_options_border, point( 1, header_height ), LINE_OXOX, iMinScreenWidth - 2 );
-            mvwvline( w_options_border, point( list_width + 3, header_height + 1 ),
-                      LINE_XOXO, getmaxy( w_options_border ) - header_height - 5 );
+            const int bottom = getmaxy( w_options_border ) - 1;
+            const int split = nav_width + 3;
+            draw_border( w_options_border );
+            mvwprintz( w_options_border, point( 2, 1 ), c_light_red, _( "Options" ) );
+            wattron( w_options_border, BORDER_COLOR );
+            for( const int y : { 2, bottom - help_height - 4, bottom - 2 } ) {
+                mvwhline( w_options_border, point( 1, y ), LINE_OXOX, iMinScreenWidth - 2 );
+            }
+            mvwvline( w_options_border, point( split, 3 ), LINE_XOXO, bottom - help_height - 7 );
+            mvwhline( w_options_border, point( split + 1, 4 ), LINE_OXOX, list_width + 2 );
+            wattroff( w_options_border, BORDER_COLOR );
+            trim_and_print( w_options_border, point( split + 2, 3 ), list_width,
+                            c_yellow, page_title( iCurrentPage ) );
         } else {
             draw_borders_external( w_options_border, iTooltipHeight + 1 + iWorldOffset, vert_lines,
                                world_options_only );
@@ -3806,7 +3830,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
         };
         for( int i = 0; i < static_cast<int>( page_items.size() ); i++ ) {
-            if( is_visible( i ) ) {
+            if( is_visible( i ) && ( !menu_layout || page_items[i].type != ItemType::BlankLine ) ) {
                 if( i == iCurrentLine ) {
                     curr_line_visible = static_cast<int>( visible_items.size() );
                 }
@@ -3814,10 +3838,15 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
         }
 
+        if( menu_layout && !visible_items.empty() && visible_items[curr_line_visible] != iCurrentLine ) {
+            iCurrentLine = visible_items.front();
+            recalc_startpos = true;
+        }
+
         // Format name & value strings for given entry
         const auto fmt_name_value = [&]( const PageItem & it, bool is_selected )
         -> std::pair<string_col, string_col> {
-            const char *IN_GROUP_PREFIX = ": ";
+            const char *IN_GROUP_PREFIX = menu_layout ? "  " : ": ";
             switch( it.type )
             {
                 case ItemType::BlankLine: {
@@ -3907,27 +3936,36 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
             }
 
             bool is_selected = visible_items[i] == iCurrentLine;
-            if( is_selected ) {
+            if( is_selected && !menu_layout ) {
                 mvwprintz( w_options, point( name_col, line_pos ), c_yellow, ">>" );
             }
 
             const PageItem &curr_item = page_items[visible_items[i]];
             auto name_value = fmt_name_value( curr_item, is_selected );
-            if( menu_layout && is_selected ) {
-                row_chrome.push_back( { 0, line_pos, list_width, false, true, true } );
-                name_value.first.col = c_yellow;
+            if( menu_layout ) {
+                if( curr_item.type == ItemType::GroupHeader ) {
+                    row_chrome.push_back( { 0, line_pos, list_width, false, is_selected } );
+                } else if( is_selected ) {
+                    row_chrome.push_back( { 0, line_pos, list_width, false, true, true } );
+                }
+                if( is_selected ) {
+                    name_value.first.col = c_yellow;
+                }
             }
 
-            const std::string name = utf8_truncate( name_value.first.s, name_width );
+            const std::string name = utf8_truncate( name_value.first.s,
+                                     menu_layout && curr_item.type == ItemType::GroupHeader ? list_width - 4 : name_width );
             mvwprintz( w_options, point( name_col + 3, line_pos ), name_value.first.col, name );
 
             if( menu_layout && curr_item.type == ItemType::Option ) {
                 const nc_color button = is_selected ? c_yellow : c_light_gray;
+                row_chrome.push_back( { static_cast<int>( value_col ) - 1, line_pos,
+                                        static_cast<int>( value_width ), false, is_selected } );
                 row_chrome.push_back( { static_cast<int>( value_col ) - 4, line_pos, 3, false, is_selected } );
                 row_chrome.push_back( { list_width - 4, line_pos, 3, false, is_selected } );
-                mvwprintz( w_options, point( value_col - 4, line_pos ), button, "[<]" );
-                mvwprintz( w_options, point( list_width - 4, line_pos ), button, "[>]" );
-                const int value_offset = std::max( 0, ( static_cast<int>( value_width ) -
+                mvwprintz( w_options, point( value_col - 4, line_pos ), button, " < " );
+                mvwprintz( w_options, point( list_width - 4, line_pos ), button, " > " );
+                const int value_offset = std::max( 0, ( static_cast<int>( value_width ) - 3 -
                                                   utf8_width( name_value.second.s ) ) / 2 );
                 trim_and_print( w_options, point( value_col + value_offset, line_pos ),
                                 std::max<int>( 0, static_cast<int>( value_width ) - value_offset - 3 ),
@@ -3940,12 +3978,15 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                                   point( getmaxx( w_options ) - 1, line_pos + row_height - 1 ) ) );
         }
 
-        scrollbar()
-        .offset_x( menu_layout ? list_width + 3 : 0 )
-        .offset_y( menu_layout ? header_height + 1 : iTooltipHeight + 2 + iWorldOffset )
-        .content_size( static_cast<int>( visible_items.size() ) )
-        .viewport_pos( iStartPos )
-        .viewport_size( iContentHeight )
+        scrollbar bar;
+        if( menu_layout ) {
+            bar.arrow_color( c_yellow ).slot_color( c_dark_gray ).bar_color( c_yellow_yellow );
+        }
+        bar.offset_x( menu_layout ? iMinScreenWidth - 2 : 0 )
+        .offset_y( menu_layout ? list_top : iTooltipHeight + 2 + iWorldOffset )
+        .content_size( static_cast<int>( visible_items.size() ) * row_height )
+        .viewport_pos( iStartPos * row_height )
+        .viewport_size( iContentHeight * row_height )
         .apply( w_options_border );
 
         refresh( w_options_border );
@@ -3953,24 +3994,17 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         //Draw Tabs
         int tab_x = 0;
         if( menu_layout ) {
-            int x = 0;
-            int y = 0;
             for( int i = 0; i < static_cast<int>( pages_.size() ); ++i ) {
-                const std::string label = "[ " + pages_[i].name_.translated() + " ]";
-                const int width = utf8_width( label, true );
-                if( x + width > getmaxx( w_options_header ) ) {
-                    x = 0;
-                    ++y;
-                }
-                mvwprintz( w_options_header, point( x, y ),
-                           iCurrentPage == i ? c_yellow : c_light_gray, label );
-                header_chrome.push_back( { x, y, width, false, iCurrentPage == i } );
-                opt_tab_map.emplace( i, inclusive_rectangle<point>( point( x, y ),
-                                     point( x + width - 1, y ) ) );
-                x += width;
+                const int y = i * nav_step;
+                const bool active = iCurrentPage == i;
+                header_chrome.push_back( { 0, y, nav_width, false, active, false, nav_step == 2 } );
+                mvwprintz( w_options_header, point( 1, y ), active ? c_yellow : c_light_gray,
+                           active ? "◆" : "◇" );
+                trim_and_print( w_options_header, point( 4, y ), nav_width - 5,
+                                active ? c_yellow : c_white, page_title( i ) );
+                opt_tab_map.emplace( i, inclusive_rectangle<point>( point( 0, y ),
+                                     point( nav_width - 1, y + nav_step - 1 ) ) );
             }
-            trim_and_print( w_options_header, point( 1, header_height - 1 ),
-                            getmaxx( w_options_header ) - 2, c_white, page.name_.translated() );
         } else if( !world_options_only ) {
             mvwprintz( w_options_header, point( 7, 0 ), c_white, "" );
             for( int i = 0; i < static_cast<int>( pages_.size() ); i++ ) {
@@ -3995,39 +4029,57 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         refresh( w_options_header, header_chrome );
 
         const PageItem &curr_item = page_items[iCurrentLine];
-        std::string tooltip = curr_item.fmt_tooltip( curr_item.group, cOPTIONS );
+        description = curr_item.fmt_tooltip( curr_item.group, cOPTIONS );
         if( menu_layout ) {
-            const auto name_value = fmt_name_value( curr_item, false );
-            fold_and_print( w_options_tooltip, point::zero, getmaxx( w_options_tooltip ),
-                            c_yellow, name_value.first.s );
-        }
-        fold_and_print( w_options_tooltip, point( 0, menu_layout ? 3 : 0 ),
-                        getmaxx( w_options_tooltip ), c_white, tooltip );
-
-        if( menu_layout ) {
+            const auto separator = description.find( " #" );
+            if( curr_item.type == ItemType::Option && separator != std::string::npos ) {
+                description.replace( separator, 2, "\n" );
+            }
+            const int width = getmaxx( w_options_tooltip );
+            const auto label = curr_item.type == ItemType::GroupHeader ?
+                               find_group( curr_item.group ).name_.translated() :
+                               cOPTIONS.at( curr_item.data ).getMenuText();
+            trim_and_print( w_options_tooltip, point::zero, width, c_yellow, label );
+            const auto lines = foldstring( description, width );
+            nc_color color = c_white;
+            const int available = help_height - 1 - ( ingame && iCurrentPage == iWorldOptPage ? 1 : 0 );
+            for( int i = 0; i < std::min( available, static_cast<int>( lines.size() ) ); ++i ) {
+                print_colored_text( w_options_tooltip, point( 0, i + 1 ), color, c_white, lines[i] );
+            }
             werase( w_options_footer );
             footer_map.clear();
-            const std::string back = std::string( "[ " ) + _( "Back" ) + " ]";
-            const std::string apply = std::string( "[ " ) + fp3d_ui::text( "Apply", "应用" ) + " ]";
-            const int apply_x = list_width / 2;
-            mvwprintz( w_options_footer, point::zero, c_white, back );
+            const std::string back = std::string( "  " ) + _( "Back" ) + "  ";
+            const std::string apply = std::string( "  " ) + fp3d_ui::text( "Apply", "应用" ) + "  ";
+            const int apply_x = getmaxx( w_options_footer ) - utf8_width( apply );
+            const int back_x = apply_x - utf8_width( back ) - 1;
+            trim_and_print( w_options_footer, point::zero, back_x - 1, c_light_gray,
+                            fp3d_ui::text( "Click the description for details", "点击说明查看详情" ) );
+            mvwprintz( w_options_footer, point( back_x, 0 ), c_white, back );
             mvwprintz( w_options_footer, point( apply_x, 0 ), c_yellow, apply );
-            footer_chrome.push_back( { 0, 0, utf8_width( back ) } );
-            footer_chrome.push_back( { apply_x, 0, utf8_width( apply ), true } );
-            footer_map.emplace( 0, inclusive_rectangle<point>( point::zero,
-                                point( utf8_width( back ) - 1, 0 ) ) );
+            footer_chrome.push_back( { back_x, 0, utf8_width( back ), false, false, false, true } );
+            footer_chrome.push_back( { apply_x, 0, utf8_width( apply ), true, false, false, true } );
+            footer_map.emplace( 0, inclusive_rectangle<point>( point( back_x, 0 ),
+                                point( apply_x - 2, 0 ) ) );
             footer_map.emplace( 1, inclusive_rectangle<point>( point( apply_x, 0 ),
                                 point( apply_x + utf8_width( apply ) - 1, 0 ) ) );
             refresh( w_options_footer, footer_chrome );
+        } else {
+            fold_and_print( w_options_tooltip, point::zero, getmaxx( w_options_tooltip ), c_white, description );
         }
 
-        if( ingame && iCurrentPage == iWorldOptPage ) {
+        if( menu_layout && ingame && iCurrentPage == iWorldOptPage ) {
+            trim_and_print( w_options_tooltip, point( 0, help_height - 1 ), getmaxx( w_options_tooltip ),
+                            c_light_red, _( "Some of these options may produce unexpected results if changed." ) );
+        } else if( ingame && iCurrentPage == iWorldOptPage ) {
             mvwprintz( w_options_tooltip, point( 3, 5 ), c_light_red, "%s", _( "Note: " ) );
             wprintz( w_options_tooltip, c_white, "%s",
                      _( "Some of these options may produce unexpected results if changed." ) );
         }
         refresh( w_options_tooltip );
 
+        for( auto &button : row_chrome ) {
+            button.padded = row_height == 2;
+        }
         refresh( w_options, row_chrome );
     } );
 
@@ -4112,8 +4164,31 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         };
 
         if( action == "MOUSE_MOVE" || action == "SELECT" ) {
+            // Align the hit rectangles with the half-line gaps between padded rows.
+            const auto hit = [&]( const catacurses::window &win, bool padded ) {
+                auto pos = ctxt.get_coordinates_text( win );
+#if defined(TILES)
+                if( menu_layout && padded && pos ) {
+                    const auto dim = get_window_dimensions( win );
+                    const int height = dim.scaled_font_size.y;
+                    const int y = ctxt.get_raw_input().mouse_pos.y - dim.window_pos_pixel.y;
+                    pos->y = 2 * divide_round_down( y + height / 2, 2 * height );
+                }
+#else
+                ( void )padded;
+#endif
+                return pos;
+            };
             if( menu_layout && action == "SELECT" ) {
-                const std::optional<point> footer_coord = ctxt.get_coordinates_text( w_options_footer );
+                const auto help = ctxt.get_coordinates_text( w_options_tooltip );
+                if( help && help->x >= 0 && help->x < getmaxx( w_options_tooltip ) &&
+                    help->y >= 0 && help->y < getmaxy( w_options_tooltip ) ) {
+                    if( !description.empty() ) {
+                        popup( "%s", description );
+                    }
+                    continue;
+                }
+                const std::optional<point> footer_coord = hit( w_options_footer, true );
                 int button = -1;
                 if( footer_coord ) {
                     run_for_point_in<int, point>( footer_map, *footer_coord,
@@ -4139,7 +4214,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                     return sel_worldgen_tab == 0 ? "PREV_TAB" : "NEXT_TAB";
                 }
             }
-            coord = ctxt.get_coordinates_text( w_options_header );
+            coord = hit( w_options_header, nav_step == 2 );
             if( !found_opt && coord.has_value() && ( !menu_layout || action == "SELECT" ) ) {
                 // option category tabs
                 bool new_val = false;
@@ -4158,7 +4233,7 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                     sfx::play_variant_sound( "menu_move", "default", 100 );
                 }
             }
-            coord = ctxt.get_coordinates_text( w_options );
+            coord = hit( w_options, row_height == 2 );
             if( !found_opt && coord.has_value() ) {
                 // option lines
                 const int psize = page_items.size();
@@ -4167,10 +4242,14 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
                     iCurrentLine = clamp<int>( p.first, 0, psize - 1 );
                 } ) > 0;
                 if( found_opt && action == "SELECT" ) {
-                    const int previous = list_width / 2 - 4;
-                    const int next = list_width - 4;
-                    action = menu_layout && coord->x >= previous && coord->x < previous + 3 ? "LEFT" :
-                             menu_layout && coord->x >= next && coord->x < next + 3 ? "RIGHT" : "CONFIRM";
+                    if( page_items[iCurrentLine].type == ItemType::GroupHeader ) {
+                        action = "CONFIRM";
+                    } else {
+                        const int previous = list_width / 2 - 4;
+                        const int next = list_width - 4;
+                        action = menu_layout && coord->x >= previous && coord->x < previous + 3 ? "LEFT" :
+                                 menu_layout && coord->x >= next && coord->x < next + 3 ? "RIGHT" : "CONFIRM";
+                    }
                 }
             }
         }
@@ -4178,7 +4257,21 @@ std::string options_manager::show( bool ingame, const bool world_options_only, b
         const int recmax = static_cast<int>( page_items.size() );
         const int scroll_rate = recmax > 20 ? 10 : 3;
 
-        if( action == "DOWN" || action == "SCROLL_DOWN" ) {
+        if( menu_layout && ( action == "PAGE_DOWN" || action == "PAGE_UP" ) ) {
+            // Count displayed rows. Collapsed groups and separators occupy no space.
+            const int step = action == "PAGE_DOWN" ? 1 : -1;
+            for( int n = 0; n < iContentHeight; ++n ) {
+                int next = iCurrentLine + step;
+                while( next >= 0 && next < recmax && !is_selectable( next ) ) {
+                    next += step;
+                }
+                if( next < 0 || next >= recmax ) {
+                    break;
+                }
+                iCurrentLine = next;
+            }
+            recalc_startpos = true;
+        } else if( action == "DOWN" || action == "SCROLL_DOWN" ) {
             do {
                 iCurrentLine++;
                 if( iCurrentLine >= recmax ) {

@@ -28,6 +28,8 @@ inline int climbing_moves( int difficulty )
     return difficulty > 5 ? 0 : 50 + difficulty * 100;
 }
 
+// Negative cost denotes a slip. Charge the magnitude even on failure.
+int obstacle_cost( const avatar &who, const tripoint_bub_ms &target );
 bool offers_glide( const Character &who );
 void launch_glide( Character &who, map &area, const tripoint_bub_ms &target, bool live );
 

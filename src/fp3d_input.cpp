@@ -2232,6 +2232,17 @@ class mode_settings : public cataimgui::window
                                               "在 2D 和 3D 中为移动的生物播放动画。支持不死人（UndeadPeople）、UltiCa、AltiCa 和 Chibi_Ultica。跳过 NPC、缺图替代和未适配的外观。" ) );
             ImGui::Separator();
 
+            constexpr const char *attack_option = "FP3D_CREATURE_ATTACK_ANIMATION";
+            bool attacks = get_option<bool>( attack_option );
+            if( ImGui::Checkbox( fp3d_ui::text( "Creature Attack Animation", "生物攻击动画" ), &attacks ) ) {
+                get_options().get_option( attack_option ).setValue( std::string( attacks ? "true" : "false" ) );
+                get_options().save();
+            }
+            ImGui::TextWrapped( fp3d_ui::text(
+                                    "Animate monster attacks in sync with realtime melee warnings for UndeadPeople, UltiCa, AltiCa and ChibiUltica in 2D and 3D. Independent of walking animations.",
+                                    "实时制 2D 和 3D 下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物贴图随近战预警条播放挥击、扑咬、冲撞等动作。可独立于行走动画开启。字符替代保持静止。" ) );
+            ImGui::Separator();
+
             constexpr const char *fall_option = "FP3D_MONSTER_FALL";
             bool falls = get_option<bool>( fall_option );
             if( ImGui::Checkbox( fp3d_ui::text( "Monster Knockdown Animation", "怪物倒地动画" ), &falls ) ) {
@@ -2239,8 +2250,8 @@ class mode_settings : public cataimgui::window
                 get_options().save();
             }
             ImGui::TextWrapped( fp3d_ui::text(
-                                    "UndeadPeople in realtime 2D and 3D. Follows knockdown duration independently of walking animations.",
-                                    "实时制 2D 和 3D 使用不死人（UDP）贴图时，按倒地时间播放摔倒、伏地和挣扎起身。可单独开启。" ) );
+                                    "UndeadPeople, UltiCa, ChibiUltica and AltiCa in realtime 2D and 3D. Follows knockdown duration independently of walking animations.",
+                                    "实时制 2D 和 3D 使用 UDP、UltiCa、ChibiUltica 或 AltiCa 贴图时，按倒地时间播放摔倒、伏地和挣扎起身。可单独开启。" ) );
             ImGui::Separator();
 
             constexpr const char *option = "FP3D_THIRD_PERSON_AVATAR_FADE";

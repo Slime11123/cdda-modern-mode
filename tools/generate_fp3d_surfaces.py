@@ -336,6 +336,8 @@ def write_tables(tables, filename, first_bit=0):
         for (width, height, faces, detail), mask in unique.items():
             rects = ", ".join("{ " + ", ".join(map(str, rect)) + " }" for rect in faces)
             if detail:
+                if len(detail) > 16:
+                    raise ValueError((name, "too many face overrides", len(detail)))
                 entries = []
                 for part, face, rect in detail:
                     first, last = part if isinstance(part, tuple) else (part, part)
@@ -355,5 +357,7 @@ if __name__ == "__main__":
     generate()
     if len(sys.argv) == 2:
         from fp3d_undead_faces import collect
+        from fp3d_undead_models import write_layouts
         write_tables([collect(pack(Path(sys.argv[1])), interior, atlas_safe)],
                      "fp3d_undead_surfaces.inc", 3)
+        write_layouts(src / "fp3d_undead_models.inc")

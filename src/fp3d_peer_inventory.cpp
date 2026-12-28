@@ -289,30 +289,6 @@ int zone_actions( const avatar &viewer, const item_location &loc )
     return mask;
 }
 
-// Only actions that complete without a local selection dialog can run on the host.
-bool direct_mutation( const avatar &viewer, const trait_id &id )
-{
-    if( realtime::pull_mutation( id ) && ( !get_creature_tracker().continuous_projection() ||
-                                         viewer.in_vehicle || viewer.is_mounted() ) ) {
-        return false;
-    }
-    if( !id.is_valid() || !id->activated || !id->deactivated_eocs.empty() ) {
-        return false;
-    }
-    if( id->transform && ( !id->transform->target.is_valid() ||
-        ( id->transform->active && !id->transform->target->processed_eocs.empty() ) ) ) {
-        return false;
-    }
-    if( viewer.has_active_mutation( id ) ) {
-        return true;
-    }
-    if( !id->activated_eocs.empty() || !id->processed_eocs.empty() ||
-        !id->ranged_mutation.is_empty() || id.str() == "BURROW" || id.str() == "BURROWLARGE" ) {
-        return false;
-    }
-    return true;
-}
-
 bool direct_power( const avatar &viewer, const bionic &bio )
 {
     const auto &data = bio.info();
@@ -1077,6 +1053,17 @@ static int draw_supply( avatar &viewer, map &here, const std::optional<tripoint_
     if( keg || here.furn( tile )->has_examine( iexamine::keg ) ) {
         return keg && keg->liquid ?
                realtime::prepare_map_transfer( draft, viewer, here, tile, *keg->liquid, target ) : 0;
+    }
+    // Finite sources (e.g. toilet tanks) contain a real stack. Bind that
+    // stack in the measured job so a second visitor cannot draw it twice.
+    if( here.furn( tile )->has_examine( iexamine::finite_water_source ) ||
+        here.ter( tile )->has_examine( iexamine::finite_water_source ) ) {
+        for( const auto &supply : here.i_at( tile ) ) {
+            if( supply.made_of( phase_id::LIQUID ) && !supply.has_infinite_charges() ) {
+                return realtime::prepare_map_transfer( draft, viewer, here, tile, supply, target );
+            }
+        }
+        return 0;
     }
     const auto source = here.liquid_from( tile );
     if( source.is_null() || !source.has_infinite_charges() ||
@@ -2684,6 +2671,20 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         return pocket == 0 && realtime::start_container_unload( viewer, *offer.unload );
     }
+    if( verb == "purify" ) {
+        const auto source = obj.get_member( "item" ).get_uint64();
+        const auto destination = obj.get_member( "device" ).get_uint64();
+        const int amount = obj.get_int( "water" );
+        if( !source || !destination || source != loc->realtime_item_id || amount <= 0 ||
+            slot < 0 || static_cast<size_t>( slot ) >= session.items.size() ) {
+            return false;
+        }
+        const auto &vessel = session.items[slot];
+        return vessel && vessel->realtime_item_id == destination &&
+               reachable_aboard( viewer, here, vessel ) &&
+               fp3d_inventory::untreated_water( vessel, viewer, here ) == amount &&
+               fp3d_inventory::purify( viewer, here, loc, vessel, feedback );
+    }
     if( verb == "eject_cell" ) {
         return obj.get_member( "item" ).get_uint64() == loc->realtime_item_id &&
                fp3d_inventory::remove_cell( loc, viewer, here );
@@ -3481,7 +3482,15 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                vehicle_unfolding_activity_actor::start_realtime( viewer, loc );
     }
     if( verb == "disassemble" ) {
-        return fp3d_inventory::start_disassembly( viewer, here, loc, quantity, shown_count );
+        const bool cut = !loc->is_disassemblable();
+        if( fp3d_inventory::start_disassembly( viewer, here, loc, quantity, shown_count ) ) {
+            return true;
+        }
+        if( cut ) {
+            feedback = fp3d_ui::text( "Carry scissors or a cutting tool, remove and empty the garment.",
+                                      "请携带剪刀等可剪裁工具，脱下并清空衣物，且不要手持该衣物。" );
+        }
+        return false;
     }
     if( verb == "treat" ) {
         return slot >= 0 && static_cast<size_t>( slot ) < session.item_parts.size() &&
@@ -5335,7 +5344,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 out.member( "terminal", fp3d_ui::text( "Unreadable terminal", "无法读取此终端" ) );
             }
         }
-        if( !here.ter( tile )->liquid_source_item_id.is_null() ) {
+        if( !here.ter( tile )->liquid_source_item_id.is_null() ||
+            here.furn( tile )->has_examine( iexamine::finite_water_source ) ||
+            here.ter( tile )->has_examine( iexamine::finite_water_source ) ) {
             out.member( "water_source", true );
         }
     }
@@ -5413,6 +5424,22 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         if( first != i ) {
             order.push_back( i );
         }
+    }
+    if( std::any_of( items.begin(), items.end(), []( const item_location &loc ) {
+        return loc && loc->typeId() == itype_id( "pur_tablets" );
+    } ) ) {
+        out.member( "water_targets" );
+        out.start_array();
+        for( size_t i = 0; i < items.size(); ++i ) {
+            const int amount = fp3d_inventory::untreated_water( items[i], viewer, here );
+            if( amount > 0 && reachable_aboard( viewer, here, items[i] ) ) {
+                out.start_array();
+                out.write( static_cast<int>( i ) );
+                out.write( amount );
+                out.end_array();
+            }
+        }
+        out.end_array();
     }
     out.member( "item_maintenance" );
     out.start_array();
@@ -7128,7 +7155,7 @@ static void write_abilities( JsonOut &out, avatar &viewer, const character_profi
         if( profile.mutations.count( id ) ) {
             out.start_array();
             out.write( id.str() );
-            const bool direct = direct_mutation( viewer, id );
+            const bool direct = fp3d_abilities::direct_mutation( viewer, id );
             const bool digging = ( id.str() == "BURROW" || id.str() == "BURROWLARGE" ) &&
                                  !viewer.is_mounted() && !viewer.in_vehicle && !viewer.activity &&
                                  !viewer.in_sleep_state() && !viewer.is_underwater();
@@ -8591,7 +8618,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     }
     // Ordered delivery can bunch a valid response-bound click behind a
     // previous request. Allow one such burst, keeping the sustained limit.
-    if( now < next_request && ( payload.empty() || payload.front() != '{' ||
+    if( now < next_request && ( ( payload != "open" && ( payload.empty() || payload.front() != '{' ) ) ||
                                 next_request - now > std::chrono::milliseconds( 120 ) ) ) {
         return {};
     }
@@ -8841,7 +8868,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
                     !viewer.in_sleep_state() ) {
                     if( verb == "mutation" ) {
                         const trait_id id( id_text );
-                        ok = direct_mutation( viewer, id ) && value == !viewer.has_active_mutation( id ) &&
+                        ok = fp3d_abilities::direct_mutation( viewer, id ) && value == !viewer.has_active_mutation( id ) &&
                              fp3d_abilities::execute( viewer, id, close );
                     } else {
                         if( key <= std::numeric_limits<unsigned>::max() ) {
@@ -9936,6 +9963,15 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 return false;
             }
             details[index].switch_light = true;
+        }
+    }
+    if( obj.has_member( "water_targets" ) ) {
+        for( const JsonArray row : obj.get_array( "water_targets" ) ) {
+            const auto index = static_cast<size_t>( row.get_int( 0 ) );
+            if( row.size() != 2 || index >= details.size() || row.get_int( 1 ) <= 0 ) {
+                return false;
+            }
+            details[index].untreated_water = row.get_int( 1 );
         }
     }
     if( obj.has_member( "item_maintenance" ) ) {
@@ -11745,6 +11781,15 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
             }
             out.member( "device", details[slot].id );
         }
+    } else if( verb == "purify" ) {
+        if( slot < 0 || static_cast<size_t>( slot ) >= details.size() ||
+            !details[slot].untreated_water ) {
+            return;
+        }
+        out.member( "item", details[index].id );
+        out.member( "slot", slot );
+        out.member( "device", details[slot].id );
+        out.member( "water", details[slot].untreated_water );
     } else if( verb == "eject_cell" ) {
         out.member( "item", details[index].id );
     } else if( verb == "insert_cell" ) {

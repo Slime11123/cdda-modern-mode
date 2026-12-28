@@ -92,6 +92,7 @@ class native_player_simulation : public simulation
         void release_guest_reservations( player_id endpoint );
         void detach_guest( player_id endpoint );
         map &guest_map( player_id endpoint );
+        bool guest_vault( avatar &body, const tripoint_abs_ms &target );
         void sync_guest_spell_move( avatar &body, const tripoint_abs_ms &from );
         bool guest_stairs( player_id endpoint, int direction );
         bool guest_glide( avatar &who, map &area, const tripoint_abs_ms &target );
@@ -128,6 +129,14 @@ class native_player_simulation : public simulation
         bool assist( avatar &helper, assist_target target, bool stop = false );
         bool can_assist( const avatar &helper, assist_target target ) const;
         int sleep_rate() const;
+        static constexpr int work_speed_factor = 4;
+        std::uint64_t work_speed_offer() const {
+            return work_group.empty() ? 0 : speed_revision;
+        }
+        bool work_accelerated() const {
+            return accelerated;
+        }
+        bool toggle_work_speed( const avatar &requester, std::uint64_t offer );
         bool can_start_interaction() const;
         // Called by the presentation loop, never by an activity handler.
         bool activity_menu_ready( bool interrupted );
@@ -294,6 +303,12 @@ class native_player_simulation : public simulation
         local_simulation core;
         entity_id actor_id;
         std::map<std::uint64_t, assist_target> helpers;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> work_group;
+        std::uint64_t speed_revision = 0;
+        bool accelerated = false;
+        void refresh_work_speed();
+        std::vector<game_event> step_once( std::chrono::milliseconds elapsed,
+                                           const std::vector<command_envelope> &commands );
         const avatar *worker_for( std::uint64_t entity ) const;
         void leave_work( const avatar &who );
         void refresh_helpers();

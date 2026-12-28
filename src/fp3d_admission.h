@@ -49,6 +49,7 @@ class admission_server
         static std::optional<float> player_progress( const avatar &who );
         static std::string player_label( const avatar &who, const std::string &name );
         static std::optional<fp3d_hud::activity_view> local_activity();
+        static bool toggle_local_work_speed( std::uint64_t offer );
         ~admission_server();
         respawn_targets living_players() const;
         bool using_room_start() const {
@@ -85,6 +86,7 @@ class admission_server
         std::chrono::steady_clock::time_point next_roster{};
         std::vector<std::string> join_order;
         std::map<std::string, std::string> preparing;
+        std::map<std::string, std::string> lobby_sent;
         std::map<std::string, std::unique_ptr<active_guest>> guests;
         std::string admit( const std::string &key, const std::string &owner, const std::string &nickname,
                            bool creating, const std::string &payload );
@@ -120,6 +122,7 @@ class admission_client
         }
         void cancel_reconnect();
         bool recovery_failed = false;
+        const char *lobby_status( const fp3d_eos::member &member ) const;
         void report_preparation( const std::string &status ) const;
         bool request();
         bool enter( const std::string &choice );
@@ -158,6 +161,7 @@ class admission_client
         bool retry_transport();
         void remember_room();
         bool running_program = false;
+        std::map<std::string, std::string> lobby_states;
         bool entering = false;
         std::string connection;
         std::string settings;

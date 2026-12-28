@@ -4457,6 +4457,47 @@ TEST_CASE( "fp3d_pits_share_lowered_mesh_edges_and_native_tile_connections", "[f
     CHECK( hit->outline->corners[2][1] == fp3d_pit::bottom );
 }
 
+TEST_CASE( "fp3d_udp_mannequin_stands_on_two_feet", "[fp3d][furniture]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    const auto saved = fp3d_models::current();
+    on_out_of_scope restore( [saved] { fp3d_models::active.store( saved ); } );
+    fp3d_models::active.store( fp3d_models::pack::undead );
+    const auto dummy = fp3d_furniture::describe( "f_mannequin" );
+    REQUIRE( dummy );
+    const auto &parts = fp3d_models::object_parts( dummy->shape, dummy->id );
+    REQUIRE( parts.size() == 19 );
+    CHECK( parts.front().top == Approx( 1.8f ) );
+    CHECK( std::count_if( parts.begin(), parts.end(), []( const auto &part ) {
+        return part.bottom == 0;
+    } ) == 2 );
+
+    model_key key{ shape::furniture };
+    key.furniture_shape = dummy->shape;
+    key.furniture_id = dummy->id;
+    fp3d_geometry::mesh mesh;
+    emit_model( key, mesh );
+    REQUIRE_FALSE( mesh.indices.empty() );
+    bool left = false, right = false, crown = false, elbow = false;
+    for( const auto &vertex : mesh.vertices ) {
+        const auto &p = vertex.position;
+        left |= p[1] == 0 && p[0] < -.30f;
+        right |= p[1] == 0 && p[0] > .15f;
+        crown |= p[1] > 1.76f && std::abs( p[0] ) < .12f;
+        elbow |= p[1] > .85f && p[1] < 1.f && p[0] < -.49f;
+    }
+    CHECK( left );
+    CHECK( right );
+    CHECK( crown );
+    CHECK( elbow );
+    // Each arm tapers and bends. A cylinder around its picking bounds
+    // would put every vertex at one of the two end heights.
+    CHECK( std::any_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &vertex ) {
+        const auto &p = vertex.position;
+        return p[0] < -.35f && p[1] > 1.f && p[1] < 1.10f;
+    } ) );
+}
+
 TEST_CASE( "fp3d_small_switchgear_has_its_own_panel_and_cabinet_mesh", "[fp3d][roof_props]" )
 {
     using namespace fp3d_gpu_world_qa;

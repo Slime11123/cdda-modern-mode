@@ -1241,7 +1241,7 @@ class activatable_inventory_preset : public pickup_inventory_preset
 item_location game_menus::inv::use()
 {
 #if defined(TILES) && defined(ENABLE_FP3D)
-    if( fp3d_compositor::survival_menu_available() ) {
+    if( fp3d_compositor::uses_hud() && fp3d_compositor::survival_menu_available() ) {
         avatar &you = get_avatar();
         you.inv->restack( you );
         const activatable_inventory_preset preset;
@@ -2544,7 +2544,8 @@ drop_locations game_menus::inv::multidrop( Character &you )
     } );
 
 #if defined(TILES) && defined(ENABLE_FP3D)
-    if( &you == &get_avatar() && fp3d_compositor::survival_menu_available() ) {
+    if( &you == &get_avatar() && fp3d_compositor::uses_hud() &&
+        fp3d_compositor::survival_menu_available() ) {
         return fp3d_modern_ui::choose_drop_items( [&]( const item_location &loc ) {
             return preset.is_shown( loc );
         } );

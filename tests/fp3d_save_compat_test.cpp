@@ -54,21 +54,25 @@ TEST_CASE( "modern_realtime_worlds_are_playable_by_default", "[simulation_mode]"
     CHECK( modern_realtime_preview_available() );
 }
 
-TEST_CASE( "load_world_filters_saves_by_simulation_mode", "[save_mode_filter]" )
+TEST_CASE( "load_world_badge_and_filters_follow_world_mode_even_without_characters",
+           "[save_mode_filter]" )
 {
-    using fp3d_save_preview::matches_save_mode;
-    constexpr auto classic = world_simulation_mode::classic;
-    constexpr auto realtime = world_simulation_mode::modern_realtime;
-    CHECK( matches_save_mode( std::nullopt, classic, true ) );
-    CHECK( matches_save_mode( std::nullopt, realtime, true ) );
-    CHECK( matches_save_mode( std::nullopt, classic, false ) );
-    CHECK( matches_save_mode( std::nullopt, realtime, false ) );
-    CHECK( matches_save_mode( classic, classic, true ) );
-    CHECK_FALSE( matches_save_mode( classic, realtime, true ) );
-    CHECK( matches_save_mode( realtime, realtime, true ) );
-    CHECK_FALSE( matches_save_mode( realtime, classic, true ) );
-    CHECK_FALSE( matches_save_mode( classic, classic, false ) );
-    CHECK_FALSE( matches_save_mode( realtime, realtime, false ) );
+    using namespace fp3d_save_preview;
+    const bool has_character = GENERATE( false, true );
+    const bool live = GENERATE( false, true );
+    WORLD world;
+    if( live ) {
+        world.load_options( json_loader::from_string(
+                                R"([{"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"}])" ).get_array() );
+    }
+    if( has_character ) {
+        world.world_saves.push_back( save_t::from_save_id( "PreviewCharacter" ) );
+    }
+    REQUIRE( world.world_saves.empty() == !has_character );
+    CHECK( is_realtime_world( world ) == live );
+    CHECK( matches_save_mode( std::nullopt, world ) );
+    CHECK( matches_save_mode( world_simulation_mode::classic, world ) == !live );
+    CHECK( matches_save_mode( world_simulation_mode::modern_realtime, world ) == live );
 }
 
 TEST_CASE( "modern_realtime_quicksave_writes_and_registers_character_without_legacy_moves",

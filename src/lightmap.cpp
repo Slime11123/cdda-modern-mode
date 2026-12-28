@@ -1228,6 +1228,9 @@ castLightAll<fragment_cloud, fragment_cloud, shrapnel_calc, shrapnel_check,
 void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, int extension_range,
                             bool cumulative, bool camera, int penalty )
 {
+    if( !inbounds( origin ) || !inbounds_z( target_z ) ) {
+        return;
+    }
     level_cache &map_cache = get_cache( target_z );
     using mdarray = cata::mdarray<float, point_bub_ms>;
     mdarray &transparency_cache = map_cache.vision_transparency_cache;
@@ -1299,6 +1302,9 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
             continue;
         }
         const tripoint_bub_ms mirror_pos = vp.pos_bub( *this );
+        if( !inbounds( mirror_pos ) ) {
+            continue;
+        }
         const int mirror_distance = rl_dist( origin, mirror_pos );
         if( mirror_distance > extension_range ) {
             continue;

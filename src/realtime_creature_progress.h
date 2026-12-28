@@ -73,14 +73,15 @@ struct sample {
     std::chrono::milliseconds ready{};
     float fraction = 0;
     bool windup = false;
+    int attack_style = -1;
 };
 extern thread_local std::unordered_map<std::uint64_t, sample> actions;
 
 inline void cooldown( std::uint64_t id, std::chrono::milliseconds now,
-                      std::chrono::milliseconds ready )
+                      std::chrono::milliseconds ready, int attack_style = -1 )
 {
     if( id && ready > now ) {
-        actions[id] = { now, ready, 0.f };
+        actions[id] = { now, ready, 0.f, false, attack_style };
     }
 }
 

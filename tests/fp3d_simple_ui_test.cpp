@@ -11,6 +11,11 @@
 
 #include "cata_catch.h"
 #include "cata_tiles.h"
+#include "mapdata.h"
+#include "field_type.h"
+#include "mtype.h"
+#include "monstergenerator.h"
+#include "trap.h"
 #include "cata_imgui.h"
 #include "cached_options.h"
 #include "options_helpers.h"
@@ -34,6 +39,13 @@
 #include "json_loader.h"
 #include "path_info.h"
 #include "fp3d_peer_inventory.h"
+#include "creature_tracker.h"
+#include "game.h"
+#include "magic.h"
+#include "realtime_player_simulation.h"
+#include "scent_map.h"
+#include "timed_event.h"
+#include "weather.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_peer_grid.h"
@@ -737,7 +749,13 @@ TEST_CASE( "guest_pixel_effects_use_visible_host_samples_and_local_options", "[p
     const override_option lamps( "FP3D_2D_LIGHTING", "true" );
     const int unlit = draw( -1 );
     cell.pixel_light |= 48 << 13;
+    const int begin = list.VtxBuffer.Size;
     CHECK( draw( -1 ) > unlit );
+    bool gradient = false;
+    for( int i = begin; i + 3 < list.VtxBuffer.Size; i += 4 ) {
+        gradient |= list.VtxBuffer[i].col != list.VtxBuffer[i + 2].col;
+    }
+    CHECK( gradient );
     cell.remembered = true;
     CHECK( draw( -1 ) == 0 );
     ImGui::Render();
@@ -765,7 +783,12 @@ TEST_CASE( "solo_and_host_pixel_lighting_share_the_guest_light_sample", "[peer_p
     frame.add_source( here, cache, p );
     frame.add( here, cache, p, point::zero );
     int quads = 0;
-    frame.visit_quads( [&]( const SDL_Vertex * ) { ++quads; } );
+    bool gradient = false;
+    frame.visit_quads( [&]( const SDL_Vertex *v ) {
+        ++quads;
+        gradient |= v[0].color.a != v[2].color.a;
+    } );
+    CHECK( gradient );
     CHECK( quads > 0 );
 }
 
@@ -789,6 +812,92 @@ TEST_CASE( "guest_floor_edges_and_mouse_picking_share_one_pixel_grid", "[peer_fl
             }
         }
     }
+}
+
+TEST_CASE( "guest_city_block_art_resolves_across_visibility_changes", "[.][city_block_art]" )
+{
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 256, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    struct city_tiles : cata_tiles {
+        using cata_tiles::cata_tiles;
+        using cata_tiles::find_tile_looks_like;
+    };
+    auto tiles = std::make_shared<city_tiles>( renderer, geometry, cache );
+    tilecontext = tiles;
+    restore_on_out_of_scope restore_names( TILESETS );
+    const std::string pack = "MshockXottoplus";
+    TILESETS.insert_or_assign( pack, PATH_INFO::gfxdir() / "MshockXotto+" );
+    tilecontext->load_tileset( pack, false, false, false );
+    REQUIRE( tilecontext->is_valid() );
+    tilecontext->set_draw_scale( 16 );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 512, 256 );
+    const auto frame = [&]() {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+    };
+    // Raw vehicle fallback names have no vp_ prefix, and may be shorter than it.
+    CHECK_NOTHROW( tiles->find_tile_looks_like( "x", TILE_CATEGORY::VEHICLE_PART, "" ) );
+    frame();
+    size_t count = 0;
+    size_t rendered = 0;
+    const auto draw = [&]( const std::string &name, TILE_CATEGORY category ) {
+        CAPTURE( name );
+        const bool connected = category == TILE_CATEGORY::TERRAIN || category == TILE_CATEGORY::FURNITURE ||
+                               category == TILE_CATEGORY::FIELD || category == TILE_CATEGORY::TRAP;
+        for( const auto level : { lit_level::LIT, lit_level::LOW, lit_level::MEMORIZED } ) {
+            auto &list = *ImGui::GetBackgroundDrawList();
+            const int before = list.VtxBuffer.Size;
+            tilecontext->draw_peer_tile( list, name, 0, 0, 32, false, level, false, nullptr, category,
+                                         1, connected ? count % 16 : -1 );
+            if( list.VtxBuffer.Size > before ) {
+                ++rendered;
+                for( int i = before; i < list.VtxBuffer.Size; ++i ) {
+                    const auto &uv = list.VtxBuffer[i].uv;
+                    REQUIRE( std::isfinite( uv.x ) );
+                    REQUIRE( std::isfinite( uv.y ) );
+                }
+            }
+            if( ++count % 512 == 0 ) {
+                ImGui::EndFrame();
+                frame();
+            }
+        }
+    };
+    for( size_t i = 0; i < ter_t::count(); ++i ) {
+        draw( ter_id( i ).id().str(), TILE_CATEGORY::TERRAIN );
+    }
+    for( size_t i = 0; i < furn_t::count(); ++i ) {
+        draw( furn_id( i ).id().str(), TILE_CATEGORY::FURNITURE );
+    }
+    for( size_t i = 0; i < trap::count(); ++i ) {
+        draw( trap_id( i ).id().str(), TILE_CATEGORY::TRAP );
+    }
+    for( size_t i = 0; i < field_type::count(); ++i ) {
+        draw( field_type_id( i ).id().str(), TILE_CATEGORY::FIELD );
+    }
+    for( const auto &type : MonsterGenerator::generator().get_all_mtypes() ) {
+        draw( type.id.str(), TILE_CATEGORY::MONSTER );
+    }
+    for( const auto &part : vehicles::parts::get_all() ) {
+        draw( "vp_" + part.id.str(), TILE_CATEGORY::VEHICLE_PART );
+        for( const auto &variant : part.variants ) {
+            draw( "vp_" + part.id.str() + vehicles::variant_separator + variant.first,
+                  TILE_CATEGORY::VEHICLE_PART );
+        }
+    }
+    ImGui::EndFrame();
+    CHECK( rendered > 1000 );
 }
 
 TEST_CASE( "guest_draws_sewer_materials_in_low_light", "[.][sewer_tiles]" )
@@ -1499,6 +1608,86 @@ TEST_CASE( "fp3d_simple_item_picker_preserves_native_filter_and_denials", "[fp3d
     CHECK( calendar::turn == before_time );
     CHECK( rng_get_engine() == before_rng );
     CHECK( you.get_moves() == before_moves );
+}
+
+TEST_CASE( "realtime_druid_forms_follow_the_initiating_player", "[.][realtime_forms]" )
+{
+    using namespace std::chrono_literals;
+    using namespace fp3d_multiplayer;
+    const int role = GENERATE( 0, 1, 2 );
+    const std::string animal = GENERATE( "BEAR", "COUGAR", "DEER", "RAVEN" );
+    CAPTURE( role, animal );
+    clear_map();
+    clear_avatar();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81277 ) );
+    auto &here = get_map();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    guest.setpos( here, tripoint_bub_ms( 68, 65, 0 ) );
+    auto &caster = role == 2 ? guest : host;
+    auto &other = role == 2 ? host : guest;
+    const trait_id form( "DRUID_SHIFTER_" + animal + "_FORM" );
+    const trait_id body( form.str() + "_TRAITS" );
+    const trait_id second( animal == "BEAR" ? "DRUID_SHIFTER_DEER_FORM" : "DRUID_SHIFTER_BEAR_FORM" );
+    REQUIRE( form.is_valid() );
+    caster.set_mutation( form );
+    caster.set_mutation( second );
+    other.magic->set_mana( 322 );
+    realtime::native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    if( role ) {
+        REQUIRE( sim.attach_guest( realtime::player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( role ) {
+            sim.detach_guest( realtime::player_id{ 2 } );
+        }
+    } );
+    inventory_session server;
+    const auto send = [&]( const std::string &payload ) {
+        inventory_snapshot result;
+        server.next_request = {};
+        REQUIRE( result.read( server.handle( guest, here, payload ) ) );
+        return result;
+    };
+    const auto toggle = [&]( bool enable ) {
+        if( role == 2 ) {
+            auto panel = send( "open" );
+            REQUIRE( panel.ready.count( form ) );
+            panel.ability( "mutation", form.str(), 0, enable );
+            auto updated = send( panel.pending );
+            INFO( updated.feedback );
+            REQUIRE( updated.profile.active.at( form ) == enable );
+        } else {
+            bool close = false;
+            REQUIRE( fp3d_abilities::direct_mutation( caster, form ) );
+            REQUIRE( fp3d_abilities::execute( caster, form, close ) );
+        }
+        REQUIRE( caster.has_active_mutation( form ) == enable );
+        REQUIRE( caster.has_trait( body ) == enable );
+        REQUIRE_FALSE( other.has_trait( body ) );
+        REQUIRE( caster.activity.id() == activity_id( "ACT_GENERIC_EOC" ) );
+        sim.step( 50ms, {} );
+        CHECK( caster.activity );
+        for( int i = 0; i < 100 && caster.activity; ++i ) {
+            sim.step( 50ms, {} );
+        }
+        REQUIRE_FALSE( caster.activity );
+    };
+    caster.magic->set_mana( 49 );
+    REQUIRE_FALSE( fp3d_abilities::mutation_ready( caster, form ) );
+    if( role == 2 ) {
+        REQUIRE_FALSE( send( "open" ).ready.count( form ) );
+    }
+    caster.magic->set_mana( 200 );
+    toggle( true );
+    CHECK_FALSE( fp3d_abilities::mutation_ready( caster, second ) );
+    toggle( false );
+    CHECK( caster.magic->available_mana() == 150 );
+    CHECK( other.magic->available_mana() == 322 );
 }
 
 TEST_CASE( "fp3d_ability_controls_use_character_state_and_reject_unavailable_requests",

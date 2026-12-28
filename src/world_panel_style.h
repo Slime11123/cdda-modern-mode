@@ -31,6 +31,8 @@ struct button {
     bool important = false;
     bool focused = false;
     bool row = false;
+    // Roomy title settings leave a blank text line between controls.
+    bool padded = false;
 };
 #if defined(TILES)
 void refresh_native( const catacurses::window &w, const std::vector<button> &chrome = {} );

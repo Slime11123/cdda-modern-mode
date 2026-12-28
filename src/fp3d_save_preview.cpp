@@ -147,11 +147,6 @@ struct entry {
     WORLD *world;
     std::optional<save_t> save;
     std::time_t last_played;
-
-    bool is_realtime_save() const {
-        return save.has_value() &&
-               world->simulation_settings().mode == world_simulation_mode::modern_realtime;
-    }
 };
 
 const char *realtime_save_label()
@@ -291,8 +286,7 @@ class browser : public cataimgui::window
             filtered.clear();
             for( size_t i = 0; i < entries.size(); ++i ) {
                 const auto &e = entries[i];
-                if( world_filter && !matches_save_mode( world_filter, e.world->simulation_settings().mode,
-                                                        e.save.has_value() ) ) {
+                if( !matches_save_mode( world_filter, *e.world ) ) {
                     continue;
                 }
                 const std::string name = e.save ? e.save->decoded_name() : std::string();
@@ -438,7 +432,7 @@ class browser : public cataimgui::window
                                             fp3d_ui::text( "No characters", "无角色" );
                 const std::string label = "  " + ( e.save ? e.save->decoded_name() : no_characters ) +
                                           "\n  " + e.world->world_name;
-                const bool realtime = e.is_realtime_save();
+                const bool realtime = is_realtime_world( *e.world );
                 const ImVec2 row = ImGui::GetCursorScreenPos();
                 const float lines = 2 * ImGui::GetTextLineHeightWithSpacing();
                 const float badge_height = realtime ? ImGui::GetTextLineHeight() + 6.f : 0.f;
@@ -477,6 +471,9 @@ class browser : public cataimgui::window
             const auto draw_world = [&]() {
                 if( selected < 0 ) { return; }
                 const auto &e = entries[selected];
+                if( is_realtime_world( *e.world ) ) {
+                    ImGui::TextColored( panel_color( accent ), "%s", realtime_save_label() );
+                }
                 ImGui::TextWrapped( fp3d_ui::text( "World: %s", "世界：%s" ),
                                     e.world->world_name.c_str() );
             };
@@ -503,9 +500,6 @@ class browser : public cataimgui::window
                 }
                 ImGui::Spacing();
                 ImGui::TextColored( panel_color( accent ), "%s", e.save->decoded_name().c_str() );
-                if( e.is_realtime_save() ) {
-                    ImGui::TextColored( panel_color( accent ), "%s", realtime_save_label() );
-                }
                 draw_world();
                 ImGui::TextWrapped( fp3d_ui::text( "Last played: %s", "最后游玩：%s" ), time_text( e.last_played ).c_str() );
                 if( days >= 0 ) { ImGui::Text( fp3d_ui::text( "Save age: day %d", "存档天数：第 %d 天" ), days ); }

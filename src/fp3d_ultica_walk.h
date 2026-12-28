@@ -34,6 +34,11 @@ inline bool is_ultica( std::string_view pack )
     return pack == "UltimateCataclysm" || pack == "Alternative Ultica" || pack == "Chibi_Ultica";
 }
 
+inline bool supports_falls( std::string_view pack )
+{
+    return pack == "UNDEAD_PEOPLE_BASE" || is_ultica( pack );
+}
+
 inline bool zombie_dog( std::string_view id )
 {
     return id.substr( 0, 14 ) == "mon_dog_zombie" || id.substr( 0, 14 ) == "mon_zombie_dog";
@@ -90,6 +95,17 @@ int ultica_art( const std::shared_ptr<const Set> &set, int species, int index )
         }
     }
     return 0;
+}
+
+// An unmatched foreground still gets a full-canvas collapse, never another skin's limbs.
+template<typename Set>
+int fall_art( const std::shared_ptr<const Set> &set, int profile, int index )
+{
+    if( profile < first_ultica ) {
+        return profile;
+    }
+    const int pose = ultica_art( set, profile, index );
+    return pose ? pose : -1;
 }
 
 inline const gait_profile &movement_body( int variant )

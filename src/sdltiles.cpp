@@ -1855,15 +1855,40 @@ std::optional<fp3d_hud::command> fp3d_multiplayer::peer_view::hud_action( int x,
     return std::nullopt;
 }
 
+static SDL_Rect chat_history_rect{};
+static SDL_Rect chat_latest_rect{};
+
+static fp3d_multiplayer::chat::pointer_target chat_hit( const SDL_Event &ev )
+{
+    using fp3d_multiplayer::chat::pointer_target;
+    const auto *guest = fp3d_multiplayer::peer_view::presented;
+    if( guest && ( guest->inventory || guest->menu || guest->death_tick ) ) {
+        return pointer_target::outside;
+    }
+    const bool wheel = ev.type == SDL_EVENT_MOUSE_WHEEL;
+    if( ( !wheel && ev.type != SDL_EVENT_MOUSE_BUTTON_DOWN ) ||
+        SDL_GetWindowRelativeMouseMode( window.get() ) ) {
+        return pointer_target::outside;
+    }
+    float x = 0, y = 0;
+    SDL_RenderCoordinatesFromWindow( renderer.get(), wheel ? ev.wheel.mouse_x : ev.button.x,
+                                     wheel ? ev.wheel.mouse_y : ev.button.y, &x, &y );
+    const SDL_Point cursor{ static_cast<int>( x ), static_cast<int>( y ) };
+    if( SDL_PointInRect( &cursor, &chat_latest_rect ) ) {
+        return pointer_target::latest;
+    }
+    return SDL_PointInRect( &cursor, &chat_history_rect ) ? pointer_target::history :
+           pointer_target::outside;
+}
+
 static bool handle_fp3d_hud_mouse( const SDL_Event &event )
 {
     static SDL_MouseButtonFlags captured = 0;
     static std::optional<fp3d_hud::command> pressed;
-    // After closing a menu, relative mouse events can still carry its last
-    // cursor position. Only 2D and overhead play have a pointer for HUD clicks.
-    // Use the input camera, even while the previous view is fading out.
+    static std::uint64_t pressed_offer = 0;
+    // First/third person temporarily have a free pointer for the work HUD.
     if( event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
-        ( fp3d_compositor::view_3d() &&
+        ( !captured && !fp3d_hud::displayed_work_offer && fp3d_compositor::view_3d() &&
           fp3d_compositor::preferred_camera() != fp3d_camera::view_mode::overhead ) ) {
         captured = 0;
         pressed.reset();
@@ -1879,20 +1904,28 @@ static bool handle_fp3d_hud_mouse( const SDL_Event &event )
     const SDL_Point cursor{ static_cast<int>( std::floor( x ) ), static_cast<int>( std::floor( y ) ) };
     const auto hit = std::find_if( fp3d_hud_hitboxes.rbegin(), fp3d_hud_hitboxes.rend(),
     [&]( const auto &box ) { return SDL_PointInRect( &cursor, &box.bounds ); } );
-    const bool on_hud = fp3d_compositor::uses_hud() && fp3d_compositor::world_pointer_input() &&
-                        hit != fp3d_hud_hitboxes.rend();
+    const bool on_hud = hit != fp3d_hud_hitboxes.rend() && fp3d_compositor::world_pointer_input() &&
+                        ( fp3d_compositor::uses_hud() || hit->command == fp3d_hud::command::work_speed );
     if( event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ) {
         if( !on_hud ) { return false; }
         captured |= button;
-        if( event.button.button == SDL_BUTTON_LEFT ) { pressed = hit->command; }
+        if( event.button.button == SDL_BUTTON_LEFT ) {
+            pressed = hit->command;
+            pressed_offer = fp3d_hud::displayed_work_offer;
+        }
         return true;
     }
     if( !( captured & button ) ) { return false; }
     captured &= ~button;
     if( event.button.button == SDL_BUTTON_LEFT ) {
-        if( on_hud && pressed && hit->command == pressed &&
-            fp3d_compositor::submit_hud_command( *pressed ) ) {
-            last_input.type = input_event_t::timeout;
+        if( on_hud && pressed && hit->command == pressed ) {
+            if( *pressed == fp3d_hud::command::work_speed ) {
+                if( pressed_offer == fp3d_hud::displayed_work_offer ) {
+                    fp3d_multiplayer::admission_server::toggle_local_work_speed( pressed_offer );
+                }
+            } else if( fp3d_compositor::submit_hud_command( *pressed ) ) {
+                last_input.type = input_event_t::timeout;
+            }
         }
         pressed.reset();
     }
@@ -2079,12 +2112,121 @@ static void draw_team_markers( const SDL_Rect &clip, int bottom,
     }
 }
 
+static void draw_room_chat( const SDL_Rect &box, const SDL_Rect &panel_destination,
+                            int rows, int pad, bool preview )
+{
+    constexpr unsigned char fp3d_ui_yellow = 11;
+    constexpr unsigned char fp3d_ui_white = 15;
+    const int cols = std::max( 1, ( box.w - pad * 2 ) / font->width );
+    SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 150 );
+    RenderFillRectPixels( renderer.get(), &box );
+    SDL_SetRenderDrawColor( renderer.get(), 220, 220, 220, 185 );
+    RenderRectPixels( renderer.get(), &box );
+    const auto chat = preview ? std::vector<fp3d_multiplayer::chat::line>{
+        { fp3d_ui::text( "Teammate: Ready when you are.", "队友：准备好了。" ) }
+    } : fp3d_multiplayer::chat::lines( cols, rows - 1 );
+    const bool editing = !preview && fp3d_multiplayer::chat::typing();
+    int y = box.y + pad + ( rows - static_cast<int>( chat.size() ) - !editing ) * font->height;
+    for( const auto &line : chat ) {
+        draw_string( *font, renderer, geometry, utf8_truncate( line.text, cols ),
+                     point( box.x + pad, y ), fp3d_ui_white );
+        y += font->height;
+    }
+    const bool older = !preview && fp3d_multiplayer::chat::reading_history();
+    const int button_w = std::min( box.w, std::max( font->height, font->width * 3 ) );
+    if( !editing || fp3d_multiplayer::chat::empty_draft() ) {
+        const int indent = editing ? 4 : 0;
+        const int available = std::max( 1, cols - indent - ( older ? button_w / font->width + 1 : 0 ) );
+        const char *hint = !editing && available >= 27 ?
+                           fp3d_ui::text( "Enter Chat  /help Host cmds", "回车聊天  /help 获取房主指令" ) :
+                           available >= 19 ? fp3d_ui::text( "/help Host commands", "/help 获取房主指令" ) :
+                           fp3d_ui::text( "/help Commands", "/help 房主指令" );
+        draw_string( *font, renderer, geometry, utf8_truncate( hint, available ),
+                     point( box.x + pad + indent * font->width, box.y + box.h - pad - font->height ),
+                     7 ); // light gray
+    }
+    if( !preview ) {
+        chat_history_rect = panel_destination;
+    }
+    if( older ) {
+        const SDL_Rect button{ box.x + box.w - pad - button_w, box.y + box.h - pad - font->height,
+                               button_w, font->height };
+        SDL_SetRenderDrawColor( renderer.get(), 50, 66, 84, 255 );
+        RenderFillRectPixels( renderer.get(), &button );
+        draw_string( *font, renderer, geometry, "↓",
+                     point( button.x + ( button.w - utf8_width( "↓" ) * font->width ) / 2, button.y ), fp3d_ui_yellow );
+        const SDL_Rect &d = panel_destination;
+        chat_latest_rect = { d.x + ( button.x - box.x ) * d.w / box.w,
+                             d.y + ( button.y - box.y ) * d.h / box.h,
+                             button.w * d.w / box.w, button.h * d.h / box.h };
+    }
+}
+
+// Classic sidebars return before the floating HUD is drawn. Keep the chat
+// and its input region on the map side in either sidebar layout.
+static std::string work_speed_label( const fp3d_hud::activity_view &work )
+{
+    return work.accelerated ? fp3d_ui::text( "Normal speed", "恢复原速" ) :
+           fp3d_ui::text( "Speed up time", "加速时间" );
+}
+
+static void draw_classic_work( const SDL_Rect &view,
+                               const std::optional<fp3d_hud::activity_view> &work )
+{
+    constexpr unsigned char fp3d_ui_yellow = 11;
+    constexpr unsigned char fp3d_ui_white = 15;
+    if( !work || !work->speed_offer ) {
+        return;
+    }
+    const int pad = 5;
+    const std::string label = work_speed_label( *work );
+    const int w = ( utf8_width( label ) + 2 ) * font->width;
+    const int width = std::min( view.w, 46 * font->width );
+    if( width < w + 3 * pad ) {
+        return;
+    }
+    const SDL_Rect box{ view.x + ( view.w - width ) / 2, view.y + pad, width, font->height + 4 * pad };
+    const SDL_Rect button{ box.x + width - w - pad, box.y + pad, w, box.h - 2 * pad };
+    SDL_SetRenderDrawColor( renderer.get(), 14, 16, 19, 232 );
+    RenderFillRectPixels( renderer.get(), &box );
+    SDL_SetRenderDrawColor( renderer.get(), 83, 59, 34, 255 );
+    RenderFillRectPixels( renderer.get(), &button );
+    draw_string( *font, renderer, geometry, label, point( button.x + font->width, button.y + pad ),
+                 fp3d_ui_yellow );
+    const int available = width - w - 3 * pad;
+    draw_string( *font, renderer, geometry, utf8_truncate( remove_color_tags( work->title ) + " " +
+                 work->remaining, available / font->width ), point( box.x + pad, box.y + pad ), fp3d_ui_white );
+    if( work->progress ) {
+        const SDL_Rect fill{ box.x + pad, box.y + box.h - 2 * pad,
+                             static_cast<int>( available * *work->progress ), pad };
+        SDL_SetRenderDrawColor( renderer.get(), 68, 158, 225, 255 );
+        RenderFillRectPixels( renderer.get(), &fill );
+    }
+    fp3d_hud_hitboxes.push_back( { button, fp3d_hud::command::work_speed } );
+    fp3d_hud::displayed_work_offer = work->speed_offer;
+}
+
+static void draw_classic_room_chat( const SDL_Rect &view )
+{
+    if( !fp3d_multiplayer::chat::active() || view.w < 100 || view.h < font->height * 4 ) {
+        return;
+    }
+    const int rows = std::clamp( view.h / ( 3 * font->height ), 2, 6 );
+    const int height = rows * font->height + 8;
+    const SDL_Rect box{ view.x + 6, view.y + view.h - height - font->height * 2,
+                        std::min( view.w - 12, 42 * font->width ), height };
+    draw_room_chat( box, box, rows, 4, false );
+}
+
 static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                            fp3d_hud_layout::preview *preview, const fp3d_hud_layout::layout *draft )
 {
     using fp3d_hud_layout::panel;
     if( !preview ) {
         fp3d_hud_hitboxes.clear();
+        fp3d_hud::displayed_work_offer = 0;
+        chat_history_rect = {};
+        chat_latest_rect = {};
     }
     if( !font ) { return; }
     const bool realtime = peer || ( g && get_creature_tracker().continuous_projection() );
@@ -2105,6 +2247,10 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             Uint8 red, green, blue, alpha;
             SDL_GetRenderDrawColor( renderer.get(), &red, &green, &blue, &alpha );
             SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
+            draw_classic_room_chat( view );
+            if( realtime ) {
+                draw_classic_work( view, fp3d_multiplayer::admission_server::local_activity() );
+            }
             weapon_wheel.draw( view, {},
                                held ? held->typeId().str() : "",
                                weapon_mode::selected( get_avatar() ), nullptr, realtime );
@@ -2257,13 +2403,12 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         };
         line( hud.day_time, c_white );
         line( hud.temperature, c_light_gray );
-        line( hud.movement_mode, c_light_green );
+        line( hud.movement_mode + "  " + hud.nearby_sound, c_light_green );
         line( hud.weapon_status, hud.weapon_empty ? c_light_red : c_white );
         for( const auto &part : hud.body_regions ) {
             line( part.label + "  " + std::to_string( part.current ) + "/" +
                   std::to_string( part.maximum ), part.color );
         }
-        line( hud.status, c_light_gray );
         for( const auto &entry : hud.status_entries ) {
             line( entry.label + "  " + entry.value, c_light_gray );
         }
@@ -2279,6 +2424,37 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             }
         }
         line( hud.mission, c_yellow );
+        if( !peer->players.empty() ) {
+            const auto &self = peer->players.front();
+            std::map<direction, int> threats;
+            for( const auto &entry : peer->creatures ) {
+                const auto &actor = entry.second;
+                if( actor.attitude == "hostile" && peer->creature_sprite_visible( actor ) ) {
+                    ++threats[direction_from( tripoint( static_cast<int>( std::round( actor.x - self.x ) ),
+                                                        static_cast<int>( std::round( actor.y - self.y ) ),
+                                                        actor.z - self.z ) )];
+                }
+            }
+            if( !threats.empty() ) {
+                std::string compass = fp3d_ui::text( "Hostiles", "敌对生物" );
+                for( const auto &[dir, total] : threats ) {
+                    compass += "  " + direction_name_short( dir ) + std::to_string( total );
+                }
+                line( compass, c_light_red );
+            }
+        }
+        for( const auto &row : hud.expanded ) {
+            if( y + 5 * font->height > box.y + box.h ) {
+                break;
+            }
+            line( row, c_light_gray );
+        }
+        for( const auto &effect : hud.effect_icons ) {
+            if( y + 5 * font->height > box.y + box.h ) {
+                break;
+            }
+            line( effect.label, c_yellow );
+        }
         if( peer->inspection && !peer->menu ) {
             for( const auto &detail : peer->inspection->lines ) {
                 if( y + 4 * font->height > box.y + box.h ) {
@@ -2298,6 +2474,10 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         // Match the classic local lower-left fallback, avoiding the text sidebar.
         const int map_x = box.x == area[0] ? box.x + box.w : area[0];
         const SDL_Rect map_view{ map_x, area[1], area[2] - box.w, area[3] };
+        draw_classic_room_chat( map_view );
+        if( !preview ) {
+            draw_classic_work( map_view, peer->work );
+        }
         weapon_wheel.draw( map_view, {}, hud.held_item_icon.id, hud.weapon_mode, peer, realtime );
         SDL_SetRenderDrawColor( renderer.get(), r, green, b, a );
         SDL_SetRenderDrawBlendMode( renderer.get(), blend );
@@ -2935,7 +3115,6 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
     if( preview || fp3d_multiplayer::chat::active() ) {
         const int chat_width = scaled_size( left_width, status_height,
                                             get_option<int>( "FP3D_HUD_STATUS_SCALE" ) ).x;
-        const int cols = std::max( 1, ( chat_width - pad * 2 ) / font->width );
         const int space = status_dest.y - effects_dest.y - effects_dest.h - 4 * pad;
         const int rows = std::clamp( space / font->height, 2, 6 );
         const int height = rows * font->height + pad * 2;
@@ -2943,25 +3122,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
         const SDL_Rect destination{ status_dest.x, status_dest.y - pad - height, chat_width, height };
         begin_panel( panel::chat, box, component_rect( panel::chat, destination ), false, false );
         chat_bounds = panel_destination;
-        SDL_SetRenderDrawColor( renderer.get(), 8, 12, 16, 150 );
-        RenderFillRectPixels( renderer.get(), &box );
-        SDL_SetRenderDrawColor( renderer.get(), 220, 220, 220, 185 );
-        RenderRectPixels( renderer.get(), &box );
-        const auto chat = preview ? std::vector<fp3d_multiplayer::chat::line>{
-            { fp3d_ui::text( "Teammate: Ready when you are.", "队友：准备好了。" ) }
-        } : fp3d_multiplayer::chat::lines( cols, rows - 1 );
-        const bool editing = !preview && fp3d_multiplayer::chat::typing();
-        int y = box.y + pad + ( rows - static_cast<int>( chat.size() ) - !editing ) * font->height;
-        for( const auto &line : chat ) {
-            draw_string( *font, renderer, geometry, utf8_truncate( line.text, cols ),
-                         point( box.x + pad, y ), fp3d_ui_white );
-            y += font->height;
-        }
-        if( !editing ) {
-            draw_string( *font, renderer, geometry,
-                         utf8_truncate( fp3d_ui::text( "Enter  Chat", "回车  聊天" ), cols ),
-                         point( box.x + pad, y ), fp3d_ui_yellow );
-        }
+        draw_room_chat( box, panel_destination, rows, pad, preview != nullptr );
         end_panel();
         if( !preview && !fp3d_compositor::view_3d() && tilecontext && map_font ) {
             std::vector<player_caption> labels;
@@ -3128,7 +3289,8 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
     }
     if( show_activity ) {
             const int height = 2 * font->height + 3 * pad;
-            const int width = std::max( 1, std::min( hotbar_width, area[2] - 2 * pad ) );
+            const int desired = activity->speed_offer ? std::max( hotbar_width, 52 * font->width ) : hotbar_width;
+            const int width = std::max( 1, std::min( desired, area[2] - 2 * pad ) );
             const int lower_edge = activity_bottom;
             const int free_height = lower_edge - stack_top;
             point size = panel_size( width, height, panel::activity );
@@ -3161,7 +3323,15 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 hud_button( box, button, cancel, fp3d_hud::command::cancel_activity,
                             activity->can_cancel );
                 const int content_x = icon_dest.x + icon_dest.w + pad;
-                const int content_width = button.x - pad - content_x;
+                int content_width = button.x - pad - content_x;
+                if( activity->speed_offer && !preview ) {
+                    const std::string label = work_speed_label( *activity );
+                    const int w = ( utf8_width( label ) + 2 ) * font->width;
+                    const SDL_Rect speed{ button.x - pad - w, button.y, w, button.h };
+                    hud_button( box, speed, label, fp3d_hud::command::work_speed );
+                    fp3d_hud::displayed_work_offer = activity->speed_offer;
+                    content_width -= w + pad;
+                }
                 if( content_width > 0 ) {
                     const int time_width = utf8_width( activity->remaining ) * font->width;
                     const bool show_remaining = realtime && time_width > 0 &&
@@ -4040,9 +4210,10 @@ static bool draw_window( Font_Ptr &font, const catacurses::window &w, const poin
             for( const world_panel_style::button &button : *panel_chrome ) {
                 if( button.y != j ) { continue; }
                 const int width = button.width * font->width - 2;
-                const int height = font->height - 2;
+                const int padding = button.padded ? font->height / 3 : 0;
+                const int height = font->height - 2 + 2 * padding;
                 if( width < 3 || height < 3 ) { continue; }
-                const point pos = offset + point( button.x * font->width + 1, j * font->height + 1 );
+                const point pos = offset + point( button.x * font->width + 1, j * font->height + 1 - padding );
                 if( button.row ) {
                     geometry->rect( renderer, pos, width, height,
                                     panel_color( world_panel_style::selected_row ) );
@@ -6075,7 +6246,7 @@ static void CheckMessages( bool defer_panel_present = false
         if( !weapon_mode::wheel_open && fp3d_multiplayer::chat::active() && ( fp3d_multiplayer::chat::typing() ||
                 ( realtime && !realtime_panel_open ) ||
                 fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::lobby ) &&
-            fp3d_multiplayer::chat::input( ev ) ) {
+            fp3d_multiplayer::chat::input( ev, chat_hit( ev ) ) ) {
             if( fp3d_multiplayer::chat::typing() ) {
                 StartTextInput();
             }
@@ -6267,6 +6438,11 @@ static void CheckMessages( bool defer_panel_present = false
                                              ( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() );
                 const auto bindings = camera_relative ?
                                       fp3d_input::context() : fp3d_input::modern_2d_context();
+                if( key == SDLK_X && !realtime_panel_open && fp3d_spell_mode::selected &&
+                    !( ev.key.mod & ( SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI ) ) ) {
+                    realtime->cancel_pressed = true;
+                    break;
+                }
                 const auto key_event_bound = sdl_keysym_to_keycode_evt( ev.key );
                 if( key != SDLK_ESCAPE && !text_field && !popup_open &&
                     !classic && bindings.input_to_action( key_event_bound ) == "FP3D_PANEL" ) {

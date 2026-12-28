@@ -184,18 +184,26 @@ class texture
                                  int variant, int frame, bool mirror ) const;
 #endif
         bool render_quad( const SDL_Renderer_Ptr &renderer,
-                          const std::array<SDL_FPoint, 4> &corners, float opacity = 1.f ) const {
+                          const std::array<SDL_FPoint, 4> &corners, float opacity = 1.f,
+                          bool guard_atlas = false ) const {
             if( !sdl_texture_ptr || srcrect.w == 0 || srcrect.h == 0 ) {
                 return true;
             }
             const float w = sdl_texture_ptr->w;
             const float h = sdl_texture_ptr->h;
             const SDL_FColor white{ 1.0f, 1.0f, 1.0f, opacity };
+            SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
+            const float inset = guard_atlas && SDL_GetTextureScaleMode( sdl_texture_ptr.get(), &mode ) &&
+                                mode == SDL_SCALEMODE_LINEAR ? 0.5f : 0.f;
+            const float left = ( srcrect.x + inset ) / w;
+            const float right = ( srcrect.x + srcrect.w - inset ) / w;
+            const float top = ( srcrect.y + inset ) / h;
+            const float bottom = ( srcrect.y + srcrect.h - inset ) / h;
             const SDL_Vertex vertices[] = {
-                { corners[0], white, { srcrect.x / w, srcrect.y / h } },
-                { corners[1], white, { ( srcrect.x + srcrect.w ) / w, srcrect.y / h } },
-                { corners[2], white, { ( srcrect.x + srcrect.w ) / w, ( srcrect.y + srcrect.h ) / h } },
-                { corners[3], white, { srcrect.x / w, ( srcrect.y + srcrect.h ) / h } }
+                { corners[0], white, { left, top } },
+                { corners[1], white, { right, top } },
+                { corners[2], white, { right, bottom } },
+                { corners[3], white, { left, bottom } }
             };
             constexpr int triangles[] = { 0, 1, 2, 0, 2, 3 };
             return SDL_RenderGeometry( renderer.get(), sdl_texture_ptr.get(), vertices, 4, triangles, 6 );

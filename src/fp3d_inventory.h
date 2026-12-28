@@ -150,6 +150,10 @@ bool is_realtime_native_use( const operation &request );
 inline constexpr char mend_from_inventory[] = "fp3d_mend_from_inventory";
 inline constexpr char eject_cell[] = "fp3d_eject_cell";
 inline constexpr char wash_selected[] = "fp3d_wash_selected";
+inline constexpr char purify_selected[] = "fp3d_purify_selected";
+int untreated_water( item_location vessel, const avatar &who, const map &here );
+bool purify( avatar &who, map &here, item_location tablets, item_location vessel,
+             std::string &feedback );
 bool removable_cell( const item_location &device, avatar &who, const map &here );
 bool remove_cell( item_location device, avatar &who, const map &here );
 bool wash_one( item_location target, avatar &who, const map &here );

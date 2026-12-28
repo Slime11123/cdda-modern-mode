@@ -1309,9 +1309,10 @@ class scene_post
                         // The native atlas contains unrelated 64px slots. Ground,
                         // roof and field UVs reach within half a texel of a slot
                         // edge; a mip-level filter can then sample its neighbour.
-                        // Keep level-zero linear minification and nearest
-                        // magnification, without changing pack-owned mipmaps.
-                        sampling[sampler.name].linear_minification = true;
+                        // Use the same point sampler as the native renderer.
+                        // Leave pack-owned images and colour targets alone.
+                        sampling[sampler.name].linear = false;
+                        sampling[sampler.name].linear_minification = false;
                         sampling[sampler.name].mipmapped = false;
                     } else if( sampler.type == "sampler2D" && image != stage_samplers.end() &&
                                image->second.compare( 0, 8, "colortex" ) == 0 ) {

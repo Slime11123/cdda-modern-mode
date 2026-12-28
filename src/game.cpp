@@ -549,6 +549,10 @@ void game::load_static_data()
 
 bool game::check_mod_data( const std::vector<mod_id> &opts )
 {
+    if( !assure_dir_exist( PATH_INFO::savedir() ) ) {
+        std::cerr << "Cannot create save directory for mod checks." << std::endl;
+        return false;
+    }
     dependency_tree &tree = world_generator->get_mod_manager().get_tree();
 
     // deduplicated list of mods to check
@@ -568,6 +572,10 @@ bool game::check_mod_data( const std::vector<mod_id> &opts )
         world_generator->init();
         const std::vector<mod_id> mods_empty;
         WORLD *test_world = world_generator->make_new_world( mods_empty );
+        if( !test_world ) {
+            std::cerr << "Cannot create a temporary world for mod checks." << std::endl;
+            return false;
+        }
         world_generator->set_active_world( test_world );
 
         // if no loadable mods then test core data only
@@ -590,6 +598,10 @@ bool game::check_mod_data( const std::vector<mod_id> &opts )
         world_generator->init();
         const std::vector<mod_id> mods_empty;
         WORLD *test_world = world_generator->make_new_world( mods_empty );
+        if( !test_world ) {
+            std::cerr << "Cannot create a temporary world for mod checks." << std::endl;
+            return false;
+        }
         world_generator->set_active_world( test_world );
 
         if( !e.is_valid() ) {
@@ -607,19 +619,24 @@ bool game::check_mod_data( const std::vector<mod_id> &opts )
 
         std::cout << "Checking mod " << mod.name() << " [" << mod.ident.str() << "]" << std::endl;
 
+        // Use the same two passes as world loading. Recursing into every
+        // mod_interactions folder would enable optional content for packs
+        // outside this dependency chain (e.g. Innawood in Magiclysm).
+        auto &packs = test_world->active_mod_order;
+        packs.clear();
+        std::set<mod_id> seen;
+        for( const auto &dep : tree.get_dependencies_of_X_as_strings( mod.ident ) ) {
+            if( seen.insert( dep ).second ) {
+                packs.push_back( dep );
+            }
+        }
+        packs.push_back( mod.ident );
+        bool loaded = false;
         try {
             load_core_data();
-
-            // Load any dependencies and de-duplicate them
-            std::vector<mod_id> dep_vector = tree.get_dependencies_of_X_as_strings( mod.ident );
-            std::set<mod_id> dep_set( dep_vector.begin(), dep_vector.end() );
-            for( const auto &dep : dep_set ) {
-                load_data_from_dir( dep->path, dep->ident.str() );
-            }
-
-            // Load mod itself
-            load_data_from_dir( mod.path, mod.ident.str() );
+            load_packs( _( "Loading files" ), packs );
             DynamicDataLoader::get_instance().finalize_loaded_data();
+            loaded = true;
         } catch( const std::exception &err ) {
             std::cerr << "Error loading data: " << err.what() << std::endl;
         }
@@ -629,6 +646,9 @@ bool game::check_mod_data( const std::vector<mod_id> &opts )
 
         MAPBUFFER.clear();
         overmap_buffer.clear();
+        if( !loaded ) {
+            return false;
+        }
     }
     return true;
 }
