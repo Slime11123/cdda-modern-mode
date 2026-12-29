@@ -16,6 +16,7 @@
 #include "butchery.h"
 #include "realtime_item_work.h"
 #include "realtime_sight.h"
+#include "realtime_aircraft_sight.h"
 #include "realtime_spell_cast.h"
 #include "realtime_spell_choice.h"
 #include "scoped_crafter.h"
@@ -33,6 +34,7 @@
 #include "realtime_messages.h"
 #include "tile_variation.h"
 #include "realtime_regions.h"
+#include "fp3d_debris_motion.h"
 #include <deque>
 #include "realtime_hearing.h"
 #include "fp3d_peer_inventory.h"
@@ -1287,6 +1289,7 @@ peer_storeys peer_map::capture_storeys( const avatar &viewer, const map &here ) 
         }
     }
     const map *sight = native ? &loaded : lens.get();
+    const auto cabin = sight ? realtime::aircraft_sight::project( *sight, viewer ) : nullptr;
     for( int distance = 0; distance <= peer_storey_radius; ++distance ) {
         for( int offset = 1; offset <= peer_storey_depth; ++offset ) {
             for( const int dz : { -offset, offset } ) {
@@ -1361,6 +1364,7 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     if( validate_peek( viewer, here ) ) {
         eye.emplace( viewer, *peek_window );
     }
+    const auto cabin = realtime::aircraft_sight::project( here, viewer );
     const bool full = force_full || !version || z != center.z();
     visible_map next;
     const bool goggles = viewer.get_vision_modes()[NV_GOGGLES];
@@ -1544,7 +1548,7 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
     const auto now = std::chrono::steady_clock::now();
     // The authoritative map polls at 200 ms. Cross-storey visuals have their
     // own bounded budget and never participate in movement or interaction.
-    const bool refresh_storeys = full || now >= next_storeys ||
+    const bool refresh_storeys = full || cabin || now >= next_storeys ||
                                  ( !storeys.empty() && ( viewer.is_blind() || viewer.is_dead_state() ) );
     auto vertical = refresh_storeys ? capture_storeys( viewer, here ) : storeys;
     const auto schedule_storeys = [&]() {
@@ -3809,6 +3813,80 @@ constexpr auto trace_window = std::chrono::milliseconds( 500 );
 
 } // namespace fp3d_multiplayer
 
+namespace fp3d_debris
+{
+thread_local queue local;
+static thread_local std::unordered_map<int, queue> pending;
+
+void reset()
+{
+    local.clear();
+    pending.clear();
+}
+
+static bool enabled( bool shake )
+{
+    return get_option<bool>( shake ? "FP3D_2D_DOOR_SHAKE" : "FP3D_2D_DEBRIS" );
+}
+
+shifts prepare( queue &events, clock::time_point now, float size, bool demo )
+{
+    shifts doors;
+    if( events.empty() ) {
+        return doors;
+    }
+    const bool chips = demo || enabled( false );
+    const bool shakes = demo || enabled( true );
+    for( auto it = events.begin(); it != events.end(); ) {
+        const float ms = std::chrono::duration<float, std::milli>( now - it->created ).count();
+        if( it->shake ? !shakes || ms >= 240 : !chips || ms >= duration.count() ) {
+            it = events.erase( it );
+            continue;
+        }
+        if( it->shake ) {
+            doors.push_back( { it->pos, it->tile, door_offset( ms, size ) } );
+        }
+        ++it;
+    }
+    return doors;
+}
+
+void broken( const map &here, const tripoint_bub_ms &p, const std::string &tile, bool shake )
+{
+    if( !g || ( &here != &get_map() && !realtime::is_guest_region( here ) ) ) {
+        return;
+    }
+    const bool demo = is_native_menu_demo_worker();
+    const bool host = demo || ( enabled( shake ) && !fp3d_compositor::view_3d() );
+    const auto &guests = realtime::online_guests();
+    if( !host && guests.empty() ) {
+        return;
+    }
+    const auto pos = here.get_abs( p );
+    const auto observes = [&]( const avatar &viewer ) {
+        if( viewer.is_dead_state() || viewer.is_blind() || pos.z() != viewer.posz() ) {
+            return false;
+        }
+        const map *view = realtime::active_view_map( viewer.pos_abs() );
+        if( !view ) {
+            view = &get_map();
+        }
+        return fp3d_multiplayer::visible( viewer, view->get_bub( pos ), *view );
+    };
+    burst fx{ pos, tile, 0, clock::now(), shake };
+    if( demo || ( host && observes( get_avatar() ) ) ) {
+        append( local, fx );
+    }
+    // The authoritative camera and preference never gate another viewer.
+    for( const auto &[id, viewer] : guests ) {
+        if( observes( *viewer ) ) {
+            fx.serial = ++fp3d_multiplayer::impact_serial;
+            append( pending[viewer->getID().get_value()], fx );
+        }
+    }
+}
+} // namespace fp3d_debris
+
 namespace fp3d_spell_fx
 {
 void reset()
@@ -4193,6 +4271,15 @@ creature_frame creature_frame::capture( const avatar &viewer, std::uint64_t tick
         }
     }
     std::reverse( frame.spell_effects.begin(), frame.spell_effects.end() );
+    if( auto found = fp3d_debris::pending.find( id ); found != fp3d_debris::pending.end() ) {
+        fp3d_debris::expire( found->second, now );
+        for( const auto &fx : found->second ) {
+            if( fx.pos.z() == frame.z && fx.created + trace_window > now &&
+                ( !defer_distant || fx.serial > defer_distant->last_impact ) ) {
+                frame.debris.push_back( fx );
+            }
+        }
+    }
     frame.last_impact = impact_serial;
     size_t bytes = 0;
     for( const Creature &who : g->all_creatures() ) {
@@ -4412,6 +4499,23 @@ std::string creature_frame::encode( const creature_frame &previous ) const
     if( delta ) {
         out.member( "base", previous.tick );
         // A snapshot establishes a new baseline and never replays old events.
+        if( !debris.empty() && debris.back().serial > previous.last_impact ) {
+            out.member( "debris" );
+            out.start_array();
+            for( const auto &fx : debris ) {
+                if( fx.serial > previous.last_impact ) {
+                    out.start_array();
+                    out.write( fx.pos.x() );
+                    out.write( fx.pos.y() );
+                    out.write( fx.tile );
+                    if( fx.shake ) {
+                        out.write( true );
+                    }
+                    out.end_array();
+                }
+            }
+            out.end_array();
+        }
         if( !spell_effects.empty() && spell_effects.back().serial > previous.last_impact ) {
             out.member( "spell_fx" );
             out.start_array();
@@ -4987,6 +5091,30 @@ bool peer_view::apply_creatures( const std::string &payload )
                                               maximum, static_cast<game_message_type>( kind ), part } );
             }
         }
+        std::vector<fp3d_debris::burst> fragments;
+        if( obj.has_member( "debris" ) ) {
+            if( !base || !obj.has_array( "debris" ) ) {
+                return false;
+            }
+            const auto events = obj.get_array( "debris" );
+            if( events.size() > fp3d_debris::limit ) {
+                return false;
+            }
+            for( const JsonArray row : events ) {
+                if( row.size() != 3 && row.size() != 4 ) {
+                    return false;
+                }
+                const bool shake = row.size() == 4 && row[3].get_bool();
+                const tripoint_abs_ms pos( row.get_int( 0 ), row.get_int( 1 ), level );
+                const std::string tile = row.get_string( 2 );
+                if( !valid_coordinate( pos.x() ) || !valid_coordinate( pos.y() ) ||
+                    tile.empty() || tile.size() > 256 ||
+                    ( !ter_str_id( tile ).is_valid() && !furn_str_id( tile ).is_valid() ) ) {
+                    return false;
+                }
+                fragments.push_back( { pos, tile, stamp, {}, shake } );
+            }
+        }
         std::vector<fp3d_spell_fx::effect> spells;
         if( obj.has_member( "spell_fx" ) ) {
             using namespace fp3d_spell_fx;
@@ -5166,6 +5294,7 @@ bool peer_view::apply_creatures( const std::string &payload )
         if( !base ) {
             projectiles.clear();
             spell_effects.clear();
+            debris.clear();
             captions.vSCT.clear();
         }
         for( const auto id : player_hits ) {
@@ -5185,6 +5314,12 @@ bool peer_view::apply_creatures( const std::string &payload )
                 add_caption( captions, hit, hit.position );
             }
             caption_clock.reveal_new( captions );
+        }
+        for( auto &fx : fragments ) {
+            if( fp3d_debris::enabled( fx.shake ) ) {
+                fx.created = now;
+                fp3d_debris::append( debris, fx );
+            }
         }
         for( auto &fx : spells ) {
             if( fp3d_spell_fx::enabled( fx.shape ) ) {
@@ -8878,7 +9013,12 @@ void peer_view::service_menu( const std::string &connection )
                     open_dashboard_menu( *this, point( center.x, center.y ), false );
                     return;
                 }
-                if( !work && ( status->result == fp3d_vehicle_popup_choice::control ||
+                if( !work && ( status->result == fp3d_vehicle_popup_choice::ascend ||
+                               status->result == fp3d_vehicle_popup_choice::descend ) ) {
+                    if( const auto row = dashboard.flight_row( status->result == fp3d_vehicle_popup_choice::ascend ) ) {
+                        send_dashboard( connection, *row );
+                    }
+                } else if( !work && ( status->result == fp3d_vehicle_popup_choice::control ||
                                status->result == fp3d_vehicle_popup_choice::stop_driving ) ) {
                     send_dashboard( connection, -1 );
                 }
@@ -10351,8 +10491,7 @@ void peer_view::draw( const std::string &connection )
         list->AddText( center, IM_COL32_WHITE, fp3d_ui::text( "Receiving world...", "正在接收世界…" ) );
         return;
     }
-    // Admission precedes the first map and pose. Only this first drawable
-    // world ends the guest's title session, never a later floor transition.
+    // Reconnect can bypass the normal world preparation path.
     if( is_main_menu_demo_active() ) {
         set_main_menu_demo_active( false );
     }
@@ -10524,6 +10663,12 @@ void peer_view::draw( const std::string &connection )
                 send_message( connection, fp3d_net::kind::interact,
                               R"({"stop_travel":true,"sequence":)" + std::to_string( ++action_sequence ) + "}" );
             }
+        } else if( dashboard.vehicle_id && !work && ( action == fp3d_hud::command::vehicle_ascend ||
+                   action == fp3d_hud::command::vehicle_descend ) ) {
+            dashboard_press.reset();
+            if( const auto row = dashboard.flight_row( action == fp3d_hud::command::vehicle_ascend ) ) {
+                send_dashboard( connection, *row );
+            }
         } else if( dashboard.vehicle_id && action == fp3d_hud::command::vehicle_control ) {
             dashboard_press.reset();
             if( dashboard_e == dashboard_interact_press::result::control ) {
@@ -10667,6 +10812,10 @@ void peer_view::draw( const std::string &connection )
         background();
     }
     std::optional<peer_pixels> pixels;
+    if( three_d || death_tick ) {
+        debris.clear();
+    }
+    const auto doors = fp3d_debris::prepare( debris, render_time, size );
     if( !three_d ) {
         static fp3d_pixel_effects::storm_clock storm;
         if( environment ) {
@@ -10710,7 +10859,13 @@ void peer_view::draw( const std::string &connection )
             const point pixel( std::lround( top.x ), std::lround( top.y ) );
             const auto seed = fp3d_pixel_effects::mix( uint32_t( pos.first ) * 73856093u ^
                               uint32_t( pos.second ) * 19349663u );
-            tilecontext->draw_peer_tile( *list, layers.first, top.x, top.y, size, false, light,
+            const auto door_x = [&]( const std::string &id ) {
+                if( doors.empty() || layers.remembered || !terrain.current_target( pos, terrain.version ) ) {
+                    return top.x;
+                }
+                return top.x + fp3d_debris::shift( doors, tripoint_abs_ms( pos.first, pos.second, terrain.z ), id );
+            };
+            tilecontext->draw_peer_tile( *list, layers.first, door_x( layers.first ), top.y, size, false, light,
                                          terrain.night_vision, nullptr, TILE_CATEGORY::TERRAIN, seed,
                                          layers.terrain_connections, layers.terrain_rotation );
             if( water && !layers.remembered ) {
@@ -10720,7 +10875,7 @@ void peer_view::draw( const std::string &connection )
                 pixels->add( layers, world, pixel );
             }
             if( !layers.second.empty() ) {
-                tilecontext->draw_peer_tile( *list, layers.second, top.x, top.y, size, false, light,
+                tilecontext->draw_peer_tile( *list, layers.second, door_x( layers.second ), top.y, size, false, light,
                                              terrain.night_vision, nullptr, TILE_CATEGORY::FURNITURE, seed,
                                              layers.furniture_connections, layers.furniture_rotation );
             }
@@ -11153,6 +11308,23 @@ void peer_view::draw( const std::string &connection )
     if( pixels ) {
         pixels->draw( *list );
     }
+    if( !debris.empty() ) {
+        for( const auto &fx : debris ) {
+            if( fx.shake ) {
+                continue;
+            }
+            const auto key = std::make_pair( fx.pos.x(), fx.pos.y() );
+            if( fx.pos.z() != terrain.z || !terrain.current_target( key, terrain.version ) ) {
+                continue;
+            }
+            const auto pt = screen( fx.pos.x() + .5, fx.pos.y() + .5 );
+            const auto light = terrain.cells.at( key ).light;
+            tilecontext->draw_debris( fx.tile, pt.x, pt.y, size,
+                std::chrono::duration<float, std::milli>( render_time - fx.created ).count(),
+                fp3d_debris::seed_for( fx.pos.x(), fx.pos.y(), fx.tile ),
+                light == lit_level::LOW || light == lit_level::DARK, list );
+        }
+    }
     if( death_tick ) {
         spell_effects.clear();
     } else if( !three_d && !spell_effects.empty() ) {
@@ -11320,7 +11492,14 @@ void peer_view::draw( const std::string &connection )
     if( keyboard_ready ) {
         const int stairs = static_cast<int>( standard_pressed( ACTION_MOVE_UP ) ) -
                            static_cast<int>( standard_pressed( ACTION_MOVE_DOWN ) );
-        if( stairs ) {
+        if( stairs && dashboard.controls ) {
+            if( !work ) {
+                if( const auto row = dashboard.flight_row( stairs > 0 ) ) {
+                    dashboard_press.reset();
+                    send_dashboard( connection, *row );
+                }
+            }
+        } else if( stairs ) {
             std::ostringstream request;
             JsonOut out( request );
             out.start_object();

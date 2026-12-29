@@ -29,4 +29,6 @@ bool region_in_use( const tripoint_abs_omt &quad );
 bool is_guest_region( const map &area );
 bool owns_submap( const map &area, const tripoint_abs_sm &pos );
 void refresh_region( map &area );
+// Temporary multi-level view of a remote vehicle, sharing the same submaps.
+std::shared_ptr<map> vehicle_column( map &area );
 }

@@ -876,6 +876,13 @@ void game::setup()
 #endif
     new_game = true;
 #if defined(TILES) && defined(ENABLE_FP3D)
+    // World creation, saved characters and guest preparation all enter here.
+    // Stop the producer before loading core data, including the first static
+    // popup, so the modal event pump cannot keep presenting the title scene.
+    if( !test_mode && !is_native_menu_demo_worker() &&
+        ( is_main_menu_demo_active() || native_menu_demo_status().worker_running ) ) {
+        set_main_menu_demo_active( false );
+    }
     fp3d_compositor::start_iris_world_loading();
 #endif
     {

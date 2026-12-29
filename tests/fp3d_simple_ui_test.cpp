@@ -49,6 +49,7 @@
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_peer_grid.h"
+#include "fp3d_debris_motion.h"
 #include "fp3d_peer_pixels.h"
 #include "fp3d_placement.h"
 #include "fp3d_hud_layout.h"
@@ -547,6 +548,171 @@ TEST_CASE( "modern_reload_wheel_requires_a_current_carried_choice", "[fp3d_reloa
         you.cancel_activity();
         server.handle( you, here, pick );
         CHECK_FALSE( you.activity );
+    }
+}
+
+TEST_CASE( "animated_monster_never_samples_the_adjacent_atlas_row", "[monster_atlas]" )
+{
+    // Match the 512x3776 UDP sheet. Row 992 rounds just below its integer
+    // boundary in normalized coordinates. Red belongs to neighbouring sprites.
+    // Opt into hidden GPU readback on machines with a hardware renderer.
+    const bool gpu = std::getenv( "CDDA_TEST_MONSTER_GPU" ) != nullptr;
+    if( gpu ) {
+        REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    }
+    on_out_of_scope video( [gpu] {
+        if( gpu ) {
+            SDL_QuitSubSystem( SDL_INIT_VIDEO );
+        }
+    } );
+    SDL_Window_Ptr window( gpu ? SDL_CreateWindow( "Monster texture QA", 128, 128, SDL_WINDOW_HIDDEN ) :
+                           nullptr );
+    REQUIRE( ( !gpu || window ) );
+    SDL_Surface_Ptr canvas( SDL_CreateSurface( 128, 128, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( canvas );
+    SDL_Renderer_Ptr renderer( gpu ? SDL_CreateRenderer( window.get(), "gpu" ) :
+                               SDL_CreateSoftwareRenderer( canvas.get() ) );
+    REQUIRE( renderer );
+    SDL_Surface_Ptr sheet( SDL_CreateSurface( 512, 3776, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( sheet );
+    const SDL_Rect crop{ 32, 992, 32, 32 };
+    const SDL_Rect hair{ crop.x, crop.y, crop.w, 1 };
+    REQUIRE( SDL_FillSurfaceRect( sheet.get(), nullptr, SDL_MapSurfaceRGB( sheet.get(), 255, 0, 0 ) ) );
+    REQUIRE( SDL_FillSurfaceRect( sheet.get(), &crop, SDL_MapSurfaceRGB( sheet.get(), 0, 255, 0 ) ) );
+    REQUIRE( SDL_FillSurfaceRect( sheet.get(), &hair, SDL_MapSurfaceRGB( sheet.get(), 0, 0, 255 ) ) );
+    std::shared_ptr<SDL_Texture> atlas( SDL_CreateTextureFromSurface( renderer.get(), sheet.get() ),
+                                      SDL_DestroyTexture );
+    REQUIRE( atlas );
+    texture sprite( atlas, crop );
+    for( auto mode : { SDL_SCALEMODE_NEAREST, SDL_SCALEMODE_LINEAR } ) {
+        REQUIRE( SDL_SetTextureScaleMode( atlas.get(), mode ) );
+        for( bool flip : { false, true } ) {
+            for( int frame = 0; frame < 16; ++frame ) {
+                REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 0, 0, 0, 255 ) );
+                REQUIRE( SDL_RenderClear( renderer.get() ) );
+                REQUIRE( sprite.render_zombie_walk( renderer, { 20.5f, 21.5f, 83, 83 }, 1, frame, flip ) );
+                REQUIRE( SDL_FlushRenderer( renderer.get() ) );
+                if( gpu ) {
+                    SDL_Surface_Ptr snapshot( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+                    REQUIRE( snapshot );
+                    canvas.reset( SDL_ConvertSurface( snapshot.get(), SDL_PIXELFORMAT_RGBA32 ) );
+                    REQUIRE( canvas );
+                }
+                int foreign = 0;
+                int top = 0;
+                for( int y = 0; y < canvas->h; ++y ) {
+                    const auto *line = static_cast<const Uint8 *>( canvas->pixels ) + canvas->pitch * y;
+                    for( int x = 0; x < canvas->w; ++x ) {
+                        foreign += line[4 * x] != 0;
+                        top += line[4 * x + 2] > 100;
+                    }
+                }
+                CAPTURE( mode, flip, frame );
+                REQUIRE( foreign == 0 );
+                REQUIRE( top >= 64 );
+            }
+        }
+    }
+}
+
+TEST_CASE( "debris_draws_texture_chips_in_sdl_and_peer_view", "[.][debris_tiles]" )
+{
+    using namespace fp3d_multiplayer;
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 256, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const std::string pack = GENERATE( std::string( "UNDEAD_PEOPLE_BASE" ),
+                             std::string( "UltimateCataclysm" ), std::string( "Chibi_Ultica" ),
+                             std::string( "Alternative Ultica" ) );
+    CAPTURE( pack );
+    const bool external = pack == "UNDEAD_PEOPLE_BASE";
+    if( external && !udp ) {
+        return;
+    }
+    const std::string folder = pack == "Chibi_Ultica" ? "ChibiUltica" :
+                               pack == "Alternative Ultica" ? "Altica" : pack;
+    TILESETS.insert_or_assign( pack, external ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / folder );
+    tilecontext->load_tileset( pack, false, false, false );
+    REQUIRE( tilecontext->is_valid() );
+    tilecontext->set_draw_scale( 16 );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 512, 256 );
+    for( bool peer : { false, true } ) {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        auto &list = *ImGui::GetBackgroundDrawList();
+        REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 24, 24, 24, 255 ) );
+        REQUIRE( SDL_RenderClear( renderer.get() ) );
+        const int start = list.VtxBuffer.Size;
+        tilecontext->draw_debris( "t_wall", 80, 120, 48, 725, 1, false, &list );
+        CHECK( list.VtxBuffer.Size == start );
+        tilecontext->draw_debris( "t_wall", 80, 120, 48, 140, 1, false, peer ? &list : nullptr );
+        tilecontext->draw_debris( "f_bookcase", 244, 120, 48, 190, 2, false, peer ? &list : nullptr );
+        tilecontext->draw_debris( "t_window", 420, 120, 48, 110, 3, false, peer ? &list : nullptr );
+        if( peer ) {
+            REQUIRE( list.VtxBuffer.Size > start + 100 );
+        }
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_FlushRenderer( renderer.get() );
+        for( int col = 0; col < 3; ++col ) {
+            int visible = 0;
+            for( int y = 0; y < 256; ++y ) {
+                const auto *line = static_cast<const Uint8 *>( surface->pixels ) + surface->pitch * y;
+                for( int x = col * 170; x < ( col + 1 ) * 170; ++x ) {
+                    visible += line[4 * x] != 24;
+                }
+            }
+            CHECK( visible > 20 );
+        }
+    }
+    if( const char *folder = std::getenv( "CDDA_DEBRIS_PREVIEW" ) ) {
+        for( int i = -13; i < 30; ++i ) {
+            ImGui_ImplSDLRenderer3_NewFrame();
+            ImGui::NewFrame();
+            auto &list = *ImGui::GetBackgroundDrawList();
+            REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 32, 32, 32, 255 ) );
+            REQUIRE( SDL_RenderClear( renderer.get() ) );
+            for( int y = -1; y < 6; ++y ) {
+                for( int x = -1; x < 11; ++x ) {
+                    tilecontext->draw_peer_tile( list, "t_floor", 40 + 48 * x, 8 + 48 * y,
+                                                 48, false, lit_level::LIT, false );
+                }
+            }
+            const std::string ids[] = { "t_wall", "f_bookcase", "t_window" };
+            for( int j = 0; j < 3; ++j ) {
+                const float x = 88 + j * 168;
+                if( i < -1 ) {
+                    const float dx = fp3d_debris::door_offset( ( i + 13 ) * 20, 48.f );
+                    tilecontext->draw_peer_tile( list, "t_door_c", x - 24 + dx, 104, 48, false, lit_level::LIT,
+                                                 false, nullptr, TILE_CATEGORY::TERRAIN, 0, 10 );
+                } else if( i < 0 ) {
+                    tilecontext->draw_peer_tile( list, ids[j], x - 24, 104, 48, false, lit_level::LIT,
+                                                 false, nullptr, j == 1 ? TILE_CATEGORY::FURNITURE :
+                                                 TILE_CATEGORY::TERRAIN, 0, 10 );
+                } else {
+                    tilecontext->draw_debris( ids[j], x, 128, 48, i * 25, j + 1, false, &list );
+                }
+            }
+            ImGui::Render();
+            ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+            SDL_FlushRenderer( renderer.get() );
+            const auto file = std::string( folder ) + "/" + pack + std::to_string( i + 1 ) + ".bmp";
+            REQUIRE( SDL_SaveBMP( surface.get(), file.c_str() ) );
+        }
     }
 }
 

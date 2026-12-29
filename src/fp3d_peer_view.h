@@ -8,6 +8,7 @@
 #include "realtime_evolution.h"
 #include "fp3d_spell_preview.h"
 #include "fp3d_spell_fx.h"
+#include "fp3d_debris.h"
 #include "reach_feedback.h"
 #include "modern_2d_camera.h"
 #include "type_id.h"
@@ -373,6 +374,7 @@ struct creature_frame {
     std::vector<combat_caption> captions;
     std::vector<projectile_visual> projectiles;
     std::vector<fp3d_spell_fx::effect> spell_effects;
+    std::vector<fp3d_debris::burst> debris;
     std::uint64_t last_impact = 0;
     std::vector<creature_impact> impacts;
     std::uint64_t tick = 0;
@@ -467,6 +469,7 @@ struct peer_view {
     std::vector<caption_line> caption_lines;
     std::deque<projectile_visual> projectiles;
     mutable fp3d_spell_fx::queue spell_effects;
+    mutable fp3d_debris::queue debris;
     std::optional<float> attack_progress;
     std::optional<std::pair<int, int>> attack_anchor;
     float attack_scale = 0;

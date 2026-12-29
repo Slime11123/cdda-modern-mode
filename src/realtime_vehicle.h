@@ -142,6 +142,8 @@ bool interact_with_vehicle_controls( avatar &you, map &here, const tripoint_abs_
 enum class cruise_change { increase, decrease, cancel };
 bool change_cruise( const avatar &you, map &here, vehicle &veh, cruise_change change );
 void cancel_cruise( vehicle &veh );
+// Horizontal motion stays continuous. Altitude changes use native map layers.
+bool change_altitude( avatar &you, map &here, vehicle &veh, int dz );
 bool program_autopilot( avatar &you, map &here, vehicle &veh, bool patrol );
 // Bind a native ignition activity to its station and enabled engines. The
 // station can be a panel, a driver's seat or an onboard autopilot controller.

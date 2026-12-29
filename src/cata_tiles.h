@@ -555,6 +555,8 @@ class cata_tiles
                              TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0,
                              int connections = -1, int rotation_override = -1, int walk_frame = -1,
                              const std::string &evolving_from = {}, const fp3d_evolution::layer *growth = nullptr ) const;
+        void draw_debris( const std::string &tile, float x, float y, float size, float ms,
+                          unsigned seed, bool dim, ImDrawList *list = nullptr ) const;
         void draw_peer_water( ImDrawList &list, const std::string &id, point_abs_ms world,
                               point screen, int size, lit_level light, bool night_vision ) const;
         std::vector<std::string> peer_layers( const Character &who );

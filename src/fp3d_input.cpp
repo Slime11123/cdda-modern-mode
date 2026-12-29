@@ -2191,7 +2191,8 @@ class mode_settings : public cataimgui::window
             fp3d_simple_ui::accent_text( fp3d_ui::text( "2D Pixel Effects", "2D 像素效果" ) );
             bool changed = false;
             for( const char *id : { "FP3D_2D_WEATHER", "FP3D_2D_LIGHTNING",
-                                    "FP3D_2D_WATER", "FP3D_2D_LIGHTING", "FP3D_2D_TIME_TINT" } ) {
+                                    "FP3D_2D_WATER", "FP3D_2D_LIGHTING", "FP3D_2D_TIME_TINT",
+                                    "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE" } ) {
                 const auto &opt = get_options().get_option( id );
                 changed |= draw_option_checkbox( opt.getMenuText().c_str(), id );
                 ImGui::TextWrapped( "%s", opt.getTooltip().c_str() );

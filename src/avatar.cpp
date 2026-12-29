@@ -69,6 +69,7 @@
 #include "recipe.h"
 #include "ret_val.h"
 #include "rng.h"
+#include "scoped_rng.h"
 #include "skill.h"
 #include "stomach.h"
 #include "string_formatter.h"
@@ -1322,6 +1323,10 @@ void avatar::rebuild_aim_cache() const
         base_angle = base_angle + 2 * pi;
     }
 
+    // Merely refreshing visibility must not advance the simulation RNG.
+    // An empty-handed viewer may still have a last target, and creating
+    // the placeholder item for that case consumes random numbers.
+    const scoped_rng_restore preserve_rng;
     // todo: this is not the correct weapon when aiming with fake items
     item *weapon = get_wielded_item() ? &*get_wielded_item() : &null_item_reference();
     // calc steadiness with player recoil (like they are taking a regular shot not careful etc.

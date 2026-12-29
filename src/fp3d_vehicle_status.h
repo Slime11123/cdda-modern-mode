@@ -8,7 +8,7 @@
 #include "fp3d_simple_ui.h"
 #include "fp3d_ui_language.h"
 
-enum class fp3d_vehicle_popup_choice { close, control, stop_driving, devices };
+enum class fp3d_vehicle_popup_choice { close, control, stop_driving, devices, ascend, descend };
 
 // Draw the same live vehicle information as the persistent HUD. The existing
 // modal input context suspends the reticle and regular HUD until this closes.
@@ -51,6 +51,21 @@ class fp3d_vehicle_status_window : public cataimgui::window
             if( ImGui::Button( fp3d_ui::text( "Devices", "设备" ), ImVec2( half, 0 ) ) ) {
                 result = fp3d_vehicle_popup_choice::devices;
                 is_open = false;
+            }
+            if( info.flight_ready ) {
+                ImGui::BeginDisabled( !can_control );
+                if( ImGui::Button( info.flight_label( true ).c_str(), ImVec2( half, 0 ) ) ) {
+                    result = fp3d_vehicle_popup_choice::ascend;
+                    is_open = false;
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled( !info.airborne );
+                if( ImGui::Button( info.flight_label( false ).c_str(), ImVec2( half, 0 ) ) ) {
+                    result = fp3d_vehicle_popup_choice::descend;
+                    is_open = false;
+                }
+                ImGui::EndDisabled();
+                ImGui::EndDisabled();
             }
             if( ImGui::Button( fp3d_ui::text( "Close", "关闭" ), ImVec2( -1, 0 ) ) ) {
                 is_open = false;

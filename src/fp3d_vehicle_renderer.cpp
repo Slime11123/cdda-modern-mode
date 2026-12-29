@@ -182,6 +182,8 @@ panel_pose panel_at( const vehicle_view &v, const part_view &p )
 // occupy the SAME mount cell. Combine them into one coherent body footprint;
 // only visible, actually installed parts contribute. Bikes and custom open
 // frames keep their mechanical presentation instead of gaining phantom walls.
+using color3 = std::array<float, 3>;
+
 struct shell_cell {
     bool frame = false;
     bool broken_frame = false;
@@ -199,15 +201,20 @@ struct shell_cell {
     bool broken_roof = false;
     const part_view *body_art = nullptr;
     const part_view *door_art = nullptr;
+    const part_view *window_art = nullptr;
     const part_view *roof_art = nullptr;
     const part_view *armor_art = nullptr;
+    bool steel_plate = false;
 };
+
+
 
 struct shell_profile {
     using key = std::pair<int, int>;
     std::map<key, shell_cell> cells;
     bool enclosed = false;
     bool pedal_cycle = false;
+    bool railway = false;
     // CDDA 0.I's Electric Tandem Cabin Motorcycle inherits a three-wide
     // Supercompact Tandem Car body, but its TWO motorbike wheels share the
     // same centerline. Do not treat its rear wheel as a side car wheel.
@@ -235,6 +242,7 @@ shell_profile build_shell( const vehicle_view &v )
             profile.pedal_cycle = true;
         }
         if( part.kind == role::wheel ) {
+            profile.railway |= part.id.find( "rail_wheel" ) == 0;
             // Native centreline bicycle/motorbike wheels must not be
             // reinterpreted as left/right wheels of a four-wheeled sedan.
             profile.cells[{part.mount_x,part.mount_y}].wheel = true;
@@ -283,6 +291,7 @@ shell_profile build_shell( const vehicle_view &v )
                 break;
             case role::window:
                 cell.window = true;
+                cell.window_art = &part;
                 cell.window_broken = part.broken;
                 ++windows;
                 ++edge_count;
@@ -296,6 +305,8 @@ shell_profile build_shell( const vehicle_view &v )
             case role::armor:
                 if( part.id == "plating_military" ) {
                     cell.armor_art = &part;
+                } else if( part.id == "plating_steel" && !part.broken ) {
+                    cell.steel_plate = true;
                 }
                 break;
             default:
@@ -345,6 +356,21 @@ shell_profile build_shell( const vehicle_view &v )
         profile.paint = *fp3d_materials::vehicle_body_color(
                             fp3d_materials::vehicle_key( *paint_source ) );
     }
+    // A missing atlas swatch should not turn every line of vehicles into
+    // the same gray primer. Base fallback liveries on installed equipment.
+    if( profile.railway ) {
+        const bool powered = std::any_of( v.parts.begin(), v.parts.end(), []( const part_view &p ) {
+            return p.kind == role::engine;
+        } );
+        profile.paint = powered ? color3{ .21f, .33f, .41f } : color3{ .63f, .67f, .69f };
+    } else if( !paint_source && total_wheels > 0 ) {
+        const bool armored = std::any_of( v.parts.begin(), v.parts.end(), []( const part_view &p ) {
+            return p.id == "plating_military";
+        } );
+        profile.paint = armored ? color3{ .29f, .34f, .25f } :
+                        roof_count >= 12 ? color3{ .57f, .63f, .64f } :
+                        total_wheels > 4 ? color3{ .46f, .285f, .205f } : color3{ .255f, .405f, .52f };
+    }
     // A car with a torn-off roof is still a car: the former >=2 roof
     // rule silently dropped wrecks back to the bare scaffolding renderer.
     // A bike or pushcart has neither a substantial perimeter nor a
@@ -387,7 +413,6 @@ struct point3 {
     float y = 0;
     float z = 0;
 };
-using color3 = std::array<float, 3>;
 
 struct visual_pose_delta {
     float x = 0.f;
@@ -781,7 +806,8 @@ float rotor_radius( const part_view &part )
 
 bool aircraft_part( const part_view &part )
 {
-    return rotor_radius( part ) > 0.f || part.id.find( "engine_turbine_" ) == 0;
+    return rotor_radius( part ) > 0.f || part.id.find( "engine_turbine_" ) == 0 ||
+           part.id == "black_box";
 }
 
 struct silhouette {
@@ -793,7 +819,7 @@ struct silhouette {
     int roof_x_min = 0, roof_x_max = 0;
     float left = 0, right = 0;
     float roof_left = 0, roof_right = 0;
-    bool front_glass = false;
+    std::optional<int> front_glass_row;
     std::optional<int> rear_glass_row;
     float roof_rise = 0.f;
     bool heavy_truck = false;
@@ -1023,14 +1049,20 @@ silhouette build_silhouette( const vehicle_view &v, const shell_profile &profile
         result.body_type = silhouette::shape::van;
     }
     for( const part_view &part : v.parts ) {
+        // Damaged glass still defines the shape of the surrounding sheet
+        // metal. Only intact, closed panes are emitted by end_glass().
+        if( part.kind == role::window && result.rows.count( result.roof_x_max ) &&
+            result.rows.count( part.mount_x ) && part.id.find( "windshield" ) != std::string::npos ) {
+            // A cab-over vehicle can mount its upright windscreen directly
+            // under the last roof row. A sloped screen one row ahead wins.
+            if( part.mount_x == result.roof_x_max + 1 ||
+                ( part.mount_x == result.roof_x_max && !result.front_glass_row &&
+                  part.variant == "horizontal_front" ) ) {
+                result.front_glass_row = part.mount_x;
+            }
+        }
         if( part.broken || part.open ) {
             continue;
-        }
-        if( part.kind == role::window && result.rows.count( result.roof_x_max ) &&
-            result.rows.count( part.mount_x ) &&
-            part.id.find( "windshield" ) != std::string::npos &&
-            part.mount_x == result.roof_x_max + 1 ) {
-            result.front_glass = true;
         }
         if( ( part.kind == role::window || ( part.kind == role::door && part.glazed_door ) ) &&
             result.rows.count( part.mount_x ) && result.rows.count( result.roof_x_min ) ) {
@@ -1131,7 +1163,16 @@ std::pair<int, int> cabin_roof_columns( const silhouette &shape, int x )
 bool cabin_roof_supports( const shell_profile &profile, const silhouette &shape, int x, int z )
 {
     if( shape.roof_rise <= 0.f ) {
-        return roof_supports( profile, x, z );
+        // A wider rear roof must not detach the pillars of a narrower cab.
+        const auto row = shape.native_roof_rows.find( x );
+        if( row == shape.native_roof_rows.end() ) {
+            return false;
+        }
+        const auto [lo, hi] = row->second;
+        const int column = std::clamp( z, lo, hi );
+        const auto it = profile.cells.find( {x, column} );
+        return std::abs( column - z ) <= 1 && it != profile.cells.end() &&
+               it->second.roof && !it->second.broken_roof;
     }
     if( !shape.rows.count( x ) ) {
         return false;
@@ -1156,7 +1197,7 @@ bool has_visual_side_glass( const shell_profile &profile,
     if( shape.roof_rise > 0.f ) {
         // Compact vans reuse the car halfboard art for glazed waist panels.
         // A full board and an explicitly opaque door keep their solid skins.
-        return shape.z_max - shape.z_min == 3 && shape.front_glass && it->second.halfboard &&
+        return shape.z_max - shape.z_min == 3 && shape.front_glass_row && it->second.halfboard &&
                !it->second.door && x >= shape.roof_x_min && x <= shape.roof_x_max;
     }
     // In original 0.I compact car JSON the door and halfboard do NOT have
@@ -1164,7 +1205,7 @@ bool has_visual_side_glass( const shell_profile &profile,
     // For a real sealed cabin with an intact forward windshield, infer
     // translucent visual-only glazing. It has zero simulation/collision
     // effect and never replaces an explicitly broken native window.
-    return shape.front_glass && x >= shape.roof_x_min &&
+    return shape.front_glass_row && x >= shape.roof_x_min &&
            x <= shape.roof_x_max && ( it->second.door || it->second.halfboard );
 }
 
@@ -1196,7 +1237,9 @@ std::optional<glass_quad> end_glass_geometry( const vehicle_view &v, const shell
 {
     const int roof_row = front ? shape.roof_x_max : shape.roof_x_min;
     const auto [lo, hi] = shape.rows.at( row );
-    if( column < lo || column > hi || !cabin_roof_supports( profile, shape, roof_row, column ) ) {
+    const bool cab_over = front && row == roof_row;
+    if( column < lo || column > hi ||
+        ( !cab_over && !cabin_roof_supports( profile, shape, roof_row, column ) ) ) {
         return std::nullopt;
     }
     const float left = native_side_at_row( v, shape, row, false );
@@ -1228,7 +1271,7 @@ std::optional<glass_quad> end_glass( const vehicle_view &v, const shell_profile 
     if( part.open || part.broken || native_door_open( profile, part.mount_x, part.mount_y ) ) {
         return std::nullopt;
     }
-    const bool front = shape.front_glass && part.mount_x == shape.roof_x_max + 1 &&
+    const bool front = shape.front_glass_row == part.mount_x &&
                        part.kind == role::window && part.id.find( "windshield" ) != std::string::npos;
     const bool rear = shape.rear_glass_row == part.mount_x &&
                       ( part.kind == role::window || ( part.kind == role::door && part.glazed_door ) );
@@ -1353,6 +1396,9 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         return p.kind == role::wheel && p.id.find( "rail_wheel" ) != 0 &&
                p.id != "wheel_wood" && p.id != "wheel_wood_b";
     } );
+    const bool closed_tail = road_body && shape.roof_rise == 0.f &&
+                             shape.body_type != silhouette::shape::pickup &&
+                             shape.rear_glass_row.has_value();
     const bool road_engine = road_body && std::any_of( v.parts.begin(), v.parts.end(),
     []( const part_view &p ) {
         return p.kind == role::engine && !p.broken;
@@ -1367,25 +1413,7 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         const float mid = ( z_left + z_right ) * .5f;
         // Adjacent 1-tile chassis rows overlap by 0.02 units to avoid
         // z-fighting/gaps after perspective projection and rotation.
-        if( shape.aircraft ) {
-            // The aircraft belly is a tapered surface rather than exposed
-            // automotive rails. Preserve the actual intact frame footprint.
-            const float l = mid + ( z_left - mid ) * .72f;
-            const float r = mid + ( z_right - mid ) * .72f;
-            box( x, mid, 1.0f, r - l, .12f, .35f, paint );
-            quad( {x - .5f, .12f, l}, {x - .5f, .35f, z_left},
-                  {x + .5f, .35f, z_left}, {x + .5f, .12f, l}, paint );
-            quad( {x + .5f, .12f, r}, {x + .5f, .35f, z_right},
-                  {x - .5f, .35f, z_right}, {x - .5f, .12f, r}, paint );
-            const bool tail = ix < shape.roof_x_min && span.second - span.first <= 2;
-            if( tail ) {
-                // Tail beam is supported only by a surviving frame row.
-                box( x, mid, 1.0f, std::max( .34f, (r - l) * .72f ), .36f, .78f, paint );
-                continue;
-            }
-        } else {
-            box( x, mid, 1.02f, z_right - z_left, .28f, .35f, dark );
-        }
+        box( x, mid, 1.02f, z_right - z_left, .28f, .35f, dark );
         // Side skins are clipped at each real native side segment, leaving
         // openings where an actually present door is opened or a wheel well
         // exists. They never form a platform across empty mount rows.
@@ -1453,15 +1481,10 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
                 box( x, skin_z - ( side == 0 ? -.24f : .24f ), .99f, .055f, .33f, .73f,
                      { .19f, .20f, .21f } );
             } else if( halfboard ) {
-                // V11: the tandem bike inherits a three-wide CAR body,
-                // but its rear halfboards were incorrectly drawn only
-                // to .59. This opened a large hole from the lower side
-                // body up to the .852 cabin-glass seal, exposing the
-                // rear centreline tire IN the passenger compartment.
-                // Extend only this native narrow-bike FAIRING to the
-                // .82 window waist. Never refill the upper side window.
-                const float top = forebody ? .85f : ( profile.centerline_motorcycle_cabin || shape.roof_rise > 0.f ) ?
-                                  belt : halfboard_top;
+                // Continue the waist below the glass, but keep open cargo beds low.
+                const bool waist = closed_tail || profile.centerline_motorcycle_cabin ||
+                                   shape.roof_rise > 0.f || has_visual_side_glass( profile, shape, ix, native_z );
+                const float top = forebody ? .85f : waist ? belt : halfboard_top;
                 box( x, skin_z, 1.005f, .072f, .31f, top, panel_paint );
                 box( x, skin_z, 1.005f, .074f,
                         top - .045f, top, panel_edges );
@@ -1508,6 +1531,18 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
             }
             // Fine trim follows a real surviving skin segment; no trim
             // bridges a missing panel, open door or empty wheel aperture.
+            if( road_body && native_frame && !weak_skin && !wheel_at( profile, ix, native_z ) &&
+                ( body || ( cell != profile.cells.end() && cell->second.window ) ) ) {
+                const float sign = side ? 1.f : -1.f;
+                // Fold the lower rocker back into the floor. Keep the dark
+                // insert below the moving door and clear of the tire.
+                const float outer = skin_z + sign * .048f;
+                const float inner = skin_z - sign * .045f;
+                const float a = x - sign * .50f, b = x + sign * .50f;
+                quad( {a, .265f, inner}, {b, .265f, inner}, {b, .35f, outer}, {a, .35f, outer},
+                      panel_edges );
+                box( x, outer, 1.f, .045f, .35f, .382f, panel_edges );
+            }
             if( road_body && body && panel && !panel->broken && !weak_skin && !panel->open &&
                 panel_wear( panel ) <= .28f ) {
                 const float z = skin_z + ( side == 0 ? -.047f : .047f );
@@ -1653,19 +1688,24 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         const float x = ix - v.pivot_x;
         const float z = iz - v.pivot_y;
         const bool nose = ix > shape.roof_x_max;
-        const bool end = ix == ( nose ? shape.x_max : shape.x_min );
+        // A cutting wheel is a tool mount, not a continuation of the bonnet.
+        const bool tool_ahead = nose && ix + 1 == shape.x_max &&
+                                std::any_of( v.parts.begin(), v.parts.end(), [&]( const part_view &p ) {
+            return p.mount_x == ix + 1 && p.id == "rockwheel";
+        } );
+        const bool end = ix == ( nose ? shape.x_max : shape.x_min ) || tool_ahead;
         const auto height = [&]( float edge ) {
             if( nose ) {
-                const float start = shape.roof_x_max + ( shape.front_glass ? 1.50f : .50f ) - v.pivot_x;
+                const float start = shape.front_glass_row.value_or( shape.roof_x_max ) + .50f - v.pivot_x;
                 const float fraction = std::clamp( ( edge - start ) /
                                                    std::max( .5f, front - start ), 0.f, 1.f );
-                return ( shape.front_glass ? 1.02f : .90f ) - .17f * fraction;
+                return ( shape.front_glass_row ? 1.02f : .90f ) - .17f * fraction;
             }
             const float length = std::max( 1.f, shape.roof_x_min - v.pivot_x - .50f - rear );
             return .81f + .14f * std::clamp( ( edge - rear ) / length, 0.f, 1.f );
         };
         const color3 coating = worn_coating( part_paint( panel, paint ), panel );
-        if( !cell.halfboard || nose ) {
+        if( !cell.halfboard || nose || closed_tail ) {
             const std::array<point3, 4> corners{{
                 {x - .50f, height( x - .50f ), z - .50f},
                 {x - .50f, height( x - .50f ), z + .50f},
@@ -1683,7 +1723,7 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
             }
         }
         const auto &[lo, hi] = shape.rows.at( ix );
-        if( nose ) {
+        if( nose || closed_tail ) {
             // Wrap the deck skin down to the mounted side panel at either
             // edge. Interior hood tiles need only their horizontal skin.
             for( const bool right : { false, true } ) {
@@ -1697,7 +1737,8 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
                 quad( {a, belt, side_z}, {b, belt, side_z},
                       {b, height( b ), outer_z}, {a, height( a ), outer_z}, coating );
             }
-        } else if( end && cell.halfboard && panel->kind == role::body && ( iz == lo || iz == hi ) &&
+        }
+        if( !nose && end && cell.halfboard && panel->kind == role::body && ( iz == lo || iz == hi ) &&
                    hi - lo >= 2 && shape.body_type == silhouette::shape::wagon && shape.roof_rise <= 0.f &&
                    ix + 1 == shape.roof_x_min && shape.rows.count( ix + 1 ) ) {
             const bool right = iz == hi;
@@ -1732,9 +1773,9 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
             }
         }
         if( end ) {
-            const float cap = nose ? front : rear;
-            box( cap, z, .12f, .96f, .35f, height( cap ), coating );
-            box( cap + ( nose ? .035f : -.035f ), z, .10f, .96f, .32f, .47f, dark );
+            const float cap = nose ? x + .49f : rear;
+            box( cap, z, .12f, 1.f, .35f, height( cap ), coating );
+            box( cap + ( nose ? .035f : -.035f ), z, .10f, 1.f, .32f, .47f, dark );
             if( road_body ) {
                 // These are cosmetic features on the installed end panel,
                 // not additional native vehicle parts or collision surfaces.
@@ -1766,6 +1807,31 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         }
     }
 
+    // Short noses carry the windshield directly on the last frame row.
+    // Close the space below it one fitted mount at a time, including the
+    // steel corner plates of locomotive cabs. Never cover an open hatch.
+    if( shape.front_glass_row == shape.x_max &&
+        shape.rows.count( shape.x_max ) ) {
+        const auto &span = shape.rows.at( shape.x_max );
+        for( int z = span.first; z <= span.second; ++z ) {
+            const auto &c = profile.cells.at( {shape.x_max, z} );
+            if( !c.frame || c.broken_frame || c.door || c.body_broken ||
+                ( !c.window && !( shape.rail_cabin && c.steel_plate ) ) ) {
+                continue;
+            }
+            const float zz = z - v.pivot_y;
+            const float height = c.window ? .83f : 1.02f;
+            box( front - .035f, zz, .105f, 1.f, .32f, height, paint );
+            box( front + .030f, zz, .073f, 1.f, .335f, .455f, dark );
+            if( z != span.first && z != span.second && road_engine ) {
+                box( front + .029f, zz, .028f, .93f, .52f, .70f, dark );
+                for( const float y : { .55f, .61f, .67f } ) {
+                    box( front + .049f, zz, .020f, .91f, y, y + .012f, edges );
+                }
+            }
+        }
+    }
+
     // Native lights are embedded into the bumper. Do not additionally
     // draw every headlight as a full independent beige crate.
     for( const part_view &part : v.parts ) {
@@ -1786,7 +1852,15 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         // Two-wheel cabin has real paired headlights, but each should
         // resemble a flush lamp, not a 0.32-wide beige cardboard crate.
         const bool bike_cabin = profile.centerline_motorcycle_cabin;
-        lamp( part, tail ? rear - .060f : front + .060f, z, .075f,
+        const float cap = tail ? rear : front;
+        const float sign = tail ? -1.f : 1.f;
+        box( cap + sign * .060f, z, .070f, bike_cabin ? .29f : .42f,
+             .575f, bike_cabin ? .755f : .805f, dark );
+        if( !part.broken && !bike_cabin ) {
+            box( cap + sign * .097f, z + ( z < ( lamp_left + lamp_right ) * .5f ? -.18f : .18f ),
+                 .014f, .055f, .61f, .76f, { .92f, .46f, .085f } );
+        }
+        lamp( part, cap + sign * .088f, z, .037f,
               bike_cabin ? .23f : .32f, bike_cabin ? .60f : .62f, bike_cabin ? .73f : .78f );
     }
 
@@ -1801,43 +1875,30 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
         color3 paint;
     };
     std::map<int, std::vector<roof_tile_span>> roof_columns;
-    int roof_native_min_z = 0;
-    int roof_native_max_z = 0;
-    bool first_roof_column = true;
     for( const auto &[mount, cell] : profile.cells ) {
         if( !cell.roof || cell.broken_roof || !shape.rows.count( mount.first ) ) {
             continue;
         }
         roof_columns[mount.second].push_back( { mount.first, part_paint( cell.roof_art, paint ) } );
-        if( first_roof_column ) {
-            roof_native_min_z = roof_native_max_z = mount.second;
-            first_roof_column = false;
-        } else {
-            roof_native_min_z = std::min( roof_native_min_z, mount.second );
-            roof_native_max_z = std::max( roof_native_max_z, mount.second );
-        }
     }
     roof_mask( true );
-    for( const auto &[native_z, xs] : roof_columns ) {
+    for( const auto &column : roof_columns ) {
+        const int native_z = column.first;
+        const auto &xs = column.second;
+        const auto columns = [&]( int x ) {
+            return shape.roof_rise > 0.f ? cabin_roof_columns( shape, x ) : shape.native_roof_rows.at( x );
+        };
         const auto bounds = [&]( int x ) {
-            if( shape.roof_rise > 0.f ) {
-                const auto [lo, hi] = cabin_roof_columns( shape, x );
-                return std::make_pair( native_z == lo ?
-                                       native_roof_edge_at_row( v, profile, shape, x, false ) :
-                                       native_z - .50f - v.pivot_y, native_z == hi ?
-                                       native_roof_edge_at_row( v, profile, shape, x, true ) :
-                                       native_z + .50f - v.pivot_y );
-            }
-            return std::make_pair( native_z == roof_native_min_z ?
-                                   shape.roof_left : native_z - .50f - v.pivot_y,
-                                   native_z == roof_native_max_z ?
-                                   shape.roof_right : native_z + .50f - v.pivot_y );
+            const auto [lo, hi] = columns( x );
+            return std::make_pair( native_z == lo ? native_roof_edge_at_row( v, profile, shape, x, false ) :
+                                   native_z - .50f - v.pivot_y,
+                                   native_z == hi ? native_roof_edge_at_row( v, profile, shape, x, true ) :
+                                   native_z + .50f - v.pivot_y );
         };
         const auto roof_run = [&]( int lo, int hi, const color3 &roof_paint ) {
             const float rise = shape.rise_at( lo );
             const auto [z0, z1] = bounds( lo );
-            const auto [left, right] = shape.roof_rise > 0.f ? cabin_roof_columns( shape, lo ) :
-                                       std::make_pair( roof_native_min_z, roof_native_max_z );
+            const auto [left, right] = columns( lo );
             const float x0 = lo - .50f - v.pivot_x;
             const float x1 = hi + .50f - v.pivot_x;
             const float center_x = ( x0 + x1 ) * .5f;
@@ -1859,8 +1920,8 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
                                   {x0 + .04f, 1.355f + rise, z1}, .10f, edges );
             }
             if( hi == shape.roof_x_max ) {
-                cabin_frame_beam( quad, {x1 - .04f, 1.355f + rise, z0},
-                                  {x1 - .04f, 1.355f + rise, z1}, .10f, edges );
+                cabin_frame_beam( quad, {x1 - .04f, 1.365f + rise, z0},
+                                  {x1 - .04f, 1.365f + rise, z1}, .064f, edges );
             }
         };
         int run_start = xs.front().x;
@@ -1945,38 +2006,99 @@ void emit_closed_silhouette( const vehicle_view &v, const shell_profile &profile
 
     for( const end_glass_run &run : end_glass_runs( v, profile, shape ) ) {
         const auto &p = run.pane;
-        const bool front = run.row == shape.roof_x_max + 1;
+        const bool front = shape.front_glass_row == run.row;
         for( std::size_t i = 0; i < p.size(); ++i ) {
             if( front && i % 2 != 0 ) {
                 continue; // the front glass and quarter pane meet without a divider
             }
             cabin_frame_beam( quad, p[i], p[( i + 1 ) % p.size()], i % 2 == 0 ? .07f : .034f, paint );
         }
+        if( shape.rail_cabin ) {
+            // The sloped cab ends sit between solid corner panels. Only
+            // join an edge to its eave when every intervening mount is
+            // plated or boarded. Never bridge another pane or a doorway.
+            const auto [lo, hi] = shape.rows.at( run.row );
+            const int cab = front ? shape.roof_x_max : shape.roof_x_min;
+            for( const bool right : { false, true } ) {
+                const int edge = right ? hi : lo;
+                const int column = right ? run.last : run.first;
+                if( edge == column || !cabin_roof_supports( profile, shape, cab, edge ) ) {
+                    continue;
+                }
+                bool solid = true;
+                for( int z = edge; z != column; z += right ? -1 : 1 ) {
+                    const auto &c = profile.cells.at( {run.row, z} );
+                    if( c.window || c.door || c.body_broken || ( !c.body && !c.steel_plate ) ) {
+                        solid = false;
+                        break;
+                    }
+                }
+                if( !solid ) {
+                    continue;
+                }
+                const point3 &foot = p[right ? 1 : 0];
+                const point3 &head = p[right ? 2 : 3];
+                const float side = native_side_at_row( v, shape, run.row, right );
+                const point3 a{ foot.x, foot.y, side };
+                const point3 b{ head.x, head.y, native_roof_edge_at_row( v, profile, shape, cab, right ) };
+                const point3 c{ head.x, belt, native_side_at_row( v, shape, cab, right ) };
+                const point3 d{ foot.x, belt, side };
+                if( right == front ) {
+                    quad( foot, a, b, head, paint );
+                    quad( c, d, a, b, paint );
+                } else {
+                    quad( head, b, a, foot, paint );
+                    quad( b, a, d, c, paint );
+                }
+                if( !front ) {
+                    box( foot.x, edge - v.pivot_y, .09f, 1.f, .33f, foot.y, paint );
+                }
+                box( ( foot.x + head.x ) * .5f, side, std::abs( foot.x - head.x ),
+                     .07f, .32f, belt, paint );
+            }
+        }
+        if( !front && closed_tail && run.row < shape.roof_x_min && run.row > shape.x_min ) {
+            // Bridge the short deck from the boot lid to the rear glazing.
+            const float x = run.row - v.pivot_x - .50f;
+            const float h = .81f + .14f * ( x - rear ) /
+                            std::max( 1.f, shape.roof_x_min - v.pivot_x - .50f - rear );
+            quad( {x, h, p[0].z}, {x, h, p[1].z}, p[1], p[0], paint );
+            const auto [lo, hi] = shape.rows.at( run.row );
+            for( const bool right : { false, true } ) {
+                if( right ? run.last != hi : run.first != lo ) {
+                    continue;
+                }
+                const float side = native_side_at_row( v, shape, run.row, right );
+                const point3 &base = p[right ? 1 : 0];
+                const point3 &top = p[right ? 2 : 3];
+                const point3 a{ x, h, side };
+                const point3 b{ top.x, belt, side };
+                if( right ) {
+                    quad( a, b, top, base, paint );
+                } else {
+                    quad( base, top, b, a, paint );
+                }
+            }
+        }
         if( front ) {
             // Small, static wipers follow the real surviving windshield.
             // They are an exterior cosmetic of that glass, not a gameplay part.
             if( road_body ) {
                 const color3 rubber{ .095f, .105f, .115f };
+                // Park the blades on the cowl, clear of the transparent area.
                 const auto glass_point = [&]( float u, float t ) {
-                    const point3 a{ p[0].x + ( p[1].x - p[0].x ) * u,
-                                    p[0].y + ( p[1].y - p[0].y ) * u,
-                                    p[0].z + ( p[1].z - p[0].z ) * u };
-                    const point3 b{ p[3].x + ( p[2].x - p[3].x ) * u,
-                                    p[3].y + ( p[2].y - p[3].y ) * u,
-                                    p[3].z + ( p[2].z - p[3].z ) * u };
-                    return point3{ a.x + ( b.x - a.x ) * t + .035f,
-                                   a.y + ( b.y - a.y ) * t + .012f,
-                                   a.z + ( b.z - a.z ) * t };
+                    return point3{ p[0].x + .038f, p[0].y - .076f + t,
+                                   p[0].z + ( p[1].z - p[0].z ) * u };
                 };
                 const float width = std::abs( p[1].z - p[0].z );
                 const int count = width > 1.25f ? 2 : 1;
                 for( int i = 0; i < count; ++i ) {
                     const float u = ( i + .5f ) / count;
                     const float step = .16f / count;
-                    cabin_frame_beam( quad, glass_point( u - step, .055f ),
-                                      glass_point( u + step, .25f ), .026f, rubber );
-                    cabin_frame_beam( quad, glass_point( u - step * 1.5f, .18f ),
-                                      glass_point( u + step * 1.5f, .29f ), .034f, rubber );
+                    cabin_frame_beam( quad, glass_point( u - step, -.035f ),
+                                      glass_point( u + step, .005f ), .026f, rubber );
+                    cabin_frame_beam( quad, glass_point( u - step * 1.5f, 0.f ),
+                                      glass_point( u + step * 1.5f, .008f ), .034f, rubber );
                 }
             }
             // The real windshield mount carries the cowl that meets the bonnet.
@@ -2343,13 +2465,33 @@ void emit_bicycle_wheel( Sink &sink, float x, float z, float radius, float half_
         sink.end();
     }
     const color3 steel{ .57f, .60f, .63f };
-    for( int i = 0; i < 12; ++i ) {
-        const float a = phase + 2.f * pi * i / 12.f;
-        beam( {x, y, z},
+    if( !broken ) {
+        // Close the inside of the rim, visible from oblique angles.
+        sink.begin( fp3d_geometry::primitive::quad_strip );
+        sink.color( .25f, .275f, .29f );
+        for( int i = 0; i <= 32; ++i ) {
+            const float a = phase + 2.f * pi * i / 32.f;
+            sink.normal( -std::cos( a ), -std::sin( a ), 0 );
+            for( float side : { half_width, -half_width } ) {
+                sink.point( x + ( radius - .035f ) * std::cos( a ),
+                            y + ( radius - .035f ) * std::sin( a ), z + side );
+            }
+        }
+        sink.end();
+    }
+    // Lace spokes alternately to both hub flanges. The rim and the hub
+    // turn together, with the flange width retained on narrow wheels.
+    for( int i = 0; i < 16; ++i ) {
+        const float a = phase + 2.f * pi * i / 16.f;
+        const float offset = i % 2 ? half_width : -half_width;
+        beam( {x + .025f * std::sin( a ), y - .025f * std::cos( a ), z + offset},
                           {x + ( radius - .035f ) * std::cos( a ),
                            y + ( radius - .035f ) * std::sin( a ), z}, .009f, steel );
     }
-    box( x, z, .065f, .10f, y - .035f, y + .035f, steel );
+    box( x, z, .065f, 2.f * half_width + .042f, y - .035f, y + .035f, steel );
+    for( float side : { -half_width, half_width } ) {
+        box( x, z + side, .085f, .024f, y - .043f, y + .043f, { .21f, .24f, .26f } );
+    }
 }
 
 bool cycle_frame_at( const vehicle_view &v, int x, int z )
@@ -2761,76 +2903,110 @@ void emit_boat_hull( const vehicle_view &v, const boat_hull_cells &cells,
             box( x, z, .58f, .42f, .015f, .09f, paint );
             continue;
         }
-        const auto neighbor = [&]( int dx, int dz ) {
-            return cells.count( {ix + dx, iz + dz} ) != 0;
+        const auto afloat = [&]( int xx, int zz ) {
+            const auto it = cells.find( {xx, zz} );
+            return it != cells.end() && !it->second->broken;
         };
-        const bool single_width = !neighbor( 0, -1 ) && !neighbor( 0, 1 );
-        const bool narrow_tip = single_width && !amphibious && !cabin && !inflatable;
-        const float near_width = narrow_tip && !neighbor( -1, 0 ) ? .16f : .50f;
-        const float far_width = narrow_tip && !neighbor( 1, 0 ) ? .16f : .50f;
         const float top = amphibious || cabin ? .28f : .40f;
         const float deck = amphibious || cabin ? .23f : .12f;
-        const float keel = inflatable ? -.21f : -.34f;
-        const float xl = x - .50f;
-        const float xr = x + .50f;
-        const std::array<point3, 4> rim{ {
-                {xl, top, z - near_width}, {xr, top, z - far_width},
-                {xr, top, z + far_width}, {xl, top, z + near_width}
-            } };
-        const std::array<point3, 4> lower{ {
-                {xl + ( neighbor( -1, 0 ) ? 0.f : .14f ), keel, z - near_width * .62f},
-                {xr - ( neighbor( 1, 0 ) ? 0.f : .14f ), keel, z - far_width * .62f},
-                {xr - ( neighbor( 1, 0 ) ? 0.f : .14f ), keel, z + far_width * .62f},
-                {xl + ( neighbor( -1, 0 ) ? 0.f : .14f ), keel, z + near_width * .62f}
-            } };
-        // A continuous bottom and deck only where the real hull exists.
-        // Shared internal edges are omitted rather than stacking boxes.
+        // Each lattice corner has one position shared by all incident hull
+        // cells. Insetting every tile separately opened the keel and deck.
+        struct station {
+            point3 rim, inner, deck, chine, keel;
+        };
+        const auto corner = [&]( int dx, int dz ) -> station {
+            const bool along = afloat( ix + dx, iz );
+            const bool across = afloat( ix, iz + dz );
+            const bool diag = afloat( ix + dx, iz + dz );
+            const bool end = !along && !diag;
+            const bool side = !across && !diag;
+            const float tx = end ? dx : 0.f;
+            const float tz = side ? dz : 0.f;
+            const bool stem = end && side && !amphibious && !cabin && !inflatable;
+            const float taper = stem ? ( dx > 0 ? .34f : wood ? .23f : .17f ) : 0.f;
+            const float edge_x = x + dx * .5f;
+            const float edge_z = z + dz * .5f - taper * dz;
+            const float rise = stem ? ( dx > 0 ? .105f : .045f ) : 0.f;
+            const float keel = inflatable ? -.21f : -.34f;
+            const float bevel = stem ? .075f : .19f;
+            return {
+                {edge_x, top + rise, edge_z},
+                {edge_x - tx * .062f, top + rise, edge_z - tz * .062f},
+                {edge_x - tx * .062f, deck, edge_z - tz * .062f},
+                {edge_x - tx * .04f, -.055f, edge_z - tz * .032f},
+                {edge_x - tx * .16f, keel + .48f * rise, edge_z - tz * bevel}
+            };
+        };
+        const std::array<station, 4> hull{ corner( -1, -1 ), corner( 1, -1 ),
+                                           corner( 1, 1 ), corner( -1, 1 ) };
+        const auto &a = hull[0], &b = hull[1], &c = hull[2], &d = hull[3];
+        const color3 trim = wood ? color3{ .73f, .53f, .31f } : shade_paint( paint, 1.28f );
+        const color3 deep = shade_paint( paint, .54f );
         if( !inflatable || inflated ) {
-            quad( lower[0], lower[1], lower[2], lower[3], shade_paint( paint, .72f ) );
+            quad( a.keel, b.keel, c.keel, d.keel, deep );
         }
-        quad( {xl, deck, z - near_width * .86f}, {xl, deck, z + near_width * .86f},
-              {xr, deck, z + far_width * .86f}, {xr, deck, z - far_width * .86f}, paint );
+        quad( a.deck, d.deck, c.deck, b.deck, shade_paint( paint, 1.13f ) );
+        if( wood && !cabin ) {
+            for( float t : { .25f, .50f, .75f } ) {
+                beam( {a.deck.x, deck, a.deck.z + t * ( d.deck.z - a.deck.z )},
+                      {b.deck.x, deck, b.deck.z + t * ( c.deck.z - b.deck.z )}, .012f, deep );
+            }
+        }
         const std::array<bool, 4> boundary{ {
-                !neighbor( 0, -1 ), !neighbor( 1, 0 ), !neighbor( 0, 1 ), !neighbor( -1, 0 )
+                !afloat( ix, iz - 1 ), !afloat( ix + 1, iz ),
+                !afloat( ix, iz + 1 ), !afloat( ix - 1, iz )
             } };
         for( int i = 0; i < 4; ++i ) {
             if( !boundary[i] || ( inflatable && !inflated ) ) {
                 continue;
             }
-            const int j = ( i + 1 ) % 4;
-            quad( lower[i], rim[i], rim[j], lower[j], paint );
-            // Inward lining plus a thick gunwale; no roof is invented.
-            point3 inner_a = rim[i];
-            point3 inner_b = rim[j];
-            inner_a.x += ( x - inner_a.x ) * .12f;
-            inner_a.z += ( z - inner_a.z ) * .12f;
-            inner_b.x += ( x - inner_b.x ) * .12f;
-            inner_b.z += ( z - inner_b.z ) * .12f;
-            quad( rim[i], inner_a, inner_b, rim[j], shade_paint( paint, 1.08f ) );
-            quad( inner_b, inner_a, {inner_a.x, deck, inner_a.z},
-                  {inner_b.x, deck, inner_b.z}, shade_paint( paint, .84f ) );
+            const auto &u = hull[i], &w = hull[( i + 1 ) % 4];
+            quad( u.keel, u.chine, w.chine, w.keel, shade_paint( paint, .74f ) );
+            quad( u.chine, u.rim, w.rim, w.chine, paint );
+            quad( u.rim, u.inner, w.inner, w.rim, trim );
+            quad( w.inner, u.inner, u.deck, w.deck, shade_paint( paint, .85f ) );
             if( inflatable ) {
-                point3 a = rim[i];
-                point3 b = rim[j];
-                a.y -= .11f;
-                b.y -= .11f;
-                beam( a, b, .20f, paint );
+                // Rounded pontoon, with seam bands on its two ends.
+                const auto tube = [&]( const point3 &p, int k ) -> point3 {
+                    const float angle = k * pi / 5.f;
+                    const float t = .135f * std::cos( angle );
+                    return { p.x + ( i == 1 || i == 3 ? t : 0.f ),
+                             p.y - .07f + .135f * std::sin( angle ),
+                             p.z + ( i == 0 || i == 2 ? t : 0.f ) };
+                };
+                for( int k = 0; k < 10; ++k ) {
+                    const auto p = tube( u.rim, k ), q = tube( w.rim, k );
+                    const auto r = tube( w.rim, k + 1 ), s = tube( u.rim, k + 1 );
+                    quad( p, q, r, s, k == 2 ? trim : paint );
+                    point3 left = u.rim, right = w.rim;
+                    left.y -= .07f;
+                    right.y -= .07f;
+                    quad( left, p, s, s, deep );
+                    quad( right, r, q, q, deep );
+                }
+            } else {
+                beam( u.rim, w.rim, .043f, trim );
+                const auto band = []( const station &p ) -> point3 {
+                    return { p.rim.x, p.rim.y - .095f, p.rim.z };
+                };
+                beam( band( u ), band( w ), .036f, deep );
             }
         }
     }
 }
 
-template<typename Box, typename Beam>
+#include "fp3d_vehicle_aircraft.inc"
+
+template<typename Box, typename Beam, typename Quad>
 void emit_aircraft_rotor( const vehicle_view &v, const part_view &part,
-                         const silhouette &shape, const Box &box, const Beam &beam,
-                         float rotor_phase )
+                         const Box &box, const Beam &beam, const Quad &quad, float rotor_phase )
 {
     const float radius = rotor_radius( part );
     const float x = part.mount_x - v.pivot_x;
     const float z = part.mount_y - v.pivot_y;
     const bool tiltrotor = part.id == "heavy_duty_military_osprey_rotors";
-    const float base = tiltrotor ? .82f : 1.43f + shape.rise_at( part.mount_x );
-    const float height = base + ( tiltrotor ? .68f : .29f );
+    const float base = tiltrotor ? 1.53f : 1.68f;
+    const float height = tiltrotor ? 2.09f : 2.17f;
     const color3 metal = part_paint( &part, { .34f, .36f, .37f } );
     const color3 trim = shade_paint( metal, .70f );
     box( x, z, tiltrotor ? .82f : .40f, tiltrotor ? .80f : .40f,
@@ -2849,12 +3025,26 @@ void emit_aircraft_rotor( const vehicle_view &v, const part_view &part,
         const float dz = std::sin( a );
         beam( {x + .18f * dx, height, z + .18f * dz},
               {x + .74f * dx, height, z + .74f * dz}, .13f, trim );
-        // A flat tapered blade, not a vertical billboard.
-        const float tip = radius - .14f;
-        beam( {x + .69f * dx, height, z + .69f * dz},
-              {x + tip * dx, height, z + tip * dz}, .15f, metal );
-        beam( {x + tip * dx, height, z + tip * dz},
-              {x + radius * dx, height, z + radius * dz}, .15f, trim );
+        // Thin swept airfoil with a contrasting tip, on the existing shaft phase.
+        const auto section = [&]( float reach, float chord, float sweep ) {
+            const auto blade = [&]( float width, float y ) -> point3 {
+                return { x + reach * dx - ( width - sweep ) * dz, height + y,
+                         z + reach * dz + ( width - sweep ) * dx };
+            };
+            return std::array<point3, 4>{ blade( -chord, -.016f ), blade( -chord, .018f ),
+                                          blade( chord, .018f ), blade( chord, -.016f ) };
+        };
+        const auto root = section( .65f, .145f, 0.f );
+        const auto band = section( radius - .22f, .103f, .15f );
+        const auto tip = section( radius - .015f, .079f, .20f );
+        const color3 mark{ .92f, .64f, .13f };
+        for( int k = 0; k < 4; ++k ) {
+            const int j = ( k + 1 ) % 4;
+            quad( root[k], root[j], band[j], band[k], trim );
+            quad( band[k], band[j], tip[j], tip[k], mark );
+        }
+        quad( root[3], root[2], root[1], root[0], trim );
+        quad( tip[0], tip[1], tip[2], tip[3], mark );
     }
 }
 
@@ -2894,6 +3084,83 @@ void emit_engineering_drum( float x, float z, float height, float radius,
     }
 }
 
+// Frame-mounted details are independent of wheel spin. The axle boxes
+// sit outside the flange and the steps follow installed doors only.
+template<typename Box, typename Beam>
+void emit_rail_body( const vehicle_view &v, const shell_profile &profile,
+                     const silhouette &shape, const Box &box, const Beam &beam )
+{
+    const color3 sill{ .135f, .17f, .195f };
+    const color3 bright{ .77f, .81f, .80f };
+    const color3 stripe{ .83f, .405f, .095f };
+    const bool locomotive = std::any_of( v.parts.begin(), v.parts.end(), []( const part_view &p ) {
+        return p.kind == role::engine && !p.broken;
+    } );
+    if( !shape.rail_cabin ) {
+        return;
+    }
+    for( const auto &entry : shape.rows ) {
+        const int ix = entry.first;
+        const float x = ix - v.pivot_x;
+        for( const int sign : { -1, 1 } ) {
+            const int iz = sign < 0 ? entry.second.first : entry.second.second;
+            const auto &c = profile.cells.at( {ix, iz} );
+            const float z = iz - v.pivot_y + sign * .46f;
+            box( x, z - sign * .052f, 1.f, .145f, .185f, .32f, sill );
+            if( c.door && !c.door_broken ) {
+                for( int i = 0; i < 2; ++i ) {
+                    const float h = .12f + i * .10f;
+                    box( x, z + sign * ( .15f - .075f * i ), .83f, .17f, h, h + .033f, bright );
+                    for( const float dx : { -.36f, .36f } ) {
+                        box( x + dx, z + sign * .08f, .045f, .13f, h, .31f, sill );
+                    }
+                }
+            }
+            if( c.door_open || c.door_broken || c.body_broken || ( !c.window && !c.body && !c.door ) ) {
+                continue;
+            }
+            const float skin = z + sign * .04f;
+            box( x, skin, 1.f, .025f, .58f, .685f, locomotive ? stripe : sill );
+            box( x, skin, 1.f, .025f, .71f, .738f, locomotive ? bright : stripe );
+            if( !cabin_roof_supports( profile, shape, ix, iz ) ) {
+                continue;
+            }
+            const float top = 1.42f + shape.rise_at( ix );
+            const float outer = native_roof_edge_at_row( v, profile, shape, ix, sign > 0 );
+            box( x, outer, 1.f, .065f, top - .09f, top, sill );
+            if( locomotive && c.body && !c.window && !c.door && !c.halfboard ) {
+                const float vent = ( z + outer ) * .5f + sign * .046f;
+                box( x, vent, .80f, .036f, top - .56f, top - .19f, sill );
+                for( int i = 0; i < 5; ++i ) {
+                    const float y = top - .53f + .068f * i;
+                    box( x, vent + sign * .023f, .75f, .027f, y, y + .024f,
+                         shade_paint( profile.paint, 1.31f ) );
+                }
+            }
+        }
+        if( ix != shape.x_min && ix != shape.x_max ) {
+            continue;
+        }
+        const float sign = ix == shape.x_min ? -1.f : 1.f;
+        const float end = x + sign * .53f;
+        const float mid = ( entry.second.first + entry.second.second ) * .5f - v.pivot_y;
+        const float width = entry.second.second - entry.second.first + .86f;
+        box( end, mid, .19f, width, .165f, .305f, sill );
+        box( end + sign * .14f, mid, .32f, .25f, .17f, .28f, sill );
+        box( end + sign * .29f, mid, .13f, .39f, .15f, .30f, shade_paint( sill, .68f ) );
+        for( float side : { -1.f, 1.f } ) {
+            const float zz = mid + side * width * .34f;
+            box( end + sign * .10f, zz, .22f, .20f, .18f, .29f, profile.paint );
+            box( end + sign * .22f, zz, .085f, .39f, .13f, .34f, sill );
+            for( int i = 0; i < 3; ++i ) {
+                const float z = mid + side * ( width * .44f - .22f * i );
+                beam( {end + sign * .10f, .18f, z}, {end + sign * .10f, .29f, z - side * .115f},
+                      .050f, stripe );
+            }
+        }
+    }
+}
+
 template<typename Box, typename Quad>
 void emit_rail_wheel( float x, float z, float radius, float flange_side,
                       bool broken, const color3 &metal, const Box &box, const Quad &quad,
@@ -2907,6 +3174,19 @@ void emit_rail_wheel( float x, float z, float radius, float flange_side,
                                r + .035f, .035f, shade_paint( metal, .72f ), true, quad, phase );
         emit_engineering_drum( x, z, y, r * .30f, .24f,
                                shade_paint( metal, .64f ), true, quad, phase );
+    }
+    if( !broken ) {
+        const float face = z - flange_side * .146f;
+        const color3 axle{ .19f, .22f, .235f };
+        // Recessed bearing cap and leaf spring stack on the outboard side.
+        box( x, face, .36f * r, .102f, y - .19f * r, y + .37f * r, axle );
+        for( int i = 0; i < 3; ++i ) {
+            const float h = y + r * ( .30f + .09f * i );
+            box( x, face, r * ( .92f + .23f * i ), .104f, h, h + .075f * r,
+                 shade_paint( metal, .65f + .08f * i ) );
+        }
+        box( x, face - flange_side * .06f, r * .24f, .032f, y - .11f * r,
+             y + .13f * r, { .66f, .60f, .42f } );
     }
     box( x, z, .16f, .15f, y + .08f, std::max( .35f, y + .10f ),
          shade_paint( metal, .62f ) );
@@ -2957,7 +3237,28 @@ bool emit_engineering_part( const vehicle_view &v, const part_view &part, const 
         }
     } else if( part.id == "crane_medium" ) {
         box( x - .25f, z, .55f, .64f, .30f, .62f, paint );
-        if( !part.broken ) {
+        const bool ahead_of_glass = std::any_of( v.parts.begin(), v.parts.end(),
+        [&]( const part_view &p ) {
+            return p.mount_x == part.mount_x - 1 && p.mount_y == part.mount_y &&
+                   p.kind == role::window && p.id.find( "windshield" ) != std::string::npos;
+        } );
+        if( ahead_of_glass ) {
+            // Close the walls of the recessed tool pocket under the cowl.
+            box( x - .46f, z, .075f, .99f, .32f, .99f, metal );
+            for( const float side : { -.485f, .485f } ) {
+                box( x, z + side, 1.f, .034f, .33f, .85f, metal );
+            }
+        }
+        if( !part.broken && ahead_of_glass ) {
+            // Transport position. Keep the base at its installed mount
+            // and nest the piston and hook below the cab's window sill.
+            const point3 elbow{ x + .38f, .76f, z };
+            beam( {x - .25f, .56f, z}, elbow, .17f, paint );
+            beam( elbow, {x + .79f, .39f, z}, .14f, paint );
+            beam( {x - .18f, .55f, z}, {x + .23f, .71f, z}, .09f, metal );
+            beam( {x + .35f, .69f, z}, {x + .60f, .36f, z}, .059f, metal );
+            box( x + .77f, z, .15f, .17f, .26f, .42f, metal );
+        } else if( !part.broken ) {
             beam( {x - .25f, .55f, z}, {x - .08f, 1.39f, z}, .19f, paint );
             beam( {x - .08f, 1.39f, z}, {x + .61f, 1.82f, z}, .15f, paint );
             beam( {x - .23f, .66f, z}, {x + .02f, 1.17f, z}, .11f, metal );
@@ -3091,6 +3392,11 @@ void emit_wooden_wheel( float x, float z, float radius, bool broken,
     const color3 rim = shade_paint( wood, .72f );
     const float height = radius + .012f;
     box( x, z, .18f, .20f, height - .09f, height + .09f, wood );
+    if( !broken ) {
+        const color3 iron{ .23f, .24f, .235f };
+        box( x, z, .135f, .23f, height - .068f, height + .068f, iron );
+        box( x, z, .065f, .25f, height - .033f, height + .033f, { .63f, .47f, .27f } );
+    }
     constexpr int segments = 20;
     for( int i = 0; i < segments; ++i ) {
         if( broken && i >= 8 ) {
@@ -3173,6 +3479,17 @@ bool emit_modular_part( const vehicle_view &v, const part_view &part, const shel
         // engine/roof box. Ordinary vehicle-mounted panels sit on the roof.
         const bool appliance = part.id.find( "ap_" ) == 0;
         const float base = appliance ? .10f : profile.enclosed ? 1.44f + roof_rise : .65f;
+        if( !appliance && profile.enclosed ) {
+            const auto it = profile.cells.find( {part.mount_x, part.mount_y} );
+            if( it != profile.cells.end() && it->second.frame && !it->second.broken_frame &&
+                !it->second.door && !it->second.window ) {
+                // Rack feet sit on the actual roof or the exposed rear deck.
+                const float foot = it->second.roof && !it->second.broken_roof ? base - .03f : .33f;
+                for( const float side : { -.385f, .385f } ) {
+                    emit( x, z + side, .06f, .05f, foot, base, metal );
+                }
+            }
+        }
         emit( x, z, .96f, .90f, base, base + .055f, metal );
         const color3 cells{ .055f * damage, .14f * damage, .29f * damage };
         for( int row = 0; row < 4; ++row ) {
@@ -3193,8 +3510,20 @@ bool emit_modular_part( const vehicle_view &v, const part_view &part, const shel
                     emit( x, z, .085f, .87f, .16f, .25f, metal );
                 }
             } else {
-                emit( x, z, .83f, .095f, .19f, .28f, metal );
-                emit( x, z, .095f, .83f, .19f, .28f, metal, art );
+                // Extend rails only to adjacent intact mounts. The old
+                // fixed .83 spans left a gap at every chassis joint.
+                const auto joins = [&]( int dx, int dz ) {
+                    const auto other = profile.cells.find( {part.mount_x + dx, part.mount_y + dz} );
+                    return !part.broken && other != profile.cells.end() && other->second.frame &&
+                           !other->second.broken_frame ? .5f : .415f;
+                };
+                const float back = joins( -1, 0 ), front = joins( 1, 0 );
+                const float left = joins( 0, -1 ), right = joins( 0, 1 );
+                emit( x + ( front - back ) * .5f, z, back + front, .095f, .19f, .28f, metal );
+                emit( x, z + ( right - left ) * .5f, .095f, left + right, .19f, .28f, metal, art );
+                if( !part.broken ) {
+                    emit( x, z, .17f, .17f, .28f, .297f, shade_paint( metal, .68f ) );
+                }
             }
             break;
         }
@@ -3340,7 +3669,7 @@ bool moving_door_glass( const shell_profile &profile, const silhouette &shape,
         return false;
     }
     return it->second.window || ( shape.usable && shape.roof_rise <= 0.f &&
-           shape.front_glass && part.mount_x >= shape.roof_x_min &&
+           shape.front_glass_row && part.mount_x >= shape.roof_x_min &&
            part.mount_x <= shape.roof_x_max &&
            cabin_roof_supports( profile, shape, part.mount_x, part.mount_y ) );
 }
@@ -3366,10 +3695,13 @@ bool shell_covers( const vehicle_view &v, const shell_profile &profile,
             // Plating on a connected native frame is integrated into its
             // existing surface; do not add a second vertical plate that
             // blocks doors, glass or passenger seats.
-            return part.id == "plating_military";
+            return part.id == "plating_military" || part.id == "plating_steel" ||
+                   ( shape.front_glass_row == part.mount_x &&
+                     profile.cells.at( {part.mount_x, part.mount_y} ).window );
         case role::window:
         case role::door:
-            if( part.open ) {
+            if( part.open || ( part.glazed_door && part.kind == role::door && !cabin &&
+                               !end_glass( v, profile, shape, part ) ) ) {
                 return false;
             }
             return upright_end_part( shape, part ) || end_glass( v, profile, shape, part ).has_value() ||
@@ -3387,9 +3719,9 @@ bool shell_covers( const vehicle_view &v, const shell_profile &profile,
 
 bool lateral_windshield( const silhouette &shape, const part_view &part )
 {
-    return shape.roof_rise > 0.f && part.mount_x <= shape.roof_x_max &&
-           ( part.variant.find( "vertical" ) != std::string::npos ||
-             ( part.mount_x != shape.x_min && part.variant.find( "_edge" ) != std::string::npos ) );
+    return part.variant.find( "vertical" ) != std::string::npos ||
+           ( shape.roof_rise > 0.f && part.mount_x <= shape.roof_x_max &&
+             part.mount_x != shape.x_min && part.variant.find( "_edge" ) != std::string::npos );
 }
 
 glass_quad modular_glass_quad( const vehicle_view &v, const part_view &part, float rise = 0.f,
@@ -3411,6 +3743,40 @@ glass_quad modular_glass_quad( const vehicle_view &v, const part_view &part, flo
     const float upper = ( door ? 1.24f : 1.30f ) + rise;
     return { corner( -edge, lower ), corner( edge, lower ),
              corner( edge, upper ), corner( -edge, upper ) };
+}
+
+// Freestanding windscreens (boats, open frames, damaged cabins) use the
+// same contiguous-run rule as a complete vehicle. Emit only at the first
+// surviving mount, with no sprite borders across the field of view.
+bool standalone_windshield( const silhouette &shape, const part_view &p )
+{
+    return p.kind == role::window && p.id.find( "windshield" ) != std::string::npos &&
+           !lateral_windshield( shape, p );
+}
+
+std::optional<glass_quad> standalone_run( const vehicle_view &v, const shell_profile &profile,
+        const silhouette &shape, const part_view &part )
+{
+    const auto fitted = [&]( int z ) {
+        const auto it = profile.cells.find( {part.mount_x, z} );
+        if( it == profile.cells.end() || !it->second.window_art || it->second.door_open ) {
+            return false;
+        }
+        const auto &p = *it->second.window_art;
+        return !p.open && !p.broken && standalone_windshield( shape, p ) &&
+               ( !shape.usable || shape.aircraft || !shell_covers( v, profile, shape, p ) );
+    };
+    if( !fitted( part.mount_y ) || fitted( part.mount_y - 1 ) ) {
+        return std::nullopt;
+    }
+    auto pane = modular_glass_quad( v, part, shape.rise_at( part.mount_x ) );
+    int last = part.mount_y;
+    while( fitted( last + 1 ) ) {
+        ++last;
+    }
+    pane[1].z += last - part.mount_y;
+    pane[2].z = pane[1].z;
+    return pane;
 }
 
 std::array<float, 4> modular_glass_tint( bool textured )
@@ -3642,10 +4008,8 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
         const auto hull = installed_boat_hull( v );
         const bool boat = !hull.empty();
         const bool rail = std::any_of( v.parts.begin(), v.parts.end(), rail_wheel_part );
-        const bool aircraft = std::any_of( v.parts.begin(), v.parts.end(), aircraft_part ) &&
-                              std::none_of( v.parts.begin(), v.parts.end(), []( const part_view &p ) {
-            return p.kind == role::wheel;
-        } );
+        const silhouette shape = build_silhouette( v, profile );
+        const bool aircraft = shape.aircraft;
         const bool amphibious = boat && std::any_of( v.parts.begin(), v.parts.end(), []( const part_view &p ) {
             return p.kind == role::wheel;
         } );
@@ -3655,7 +4019,6 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
         const bool compact_cart = !aircraft && !rail && !boat && !forklift && !rolling_trash_can && !profile.enclosed && !profile.pedal_cycle &&
                                   uses_compact_cart_parts( v );
         const bool utility_cart = !aircraft && !rail && !boat && !forklift && !compact_cart && uses_open_utility_cart_parts( v );
-        const silhouette shape = build_silhouette( v, profile );
         const bool connected_shell = shape.usable && !utility_cart;
         const bool tractor = std::any_of( v.parts.begin(), v.parts.end(), farm_implement ) &&
                              std::any_of( v.parts.begin(), v.parts.end(), []( const part_view &p ) {
@@ -3683,7 +4046,29 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
         modular.centerline_motorcycle_cabin = false;
         const auto emit = [&]( float x, float z, float width, float depth, float bottom, float top,
         const color3 &color, const std::optional<fp3d_materials::uv_rect> &decal = std::nullopt ) {
-            fp3d_geometry::vehicle_cuboid( sink, x, z, width, depth, bottom, top, color, decal );
+            // Small freestanding modules, cushions and equipment cases get
+            // a chamfered lid. Keep flush structural tiles and decals intact.
+            if( !decal && width >= .28f && depth >= .25f && width < .94f && depth < .94f &&
+                top - bottom >= .12f ) {
+                const float r = std::min( .045f, ( top - bottom ) * .19f );
+                const float w = width * .5f, d = depth * .5f;
+                const auto corners = [&]( float inset, float y ) {
+                    return std::array<point3, 4>{ {
+                        {x - w + inset, y, z - d + inset}, {x - w + inset, y, z + d - inset},
+                        {x + w - inset, y, z + d - inset}, {x + w - inset, y, z - d + inset}
+                    } };
+                };
+                const auto base = corners( 0, bottom ), rim = corners( 0, top - r ), lid = corners( r, top );
+                for( int i = 0; i < 4; ++i ) {
+                    const int j = ( i + 1 ) % 4;
+                    emit_painted_quad( sink, base[i], base[j], rim[j], rim[i], color );
+                    emit_painted_quad( sink, rim[i], rim[j], lid[j], lid[i], shade_paint( color, 1.06f ) );
+                }
+                emit_painted_quad( sink, lid[0], lid[1], lid[2], lid[3], color );
+                emit_painted_quad( sink, base[3], base[2], base[1], base[0], color );
+            } else {
+                fp3d_geometry::vehicle_cuboid( sink, x, z, width, depth, bottom, top, color, decal );
+            }
         };
         const auto lamp = [&]( const part_view &part, float x, float z, float width, float depth,
                               float bottom, float top ) {
@@ -3722,7 +4107,17 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             emit_boat_hull( v, hull, amphibious, connected_shell, emit, quad, bike_beam );
             counts.modular_parts += static_cast<unsigned>( hull.size() );
         }
-        if( connected_shell ) {
+        if( rail ) {
+            emit_rail_body( v, profile, shape, emit, bike_beam );
+        }
+        std::optional<aircraft::airframe> air;
+        if( aircraft ) {
+            air.emplace( v, profile );
+            aircraft::emit_shell<false>( *air, quad, bike_beam,
+            []( const glass_quad & ) {}, [&]( bool roof ) { sink.actor_roof_occluder( roof ); } );
+            aircraft::emit_surfaces( *air, quad, bike_beam, motion.rotor );
+            counts.connected_shells += !air->rows.empty();
+        } else if( connected_shell ) {
             const auto panel_seam = [&]( const point3 &a, const point3 &b, const color3 &paint ) {
                 cabin_frame_beam( quad, a, b, .018f, paint );
             };
@@ -3730,52 +4125,39 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
             [&]( bool roof ) { sink.actor_roof_occluder( roof ); } );
             ++counts.connected_shells;
         }
-        if( aircraft && connected_shell ) {
-            // Visual landing supports are derived from intact cabin floor
-            // mounts, not new native landing-gear or wheel parts. Do not
-            // bridge empty rows or extend to the tail/tiltrotor wing tips.
-            const color3 skid{ .27f, .29f, .31f };
-            for( const auto &[ix, span] : shape.rows ) {
-                if( ix < shape.roof_x_min || ix > shape.roof_x_max ||
-                    span.second - span.first < 1 || span.second - span.first > 6 ) {
-                    continue;
-                }
-                for( int side = 0; side < 2; ++side ) {
-                    const int iz = side == 0 ? span.first : span.second;
-                    const auto frame = profile.cells.find( {ix, iz} );
-                    if( frame == profile.cells.end() || !frame->second.frame ||
-                        frame->second.broken_frame ) {
-                        continue;
-                    }
-                    const float x = ix - v.pivot_x;
-                    const float z = iz - v.pivot_y + ( side == 0 ? -.16f : .16f );
-                    emit( x, z, .94f, .105f, .015f, .09f, skid );
-                    bike_beam( {x, .08f, z}, {x, .29f, iz - v.pivot_y}, .072f, skid );
-                }
-            }
-        }
         for( const auto &part : v.parts ) {
             if( rotor_radius( part ) > 0.f ) {
                 sink.actor_roof_occluder( false );
-                emit_aircraft_rotor( v, part, shape, emit, bike_beam, part.broken ? 0.f : motion.rotor );
+                emit_aircraft_rotor( v, part, emit, bike_beam, quad, part.broken ? 0.f : motion.rotor );
                 ++counts.modular_parts;
                 continue;
             }
-            if( aircraft && part.id.find( "engine_turbine_" ) == 0 ) {
+            if( air && part.id.find( "engine_turbine_" ) == 0 ) {
                 sink.actor_roof_occluder( false );
-                const float x = part.mount_x - v.pivot_x;
-                const float z = part.mount_y - v.pivot_y;
-                const bool roof = profile.cells.count( {part.mount_x, part.mount_y} ) &&
-                                  profile.cells.at( {part.mount_x, part.mount_y} ).roof;
-                const float base = roof ? 1.40f + shape.rise_at( part.mount_x ) : .55f;
-                const color3 metal = part_paint( &part, { .35f, .37f, .38f } );
-                emit( x, z, .84f, .58f, base, base + ( part.broken ? .16f : .31f ), metal );
-                if( !part.broken ) {
-                    emit( x + .34f, z, .15f, .45f, base + .05f, base + .26f,
-                          shade_paint( metal, .64f ) );
-                }
+                aircraft::emit_turbine( *air, part, quad, emit );
                 ++counts.modular_parts;
                 continue;
+            }
+            if( air && air->covers( part ) ) {
+                continue;
+            }
+            if( boat && !amphibious && connected_shell && part.kind == role::roof && !part.broken &&
+                shape.rows.count( part.mount_x ) ) {
+                // Real eave stanchions on open-sided cabins, never across
+                // entrance leaves, windows or the helmsman's viewing area.
+                const auto &row = shape.rows.at( part.mount_x );
+                const auto &c = profile.cells.at( {part.mount_x, part.mount_y} );
+                const bool left = part.mount_y == row.first;
+                if( ( left || part.mount_y == row.second ) && c.halfboard && !c.body_broken &&
+                    !c.window && !c.door &&
+                    ( part.mount_x == shape.roof_x_min || part.mount_x == shape.roof_x_max ||
+                      part.mount_x % 2 == 0 ) ) {
+                    const float x = part.mount_x - v.pivot_x;
+                    const float z = native_side_at_row( v, shape, part.mount_x, !left );
+                    bike_beam( {x, .56f, z}, {x, 1.37f + shape.roof_rise,
+                               native_roof_edge_at_row( v, profile, shape, part.mount_x, !left )},
+                               .086f, { .43f, .29f, .16f } );
+                }
             }
             if( boat_hull_part( part ) ) {
                 continue;
@@ -3833,7 +4215,7 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                     bike_beam( mid, at( uv[0], uv[1] ), .007f, fracture );
                 }
             }
-            if( part.kind == role::wheel || ( connected_shell && !engineering_attachment( part ) &&
+            if( part.kind == role::wheel || ( !air && connected_shell && !engineering_attachment( part ) &&
                                               shell_covers( v, profile, shape, part ) ) ) {
                 continue;
             }
@@ -3932,7 +4314,39 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 const float x = part.mount_x - v.pivot_x;
                 const float z = part.mount_y - v.pivot_y;
                 const color3 seat = part_paint( &part, { .39f, .31f, .23f } );
+                for( const float side : { -.30f, .30f } ) {
+                    emit( x, z + side, .38f, .057f, .12f, .24f, shade_paint( seat, .72f ) );
+                }
                 emit( x, z, .50f, .83f, .23f, part.broken ? .27f : .36f, seat );
+                if( part.kind == role::seat && !part.broken ) {
+                    emit( x - .215f, z, .085f, .70f, .36f, .63f, seat );
+                }
+                ++counts.modular_parts;
+                continue;
+            }
+            if( part.id == "directed_floodlight" && !profile.enclosed ) {
+                const float x = part.mount_x - v.pivot_x, z = part.mount_y - v.pivot_y;
+                const color3 steel{ .225f, .255f, .27f };
+                emit( x, z, .092f, .092f, .27f, part.broken ? .55f : 1.13f, steel );
+                if( !part.broken ) {
+                    emit( x, z, .21f, .51f, .985f, 1.35f, steel );
+                    lamp( part, x + .11f, z, .027f, .425f, 1.025f, 1.31f );
+                    emit( x + .06f, z, .33f, .56f, 1.35f, 1.38f, steel );
+                }
+                ++counts.modular_parts;
+                continue;
+            }
+            if( boat && part.id == "hand_paddles" ) {
+                // Lash the paddle along the inside of the gunwale. It has
+                // the engine flag in the simulation but no motor casing.
+                const float x = part.mount_x - v.pivot_x;
+                const float z = part.mount_y - v.pivot_y - .31f;
+                const color3 ash{ .67f, .46f, .25f };
+                bike_beam( {x - .42f, .33f, z}, {x + .46f, .36f, z}, .043f, ash );
+                if( !part.broken ) {
+                    emit( x - .34f, z, .28f, .125f, .31f, .35f, ash );
+                    emit( x + .44f, z, .045f, .115f, .338f, .381f, ash );
+                }
                 ++counts.modular_parts;
                 continue;
             }
@@ -3943,7 +4357,7 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 const float z = part.mount_y - v.pivot_y;
                 const color3 casing = part_paint( &part, { .31f, .34f, .36f } );
                 const color3 metal{ .42f, .45f, .47f };
-                const float base = connected_shell ? .35f : .23f;
+                const float base = connected_shell ? .35f : .12f;
                 emit( x, z, .67f, .56f, base, base + .15f, metal );
                 if( !part.broken ) {
                     emit( x, z, .55f, .49f, base + .15f, base + .41f, casing );
@@ -3979,7 +4393,8 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 // A visual mount only, independent of the installed weapon.
                 const float x = part.mount_x - v.pivot_x;
                 const float z = part.mount_y - v.pivot_y;
-                const float base = cabin_roof_supports( profile, shape, part.mount_x, part.mount_y ) ?
+                const float base = air && air->wing( part.mount_x, part.mount_y ) ? .69f :
+                                   cabin_roof_supports( profile, shape, part.mount_x, part.mount_y ) ?
                                    1.43f + rise : .38f;
                 const color3 metal = part_paint( &part, { .31f, .34f, .32f } );
                 emit( x, z, .55f, .55f, base, base + .08f, metal );
@@ -3991,17 +4406,26 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 ++counts.modular_parts;
                 continue;
             }
-            if( boat && part.id == "hand_paddles" ) {
-                // Stored oar, not a motor block. Do not invent rowing animation.
+            if( rail && !connected_shell && part.kind == role::engine ) {
+                const float x = part.mount_x - v.pivot_x;
+                const float z = part.mount_y - v.pivot_y;
+                const color3 dark{ .14f, .18f, .195f };
+                emit( x, z, .85f, .62f, .34f, .45f, dark );
                 if( !part.broken ) {
-                    const float x = part.mount_x - v.pivot_x;
-                    const float z = part.mount_y - v.pivot_y;
-                    const color3 wood = part_paint( &part, { .49f, .34f, .19f } );
-                    bike_beam( {x - .44f, .32f, z + .27f},
-                               {x + .43f, .32f, z + .27f}, .04f, wood );
-                    emit( x + .35f, z + .27f, .31f, .15f, .30f, .35f, wood );
+                    const bool steam = part.id.find( "steam" ) != std::string::npos;
+                    emit( x, z, .79f, .56f, .43f, .77f, profile.paint );
+                    for( float side : { -.29f, .29f } ) {
+                        for( int k = 0; k < 5; ++k ) {
+                            emit( x - .24f + .12f * k, z + side, .066f, .025f, .49f, .69f, dark );
+                        }
+                    }
+                    emit( x, z, .83f, .60f, .77f, .81f, dark );
+                    if( steam ) {
+                        emit( x + .23f, z, .15f, .16f, .81f, 1.13f, dark );
+                        emit( x + .23f, z, .21f, .22f, 1.10f, 1.18f, { .65f, .45f, .19f } );
+                    }
                 }
-                counts.modular_parts += mesh.vertices.size() != before;
+                ++counts.modular_parts;
                 continue;
             }
             if( rail && !connected_shell && part.kind == role::frame ) {
@@ -4010,6 +4434,11 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 const color3 metal = part_paint( &part, { .36f, .38f, .40f } );
                 emit( x, z, .98f, .18f, .25f, .39f, metal );
                 emit( x, z, .18f, .98f, .25f, .39f, metal );
+                if( !part.broken && ( part.mount_y == shape.z_min || part.mount_y == shape.z_max ) ) {
+                    const float side = part.mount_y == shape.z_min ? -.41f : .41f;
+                    emit( x, z + side, 1.f, .085f, .22f, .36f, profile.paint );
+                    emit( x, z + side, 1.f, .13f, .36f, .39f, shade_paint( metal, 1.18f ) );
+                }
                 if( !part.broken && part.id == "xlframe" ) {
                     emit( x, z, .96f, .96f, .39f, .45f, shade_paint( metal, .85f ) );
                 }
@@ -4292,7 +4721,26 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                 const bool side_window = part.kind == role::window && !tall_lateral &&
                                          part.id.find( "windshield" ) == std::string::npos;
                 if( part.kind == role::window && !side_window ) {
-                    const auto pane = modular_glass_quad( v, part, rise, tall_lateral );
+                    const bool front = standalone_windshield( shape, part );
+                    const auto run = front ? standalone_run( v, profile, shape, part ) :
+                                     std::optional<glass_quad>( modular_glass_quad( v, part, rise, tall_lateral ) );
+                    if( !run ) {
+                        continue;
+                    }
+                    const auto &pane = *run;
+                    if( boat && !amphibious && front ) {
+                        const color3 seal{ .15f, .21f, .23f };
+                        for( int i : { 0, 1 } ) {
+                            const auto &p = pane[i];
+                            bike_beam( { p.x - .20f, connected_shell ? .35f : .12f, p.z }, p, .065f, seal );
+                            if( connected_shell ) {
+                                const auto &top = pane[3 - i];
+                                bike_beam( top, { top.x, 1.42f + rise, top.z }, .065f, seal );
+                            }
+                        }
+                        emit( pane[0].x - .065f, ( pane[0].z + pane[1].z ) * .5f, .17f,
+                              pane[1].z - pane[0].z, .79f, .89f, seal );
+                    }
                     const color3 trim{ .26f, .29f, .31f };
                     for( std::size_t i = 0; i < pane.size(); ++i ) {
                         if( !part.broken || i == 0 ) {
@@ -4315,8 +4763,16 @@ gpu_vehicle_counts append_gpu_vehicle_geometry( const fp3d_snapshot::scene_snaps
                         const auto sticker = [&]( const auto &art, float width, float bottom, float top ) {
                             emit_door_sticker( sink, art, width, bottom, top );
                         };
-                        emit_armor( part, part_paint( &part,
-                                    { .47f * damage, .50f * damage, .53f * damage } ), uv, emit, sticker );
+                        const auto &cell = profile.cells.at( {part.mount_x, part.mount_y} );
+                        const auto metal = part_paint( &part,
+                                           { .47f * damage, .50f * damage, .53f * damage } );
+                        if( cell.window_art && standalone_windshield( shape, *cell.window_art ) ) {
+                            // On an open chassis, terminate add-on armor at the sill.
+                            emit( 0, 0, part.broken ? .35f : .88f, .13f, .30f,
+                                  part.broken ? .55f : .85f, metal );
+                        } else {
+                            emit_armor( part, metal, uv, emit, sticker );
+                        }
                     }
                     for( size_t i = before; i < mesh.vertices.size(); ++i ) {
                         auto &vertex = mesh.vertices[i];
@@ -4601,7 +5057,14 @@ unsigned append_gpu_vehicle_glass( const fp3d_snapshot::scene_snapshot &scene,
             emit_glass_quad( sink, quad, clear_tint ? *clear_tint : tint, art );
             ++count;
         };
-        if( shape.usable ) {
+        std::optional<aircraft::airframe> air;
+        if( shape.aircraft ) {
+            air.emplace( *v, profile );
+            const auto skip = []( const auto &... ) {};
+            aircraft::emit_shell<true>( *air, skip, skip, [&]( const glass_quad &pane ) {
+                append( pane, { .20f, .38f, .48f, .40f } );
+            }, skip );
+        } else if( shape.usable ) {
             const auto eye = transform.local_eye( camera );
             for( const auto &pane : closed_glass_panes( *v, profile, shape, eye ) ) {
                 append( pane, { .29f, .46f, .56f, .32f } );
@@ -4612,11 +5075,20 @@ unsigned append_gpu_vehicle_glass( const fp3d_snapshot::scene_snapshot &scene,
                 ( part.kind == role::window && native_door_open( profile, part.mount_x, part.mount_y ) ) ) {
                 continue;
             }
-            if( !part.open && shape.usable && ( end_glass( *v, profile, shape, part ) ||
+            if( air && air->covers( part ) ) {
+                continue;
+            }
+            if( !air && !part.open && shape.usable && ( end_glass( *v, profile, shape, part ) ||
                 ( shape.rows.count( part.mount_x ) &&
                   has_visual_side_glass( profile, shape, part.mount_x, part.mount_y ) &&
                   ( part.mount_y == shape.rows.at( part.mount_x ).first ||
                     part.mount_y == shape.rows.at( part.mount_x ).second ) ) ) ) {
+                continue;
+            }
+            if( standalone_windshield( shape, part ) ) {
+                if( const auto run = standalone_run( *v, profile, shape, part ) ) {
+                    append( *run, modular_glass_tint( false ) );
+                }
                 continue;
             }
             const auto art = clear_tint ? std::nullopt :

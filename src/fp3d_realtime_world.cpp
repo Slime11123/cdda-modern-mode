@@ -1897,7 +1897,17 @@ bool game::run_realtime_world( int day_minutes )
         const bool modern_ui = fp3d_compositor::uses_hud();
         if( !panel && !tile_menu && input.focused && uquit != QUIT_WATCH &&
             !fp3d_multiplayer::chat::typing() && !ImGui::GetIO().WantTextInput ) {
-            if( input.classic_action == ACTION_LOOK && ( u.activity || authority.local_travel_active() ) ) {
+            if( u.controlling_vehicle && ( input.classic_action == ACTION_MOVE_UP ||
+                                          input.classic_action == ACTION_MOVE_DOWN ) ) {
+                // Both control profiles and the HUD use the station-bound device
+                // path. Never run the on-foot vertical movement action as a pilot.
+                const auto *car = fp3d_input::vehicle_controls_at( u, m );
+                if( car && !car->rotors.empty() && !pending_drive && authority.can_start_interaction() ) {
+                    pending_drive.emplace( fp3d_interaction::vehicle_panel_target( u, m, u.pos_bub( m ), true ),
+                                           input.classic_action == ACTION_MOVE_UP ? driving_action::ascend :
+                                           driving_action::descend );
+                }
+            } else if( input.classic_action == ACTION_LOOK && ( u.activity || authority.local_travel_active() ) ) {
                 input.cancel_pressed = true;
             } else if( input.classic_action == ACTION_USE && modern_ui ) {
                 open_panel( fp3d_modern_ui::use_item_page );

@@ -50,7 +50,8 @@ inline constexpr std::array<panel_setting, 12> panel_settings = {{
     }};
 // A nonzero offer also releases relative mouse capture while the button is visible.
 inline std::uint64_t displayed_work_offer = 0;
-enum class command { work_speed, cancel_activity, vehicle_control, vehicle_devices, stop_waiting, wait, wait_five, sleep };
+enum class command { work_speed, cancel_activity, vehicle_control, vehicle_devices, stop_waiting, wait, wait_five, sleep,
+                     vehicle_ascend, vehicle_descend };
 bool is_waiting( const avatar &you );
 struct activity_view {
     std::string title;
@@ -77,6 +78,9 @@ struct vehicle_view {
     float speed_fraction = 0.f;
     std::vector<std::string> status;
     bool controlling = false;
+    bool flight_ready = false;
+    bool airborne = false;
+    std::string flight_label( bool up ) const;
 };
 std::optional<vehicle_view> vehicle_status( const avatar &you, map &here );
 vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &car );

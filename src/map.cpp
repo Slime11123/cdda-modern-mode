@@ -2,6 +2,7 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_regression.h"
+#include "fp3d_debris.h"
 #endif
 #include "fp3d_compositor.h"
 #include "fp3d_door_activity.h"
@@ -71,6 +72,7 @@
 #include "lightmap.h"
 #include "line.h"
 #include "planar_visibility.h"
+#include "realtime_aircraft_sight.h"
 #include "magic_ter_furn_transform.h"
 #include "map_iterator.h"
 #include "map_memory.h"
@@ -3182,7 +3184,15 @@ void map::drop_vehicle( const tripoint_bub_ms &p )
     if( !vp ) {
         return;
     }
-    vp->vehicle().is_falling = true;
+    vehicle &veh = vp->vehicle();
+    // A dirty support tile is only a request to recheck gravity. Realtime
+    // flight doesn't run vehmove() to clear this flag before the next step.
+    // Keep lift while a seated pilot momentarily releases the controls.
+    if( get_creature_tracker().continuous_projection() && veh.is_flying_in_air() &&
+        veh.engine_on && !veh.rotors.empty() && veh.has_sufficient_rotorlift( *this ) ) {
+        return;
+    }
+    veh.is_falling = true;
     set_seen_cache_dirty( p );
 }
 
@@ -4185,6 +4195,18 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
         smash_ter = true;
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const auto hit_door = [&]() {
+        if( params.strength <= 0 || params.destroy ) {
+            return;
+        }
+        if( smash_furn && fp3d_door_activity::map_door( furnid ) ) {
+            fp3d_debris::broken( *this, p, furnid.id.str(), true );
+        } else if( !smash_furn && fp3d_door_activity::map_door( terid ) ) {
+            fp3d_debris::broken( *this, p, terid.id.str(), true );
+        }
+    };
+#endif
     // Floor bashing check
     // Only allow bashing floors when we want to bash floors and we're in z-level mode
     // Unless we're destroying, then it gets a little weird
@@ -4214,6 +4236,9 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
     if( !bash || ( bash->destroy_only && !params.destroy ) ) {
         // Nothing bashable here
         if( impassable( p ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            hit_door();
+#endif
             if( !params.silent ) {
                 sounds::sound( p, 18, sounds::sound_t::combat, _( "thump!" ),
                                false, "smash_fail", "default" );
@@ -4278,6 +4303,9 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
     }
 
     if( !params.destroy && !success ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        hit_door();
+#endif
         if( sound_fail_vol == -1 ) {
             sound_volume = 12;
         } else {
@@ -4375,7 +4403,15 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
                         if( centers.count( cur_id.id() ) > 0 ) {
                             // Found same center, wreck current tile
                             spawn_items( p, item_group::items_from( tent_recur_bash->drop_group, calendar::turn ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                            const furn_id old = frn;
+#endif
                             furn_set( pt, tent_recur_bash->furn_set );
+#if defined(TILES) && defined(ENABLE_FP3D)
+                            if( pt != p && furn( pt ) != old ) {
+                                fp3d_debris::broken( *this, pt, old.id().str() );
+                            }
+#endif
                             break;
                         }
                     }
@@ -4461,6 +4497,20 @@ void map::bash_ter_furn( const tripoint_bub_ms &p, bash_params &params, bool rep
         ter_set( p, roof );
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    // Require a real change after the final replacement. Opening a door,
+    // cumulative damage, map generation and moving furniture are not breaks.
+    if( smash_furn && furn( p ).id() != furnid.id && !furnid.has_flag( ter_furn_flag::TFLAG_PLANT ) &&
+        !furnid.has_flag( ter_furn_flag::TFLAG_RUBBLE ) ) {
+        fp3d_debris::broken( *this, p, furnid.id.str() );
+    } else if( smash_ter && ter( p ).id() != terid.id &&
+               !terid.has_flag( ter_furn_flag::TFLAG_TREE ) &&
+               !terid.has_flag( ter_furn_flag::TFLAG_SHRUB ) &&
+               !terid.has_flag( ter_furn_flag::TFLAG_DIGGABLE ) &&
+               !terid.has_flag( ter_furn_flag::TFLAG_NATURAL_UNDERGROUND ) ) {
+        fp3d_debris::broken( *this, p, terid.id.str() );
+    }
+#endif
     if( bash->explosive > 0 ) {
         explosion_handler::explosion( nullptr, p, bash->explosive, 0.8, false );
     }
@@ -4753,6 +4803,17 @@ double map::shoot( const tripoint_bub_ms &p, projectile &proj, const bool hit_it
                         destroyed = true;
                     }
                 }
+#if defined(TILES) && defined(ENABLE_FP3D)
+                if( !destroyed && initial_damage > 0 ) {
+                    const auto &f = furn( p ).obj();
+                    const auto &t = ter( p ).obj();
+                    if( &data == &f && fp3d_door_activity::map_door( f ) ) {
+                        fp3d_debris::broken( *this, p, f.id.str(), true );
+                    } else if( &data == &t && fp3d_door_activity::map_door( t ) ) {
+                        fp3d_debris::broken( *this, p, t.id.str(), true );
+                    }
+                }
+#endif
                 if( dam <= 0 && get_player_view().sees( *this,  p ) ) {
                     add_msg( _( "The shot is stopped by the %s!" ), data.name() );
                 }
@@ -4855,7 +4916,7 @@ bool map::hit_with_acid( const tripoint_bub_ms &p )
     if( passable( p ) ) {
         return false;    // Didn't hit the tile!
     }
-    const ter_id &t = ter( p );
+    const ter_id t = ter( p );
     if( t == ter_t_wall_glass || t == ter_t_wall_glass_alarm ||
         t == ter_t_vat ) {
         ter_set( p, ter_t_floor );
@@ -4884,6 +4945,11 @@ bool map::hit_with_acid( const tripoint_bub_ms &p )
     } else if( t == ter_t_card_science || t == ter_t_card_military || t == ter_t_card_industrial ) {
         ter_set( p, ter_t_card_reader_broken );
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( ter( p ) != t ) {
+        fp3d_debris::broken( *this, p, t.id().str() );
+    }
+#endif
     return true;
 }
 
@@ -7734,8 +7800,15 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
         bresenham_slope = 0;
         return false; // Out of range!
     }
+    const auto *cabin = with_fields ? realtime::aircraft_sight::at( *this, F ) : nullptr;
+    if( cabin && F.z() == T.z() ) {
+        return planar_visibility::clear_interior( F.xy(), T.xy(), bresenham_slope,
+        [cabin]( int x, int y ) {
+            return cabin->transparency[x][y] > LIGHT_TRANSPARENCY_SOLID;
+        } );
+    }
     const point key = sees_cache_key( F, T );
-    if( allow_cached ) {
+    if( allow_cached && !cabin ) {
         char cached = skew_cache.get( key, -1 );
         if( cached != -1 ) {
             return cached > 0;
@@ -7778,9 +7851,16 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
         return visible;
     }
 
+    const auto transparent = [&]( const tripoint_bub_ms &p ) {
+        return cabin && p.z() == F.z() ? cabin->transparency[p.x()][p.y()] > LIGHT_TRANSPARENCY_SOLID :
+               ( this->*f_transparent )( p );
+    };
+    const auto floor_blocks = [&]( const tripoint_bub_ms &p ) {
+        return cabin ? cabin->blocks_vertical( p ) : has_floor_or_support( p );
+    };
     tripoint_bub_ms last_point = F;
     bresenham( F, T, bresenham_slope, 0,
-    [this, f_transparent, &visible, &T, &last_point]( const tripoint_bub_ms & new_point ) {
+    [&transparent, &floor_blocks, &visible, &T, &last_point]( const tripoint_bub_ms & new_point ) {
         // Exit before checking the last square if it's not a vertical transition,
         // it's still visible even if opaque.
         if( new_point == T && last_point.z() == T.z() ) {
@@ -7789,16 +7869,16 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
 
         // TODO: Allow transparent floors (and cache them!)
         if( new_point.z() == last_point.z() ) {
-            if( !( this->*f_transparent )( new_point ) ) {
+            if( !transparent( new_point ) ) {
                 visible = false;
                 return false;
             }
         } else {
             const int max_z = std::max( new_point.z(), last_point.z() );
-            if( ( has_floor_or_support( { point_bub_ms( new_point.xy() ), max_z } ) ||
-                  !( this->*f_transparent )( { point_bub_ms( new_point.xy() ), last_point.z()} ) ) &&
-                ( has_floor_or_support( { point_bub_ms( last_point.xy() ), max_z } ) ||
-                  !( this->*f_transparent )( { point_bub_ms( last_point.xy() ), new_point.z()} ) ) ) {
+            if( ( floor_blocks( { point_bub_ms( new_point.xy() ), max_z } ) ||
+                  !transparent( { point_bub_ms( new_point.xy() ), last_point.z()} ) ) &&
+                ( floor_blocks( { point_bub_ms( last_point.xy() ), max_z } ) ||
+                  !transparent( { point_bub_ms( last_point.xy() ), new_point.z()} ) ) ) {
                 visible = false;
                 return false;
             }
@@ -7807,7 +7887,9 @@ bool map::sees( const tripoint_bub_ms &F, const tripoint_bub_ms &T, const int ra
         last_point = new_point;
         return true;
     } );
-    skew_cache.insert( 100000, key, visible ? 1 : 0 );
+    if( !cabin ) {
+        skew_cache.insert( 100000, key, visible ? 1 : 0 );
+    }
     return visible;
 }
 
@@ -7906,9 +7988,10 @@ int map::ledge_coverage( const tripoint_bub_ms &viewer_p, const tripoint_bub_ms 
         low_p = viewer_p;
     }
     tripoint_bub_ms ledge_p = high_p;
-    bresenham( tripoint_bub_ms( low_p.xy(), high_p.z() ), high_p, 0, 0, [this,
+    const auto *cabin = realtime::aircraft_sight::at( *this, high_p );
+    bresenham( tripoint_bub_ms( low_p.xy(), high_p.z() ), high_p, 0, 0, [this, cabin,
     &ledge_p]( const tripoint_bub_ms & new_point ) {
-        if( dont_draw_lower_floor( new_point ) ) {
+        if( cabin ? cabin->floor[new_point.x()][new_point.y()] : dont_draw_lower_floor( new_point ) ) {
             ledge_p = new_point;
             return false;
         }

@@ -7,6 +7,7 @@
 #include "realtime_elevator.h"
 #include "trap.h"
 #include "realtime_regions.h"
+#include "realtime_messages.h"
 #include "realtime_saved_seat.h"
 #include "activity_handlers.h"
 #include "activity_actor_definitions.h"
@@ -199,9 +200,9 @@ tripoint_abs_ms projected_origin( const vehicle_pose &pose, int z )
 
 // A ramp changes a mount's layer once, when its center first enters the transition tile.
 tripoint_abs_ms on_entering_tile( const map &here, const tripoint_abs_ms &previous,
-                                 const point_abs_ms &xy )
+                                 const point_abs_ms &xy, bool airborne = false )
 {
-    if( !here.supports_zlevels() || xy == previous.xy() ) {
+    if( airborne || !here.supports_zlevels() || xy == previous.xy() ) {
         return tripoint_abs_ms( xy, previous.z() );
     }
     const tripoint_bub_ms entry = here.get_bub( tripoint_abs_ms( xy, previous.z() ) );
@@ -221,7 +222,8 @@ std::optional<vehicle_contact> find_contact( map &here, const vehicle &veh, cons
         return vehicle_contact{ origin };
     }
     const rotation previous_axes = axes( previous_pose.heading );
-    const bool afloat = !veh.floating.empty() && veh.can_float( here );
+    const bool airborne = veh.is_flying_in_air();
+    const bool afloat = !airborne && !veh.floating.empty() && veh.can_float( here );
     for( auto &entry : mounts ) {
         mount_step &mount = entry.second;
         const auto before = part_footprint( previous_pose, entry.first - veh.pivot_anchor[0], previous_axes );
@@ -230,14 +232,14 @@ std::optional<vehicle_contact> find_contact( map &here, const vehicle &veh, cons
         const double y = part.y;
         const int tile_x = static_cast<int>( std::floor( x ) );
         const int tile_y = static_cast<int>( std::floor( y ) );
-        mount.next = on_entering_tile( here, mount.previous, point_abs_ms( tile_x, tile_y ) );
+        mount.next = on_entering_tile( here, mount.previous, point_abs_ms( tile_x, tile_y ), airborne );
         if( const vehicle_obstacle *other = find_vehicle_contact( part, before, mount.next.z(), other_parts ) ) {
             return vehicle_contact{ mount.next, mount.part, nullptr, other->owner, other->part };
         }
         for( int tx = tile_x - 1; tx <= tile_x + 1; ++tx ) {
             for( int ty = tile_y - 1; ty <= tile_y + 1; ++ty ) {
                 const tripoint_abs_ms abs = tx == tile_x && ty == tile_y ? mount.next :
-                                            on_entering_tile( here, mount.previous, point_abs_ms( tx, ty ) );
+                                            on_entering_tile( here, mount.previous, point_abs_ms( tx, ty ), airborne );
                 const tripoint_bub_ms tile = here.get_bub( abs );
                 const bool hits_tile = overlaps( tx + 0.5 - x, ty + 0.5 - y, r, 0.5 );
                 if( !here.inbounds( tile ) ) {
@@ -251,10 +253,13 @@ std::optional<vehicle_contact> find_contact( map &here, const vehicle &veh, cons
                     if( here.impassable_ter_furn( tile ) || here.get_impassable_field_at( tile ) ) {
                         return vehicle_contact{ abs, mount.part };
                     }
-                    if( ( !here.has_floor( tile ) && !( afloat && water ) ) ||
+                    if( airborne && !here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_FLOOR, tile ) ) {
+                        return vehicle_contact{ abs };
+                    }
+                    if( !airborne && ( ( !here.has_floor( tile ) && !( afloat && water ) ) ||
                         ( here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, tile ) && !afloat ) ||
                         ( afloat && veh.wheelcache.empty() && !water &&
-                          here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, here.get_bub( mount.previous ) ) ) ) {
+                          here.has_flag( ter_furn_flag::TFLAG_SWIMMABLE, here.get_bub( mount.previous ) ) ) ) ) {
                         return vehicle_contact{ abs };
                     }
                     const auto other = here.veh_at( tile );
@@ -360,7 +365,9 @@ bool project_parts( map &here, vehicle &veh, const vehicle_pose &pose, const tri
             const chassis_tile footprint = part_footprint( pose, part.mount - veh.pivot_anchor[0], r );
             const point_abs_ms projected( static_cast<int>( std::floor( footprint.x ) ),
                                           static_cast<int>( std::floor( footprint.y ) ) );
-            part.precalc[1] = on_entering_tile( here, veh.abs_part_pos( part ), projected ) - origin;
+            const auto next = veh.is_flying_in_air() ? tripoint_abs_ms( projected, origin.z() ) :
+                              on_entering_tile( here, veh.abs_part_pos( part ), projected );
+            part.precalc[1] = next - origin;
         }
         split |= !part.is_fake && part.precalc[1].z() != 0;
         changed |= part.precalc[0] != part.precalc[1];
@@ -491,12 +498,16 @@ void resolve_contact( map &here, vehicle &veh, const vehicle_contact &contact )
 
 static bool has_propulsion_support( map &here, const vehicle &veh )
 {
+    if( veh.is_flying_in_air() ) {
+        return veh.is_rotorcraft( here );
+    }
     return veh.is_watercraft() ? veh.can_float( here ) : veh.valid_wheel_config( here );
 }
 
 bool supports_continuous_ground_motion( const vehicle &veh )
 {
-    return !veh.is_flying_in_air() && !veh.is_falling && ( !veh.is_in_water( true ) || !veh.floating.empty() );
+    return !veh.is_falling && ( veh.is_flying_in_air() || !veh.is_in_water( true ) ||
+                                !veh.floating.empty() );
 }
 
 std::set<tripoint_abs_ms> elevator_footprint( const vehicle &veh )
@@ -1543,13 +1554,92 @@ static int driver_controls( const avatar &you, const vehicle &veh )
     return seat < 0 ? -1 : veh.avail_part_with_feature( veh.part( seat ).mount, "CONTROLS" );
 }
 
+bool change_altitude( avatar &you, map &area, vehicle &veh, int dz )
+{
+    const scoped_player_messages recipient( &you );
+    if( ( dz != 1 && dz != -1 ) || driven_vehicle( area, you ) != &veh ||
+        driver_controls( you, veh ) < 0 || you.activity || you.is_dead_state() || you.in_sleep_state() ||
+        !veh.engine_on || veh.is_locked || veh.is_towed() || veh.is_towing() ||
+        veh.is_falling || veh.skidding || veh.is_on_ramp || veh.vertical_velocity ||
+        ( dz < 0 && !veh.is_flying_in_air() ) || veh.rotors.empty() ) {
+        return false;
+    }
+    if( !veh.can_control_in_air( you ) ) {
+        add_msg( m_info, _( "You have no idea how to make the vehicle fly." ) );
+        return false;
+    }
+    // Damage may prohibit the next takeoff. A pilot who still has lift
+    // must be able to descend to a safe surface without repairing in flight.
+    if( ( dz > 0 && !veh.is_flyable() ) || !veh.is_rotorcraft( area ) ) {
+        add_msg( m_info, _( "This vehicle doesn't look very airworthy." ) );
+        return false;
+    }
+    if( vehicle_in_motion( veh ) ) {
+        add_msg( m_info, _( "You must stop the vehicle first." ) );
+        return false;
+    }
+    const tripoint_rel_ms shift( 0, 0, dz );
+    const auto origin = veh.pos_abs() + shift;
+    if( origin.z() < -OVERMAP_DEPTH || origin.z() >= OVERMAP_HEIGHT ) {
+        return false;
+    }
+    const auto column = vehicle_column( area );
+    map &here = column ? *column : area;
+    const swap_map context( here );
+    if( !here.supports_zlevels() || !here.inbounds( origin ) || !veh.is_rotorcraft( here ) ) {
+        return false;
+    }
+    // Include fake edge parts and keep every occupied seat on the same chassis.
+    // Reject partial landings and solid roofs, even when the pivot is over open air.
+    const bool airborne = here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_FLOOR, here.get_bub( origin ) );
+    std::map<point_rel_ms, mount_step> mounts;
+    // Inactive edge tiles also appear in get_points() during native landing checks.
+    // They must change level with the rotorcraft, even if they activate only after a turn.
+    for( const vpart_reference &vp : veh.get_all_parts_with_fakes( true ) ) {
+        const vehicle_part &p = vp.part();
+        if( p.removed || mounts.count( p.mount ) ) {
+            continue;
+        }
+        const auto to = veh.abs_part_pos( p ) + shift;
+        const auto tile = here.get_bub( to );
+        if( !here.inbounds( tile ) || to.z() != origin.z() ||
+            here.has_flag_ter_or_furn( ter_furn_flag::TFLAG_NO_FLOOR, tile ) != airborne ||
+            ( !airborne && ( dz > 0 || here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, tile ) ) ) ||
+            here.get_impassable_field_at( tile ) || guest_at( to ) ) {
+            return false;
+        }
+        mounts.emplace( p.mount, mount_step{ static_cast<int>( vp.part_index() ), to, to } );
+    }
+    if( !( dz > 0 ? veh.check_heli_ascend( here, you ) : veh.check_heli_descend( here, you ) ) ) {
+        return false;
+    }
+    const bool flying = veh.is_flying_in_air();
+    veh.set_flying( airborne );
+    if( !project_parts( here, veh, ground_vehicle_pose( veh ), origin, mounts, {} ) ) {
+        veh.set_flying( flying );
+        return false;
+    }
+    cancel_cruise( veh );
+    veh.check_falling_or_floating();
+    veh.consume_realtime_drive( here, 1000 );
+    if( column ) {
+        refresh_region( area );
+        for( const auto &view : active_regions() ) {
+            if( view.get() != &area && view->inbounds( origin ) ) {
+                refresh_region( *view );
+            }
+        }
+    }
+    return true;
+}
+
 static bool drive_ready( map &here, const avatar &you, vehicle &veh )
 {
     return you.in_vehicle && you.controlling_vehicle && !you.is_dead_state() &&
            !you.in_sleep_state() && !you.is_blind() && veh.realtime_entity_id &&
            veh.engine_on && !veh.is_locked && !veh.skidding && !veh.is_towed() && !veh.is_towing() &&
-           supports_continuous_ground_motion( veh ) && has_propulsion_support( here, veh ) &&
-           veh.steering_effectiveness( here ) > 0 && veh.safe_velocity( here ) > 0 &&
+           !veh.is_flying_in_air() && supports_continuous_ground_motion( veh ) &&
+           has_propulsion_support( here, veh ) && veh.steering_effectiveness( here ) > 0 && veh.safe_velocity( here ) > 0 &&
            driver_controls( you, veh ) >= 0;
 }
 
@@ -1716,7 +1806,7 @@ bool rejoin_seat( map &area, avatar &rider, const saved_seat &saved )
 bool can_board_mount( const map &here, vehicle &veh, int index, int z )
 {
     return index >= 0 && index < veh.part_count() && !vehicle_in_motion( veh ) &&
-           veh.vertical_velocity == 0 && supports_continuous_ground_motion( veh ) &&
+           veh.vertical_velocity == 0 && !veh.is_flying_in_air() && supports_continuous_ground_motion( veh ) &&
            veh.abs_part_pos( index ).z() == z &&
            free_cabin_mount( here, veh, veh.part( index ).mount, z, nullptr ) == index;
 }
@@ -1912,7 +2002,8 @@ static bool open_door_at( const vehicle &veh, const point_rel_ms &mount )
 static bool walking_through_door( const vehicle &veh, int seat, const Character &who )
 {
     return open_door_at( veh, veh.part( seat ).mount ) && who.as_avatar() &&
-           !who.controlling_vehicle && !vehicle_in_motion( veh ) && !veh.vertical_velocity;
+           !who.controlling_vehicle && !vehicle_in_motion( veh ) && !veh.vertical_velocity &&
+           !veh.is_flying_in_air();
 }
 
 static bool walk_out_door( map &here, vehicle &veh, avatar &who, int seat, double dx, double dy );
@@ -1922,6 +2013,10 @@ bool cabin_stride( vehicle &veh, const Character &who, double dx, double dy )
     const int seat = passenger_seat( veh, who );
     if( seat < 0 || !supports_continuous_ground_motion( veh ) || std::hypot( dx, dy ) < 1e-7 ) {
         return false;
+    }
+    if( veh.is_flying_in_air() ) {
+        // A hovering cabin has zero horizontal speed but no walkable exterior.
+        return true;
     }
     const auto pose = ground_vehicle_pose( veh );
     const auto r = axes( pose.heading );
@@ -2330,7 +2425,7 @@ bool passenger_exit_clear( map &here, const avatar &you, const vehicle &veh,
                            const tripoint_bub_ms &tile )
 {
     if( !you.in_vehicle || you.controlling_vehicle || vehicle_in_motion( veh ) ||
-        veh.vertical_velocity != 0 || !supports_continuous_ground_motion( veh ) ) {
+        veh.vertical_velocity != 0 || veh.is_flying_in_air() || !supports_continuous_ground_motion( veh ) ) {
         return false;
     }
     const int seat = passenger_seat( veh, you );
@@ -2446,7 +2541,8 @@ bool can_take_vehicle_controls( const avatar &you, map &here, const vehicle &veh
 {
     static const trait_id wayfarer( "WAYFARER" );
     if( you.is_dead_state() || you.in_sleep_state() || you.is_mounted() || you.has_trait( wayfarer ) ||
-        !supports_continuous_ground_motion( veh ) || veh.is_locked || !veh.is_owned_by( you, true ) ) {
+        !supports_continuous_ground_motion( veh ) || veh.is_locked || !veh.is_owned_by( you, true ) ||
+        ( veh.is_flying_in_air() && ( !you.in_vehicle || !veh.can_control_in_air( you ) ) ) ) {
         return false;
     }
     // A second station on the same chassis does not confer a second driving slot.
@@ -2512,7 +2608,7 @@ bool interact_with_vehicle_controls( avatar &you, map &here, const tripoint_abs_
             veh->stop_autodriving( false );
             add_msg( m_info, _( "You let go of the controls." ) );
         };
-        if( vehicle_in_motion( *veh ) || veh->vertical_velocity != 0 ||
+        if( vehicle_in_motion( *veh ) || veh->is_flying_in_air() || veh->vertical_velocity != 0 ||
             !supports_continuous_ground_motion( *veh ) ) {
             // Release the wheel without ejecting the passenger or forcing a skid.
             if( !veh->realtime_pose ) {
@@ -3161,12 +3257,44 @@ static double take_shove_turn( vehicle &veh, double distance )
     return 0.0;
 }
 
+// The native wheel probes use track bearings in 45 degree increments. Test
+// those bearings, not the interpolated body angle, and retain the native
+// minimum axle support and track direction rules at points and curves.
+static double rail_bearing( map &here, const vehicle &veh, double heading, int steer )
+{
+    const double straight = std::round( heading / 45.0 ) * 45.0;
+    const auto score = [&]( double bearing ) {
+        int wheels = 0;
+        int axis = 0;
+        veh.precalculate_vehicle_turning( here, units::from_degrees( bearing ), true,
+                                          ter_furn_flag::TFLAG_RAIL, wheels, axis );
+        return veh.is_wheel_state_correct_to_turn_on_rails( wheels,
+                static_cast<int>( veh.rail_wheelcache.size() ), axis ) ? wheels : 0;
+    };
+    const double branch = straight + ( steer > 0 ? 45.0 : -45.0 );
+    const int preferred = score( branch );
+    if( steer && preferred ) {
+        return branch;
+    }
+    const int forward = score( straight );
+    if( forward == static_cast<int>( veh.rail_wheelcache.size() ) ) {
+        return straight;
+    }
+    const double opposite = 2.0 * straight - branch;
+    const int other = score( opposite );
+    if( forward >= std::max( preferred, other ) ) {
+        return straight;
+    }
+    return preferred >= other ? branch : opposite;
+}
+
 static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
                                  std::chrono::milliseconds elapsed, bool driver_ready,
                                  auto_driver *automatic = nullptr )
 {
     vehicle_pose pose = ground_vehicle_pose( veh );
-    if( !veh.floating.empty() && ( driver_ready || pose.speed != 0.0 ) ) {
+    const bool airborne = veh.is_flying_in_air();
+    if( !airborne && !veh.floating.empty() && ( driver_ready || pose.speed != 0.0 ) ) {
         const swap_map context( here );
         veh.check_falling_or_floating();
     }
@@ -3268,7 +3396,11 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
     const int throttle = cruise ? ( target > 0.0 ? 1 : -1 ) : driving ? -input.y : 0;
     const int speed = static_cast<int>( std::abs( pose.speed ) );
     double acceleration = 0.0;
-    if( throttle && veh.is_watercraft() && veh.can_float( here ) ) {
+    if( airborne ) {
+        if( throttle && veh.is_rotorcraft( here ) ) {
+            acceleration = std::max( 0, veh.rotor_acceleration( here, true, speed ) );
+        }
+    } else if( throttle && veh.is_watercraft() && veh.can_float( here ) ) {
         acceleration = std::max( 0, veh.water_acceleration( here, true, speed ) );
     } else if( throttle && !veh.is_in_water( true ) && veh.valid_wheel_config( here ) ) {
         acceleration = std::max( 0, veh.ground_acceleration( here, true, speed ) ) *
@@ -3309,13 +3441,14 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
         }
     }
     const double distance = pose.speed * tiles_per_second_per_velocity * dt;
-    // A paddle or propeller can turn a hull even at zero forward speed.
+    // A paddle, propeller or rotor can turn even at zero forward speed.
     // Use the normal swept footprint and rider displacement for pivots too.
     const bool helm = driving && !automatic && input.x && !input.brake &&
-                      veh.is_watercraft() && veh.can_float( here );
+                      ( airborne ? veh.is_rotorcraft( here ) : veh.is_watercraft() && veh.can_float( here ) );
     double rotation_step = distance * 8.0;
     if( helm && std::abs( rotation_step ) < 25.0 * dt &&
-        ( acceleration > 0.0 || veh.water_acceleration( here, true, speed ) > 0 ) ) {
+        ( acceleration > 0.0 || ( airborne ? veh.rotor_acceleration( here, true, speed ) :
+                                   veh.water_acceleration( here, true, speed ) ) > 0 ) ) {
         rotation_step = ( distance < 0.0 ? -25.0 : 25.0 ) * dt;
         if( !throttle ) {
             veh.consume_realtime_drive( here, static_cast<int>( elapsed.count() ) );
@@ -3323,6 +3456,12 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
     }
     double turn = driving ? input.x * rotation_step *
                   std::clamp( veh.steering_effectiveness( here ), 0.0f, 1.0f ) : 0.0;
+    std::optional<double> track;
+    if( !airborne && distance != 0 && !pull && !veh.skidding && veh.can_use_rails( here ) ) {
+        track = rail_bearing( here, veh, pose.heading, driving ? input.x : 0 );
+        const double limit = 45.0 * std::abs( distance );
+        turn = std::clamp( std::remainder( *track - pose.heading, 360.0 ), -limit, limit );
+    }
     if( !shove_turns.empty() ) {
         turn += take_shove_turn( veh, pull ? 0.0 : distance );
     }
@@ -3351,12 +3490,12 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
     for( int i = 0; i < substeps; ++i ) {
         const double heading = veh.skidding ? to_degrees( veh.move.dir() ) :
                                pose.heading + turn / ( 2 * substeps );
-        const rotation r = axes( pull ? pull->heading : heading );
+        const rotation r = axes( pull ? pull->heading : track.value_or( heading ) );
         vehicle_pose next = pose;
         next.heading = std::remainder( pose.heading + turn / substeps, 360.0 );
         next.x += r.c * distance / substeps;
         next.y += r.s * distance / substeps;
-        auto next_origin = on_entering_tile( here, origin, projected_origin( next, origin.z() ).xy() );
+        auto next_origin = on_entering_tile( here, origin, projected_origin( next, origin.z() ).xy(), airborne );
         contact = find_contact( here, veh, pose, next, next_origin, mounts, riders, other_parts, occupants );
         // Along a bank the bow or stern may be unable to swing out, while
         // propulsion parallel to the bank is still possible. Retry this
@@ -3367,7 +3506,7 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
             const rotation forward = axes( pose.heading );
             straight.x += forward.c * distance / substeps;
             straight.y += forward.s * distance / substeps;
-            const auto slid = on_entering_tile( here, origin, projected_origin( straight, origin.z() ).xy() );
+            const auto slid = on_entering_tile( here, origin, projected_origin( straight, origin.z() ).xy(), airborne );
             if( !find_contact( here, veh, pose, straight, slid, mounts, riders, other_parts, occupants ) ) {
                 next = straight;
                 next_origin = slid;
@@ -3522,7 +3661,7 @@ static void step_program( map &here, vehicle &veh, std::chrono::milliseconds ela
     // Native battery processing switches off power consumers on depletion.
     const auto controllers = veh.get_enabled_parts( "AUTOPILOT" );
     if( !veh.engine_on || veh.is_locked || veh.is_towed() || veh.is_towing() ||
-        veh.skidding || pose.speed < 0 || controllers.begin() == controllers.end() ||
+        veh.skidding || veh.is_flying_in_air() || pose.speed < 0 || controllers.begin() == controllers.end() ||
         !supports_continuous_ground_motion( veh ) || !has_propulsion_support( here, veh ) ||
         veh.steering_effectiveness( here ) <= 0 || veh.get_driver( here ) ||
         veh.is_following == veh.is_patrolling ) {

@@ -30,6 +30,8 @@
 #include "line.h"
 #include "map.h"
 #include "realtime_regions.h"
+#include "realtime_aircraft_sight.h"
+#include "realtime_vehicle.h"
 #include "map_iterator.h"
 #include "mapdata.h"
 #include "math_defines.h"
@@ -107,6 +109,17 @@ void map::add_light_from_items( const tripoint_bub_ms &p, const item_stack &item
 }
 
 // TODO: Consider making this just clear the cache and dynamically fill it in as is_transparent() is called
+static float field_transparency( float value, const field &fields )
+{
+    for( const auto &fld : fields ) {
+        const field_intensity_level &level = fld.second.get_intensity_level();
+        if( !level.transparent ) {
+            value *= level.translucency;
+        }
+    }
+    return value;
+}
+
 bool map::build_transparency_cache( const int zlev )
 {
     level_cache &map_cache = get_cache( zlev );
@@ -165,14 +178,7 @@ bool map::build_transparency_cache( const int zlev )
                     value *= sight_penalty;
                 }
                 float value_wo_fields = value;
-                for( const auto &fld : cur_submap->get_field( sp ) ) {
-                    const field_intensity_level &i_level = fld.second.get_intensity_level();
-                    if( i_level.transparent ) {
-                        continue;
-                    }
-                    // Fields are either transparent or not, however we want some to be translucent
-                    value = value * i_level.translucency;
-                }
+                value = field_transparency( value, cur_submap->get_field( sp ) );
                 // TODO: [lightmap] Have glass reduce light as well.
                 // Note, binary transluceny is implemented in build_vision_transparency_cache below
                 return std::make_pair( value, value_wo_fields );
@@ -813,12 +819,144 @@ static double player_vision_distance( const avatar &you, const tripoint_bub_ms &
     return std::sqrt( dx * dx + dy * dy );
 }
 
-static float realtime_direct_visibility( const level_cache &cache, double x0, double y0,
+std::unique_ptr<realtime::aircraft_sight> realtime::aircraft_sight::project(
+    const map &area, const avatar &viewer )
+{
+    if( !viewer.in_vehicle || !get_creature_tracker().continuous_projection() ||
+        !area.inbounds( viewer.pos_abs() ) || at( area, viewer.pos_bub( area ) ) ) {
+        return nullptr;
+    }
+    const vehicle *plane = passenger_vehicle( area, viewer );
+    if( !plane || !plane->is_flying_in_air() || !plane->realtime_pose ) {
+        return nullptr;
+    }
+    const int seat = passenger_seat( *plane, viewer );
+    if( seat < 0 ) {
+        return nullptr;
+    }
+    return std::unique_ptr<aircraft_sight>( new aircraft_sight( area, viewer, *plane, seat ) );
+}
+
+realtime::aircraft_sight::aircraft_sight( const map &here, const avatar &viewer,
+        const vehicle &car, int seat ) :
+    area( &here ), plane( &car ), eye( viewer.pos_bub( here ) )
+{
+    const level_cache &level = here.get_cache_ref( eye.z() );
+    transparency = &viewer == &get_avatar() ? level.vision_transparency_cache : level.transparency_cache;
+    floor = level.floor_cache;
+    if( eye.z() < OVERMAP_HEIGHT && here.supports_zlevels() ) {
+        roof = here.get_cache_ref( eye.z() + 1 ).floor_cache;
+    }
+    // Remove only our own projection over empty sky. Leave buildings, other
+    // vehicles, smoke and the roof of a vehicle underneath intact.
+    static const ter_str_id sky( "t_open_air" );
+    const float sky_transparency = LIGHT_TRANSPARENCY_OPEN_AIR * get_weather().weather_id->sight_penalty;
+    for( const vpart_reference &vp : car.get_all_parts_with_fakes( true ) ) {
+        const auto p = vp.pos_bub( here );
+        if( p.z() != eye.z() || !here.inbounds( p ) || here.ter( p ) != sky || here.has_furn( p ) ) {
+            continue;
+        }
+        const auto owner = here.veh_at( p );
+        if( owner && &owner->vehicle() != &car ) {
+            continue;
+        }
+        const int x = p.x();
+        const int y = p.y();
+        // On a peer's layer a different mount (e.g. a door) may have
+        // occupied this frame in the preceding pose. Restore the sky under
+        // the whole hull, not just today's opaque and boardable parts.
+        transparency[x][y] = field_transparency( sky_transparency, here.field_at( p ) );
+        const auto below = p + tripoint::below;
+        if( here.supports_zlevels() && here.inbounds( below ) &&
+            !here.veh_at( below ) && !here.has_flag_furn( ter_furn_flag::TFLAG_SUN_ROOF_ABOVE, below ) ) {
+            floor[x][y] = false;
+        }
+        const auto above = p + tripoint::above;
+        if( here.supports_zlevels() && here.inbounds( above ) && here.ter( above ) == sky &&
+            !here.has_furn( above ) && !here.veh_at( above ) &&
+            !here.has_flag_furn( ter_furn_flag::TFLAG_SUN_ROOF_ABOVE, p ) ) {
+            roof[x][y] = false;
+        }
+    }
+    // Quantize the difference, not the two endpoints. Crossing a tile now
+    // translates all cabin occluders together, even on a diagonal course.
+    const double angle = units::to_radians( units::from_degrees( car.realtime_pose->heading ) );
+    const double c = std::cos( angle );
+    const double s = std::sin( angle );
+    const auto project_mount = [&]( const point_rel_ms &mount ) {
+        const auto delta = mount - car.part( seat ).mount;
+        return point( std::lround( c * delta.x() - s * delta.y() ),
+                      std::lround( s * delta.x() + c * delta.y() ) );
+    };
+    // A gap filler switches on and off in world space as a rotated hull
+    // translates. Apply the same diagonal gap rule in seat space instead.
+    const auto fills_gap = [&]( const vehicle_part &fake, const point &offset ) {
+        if( fake.fake_part_to < 0 || fake.fake_part_to >= car.part_count() ) {
+            return false;
+        }
+        const point_rel_ms parent = car.part( fake.fake_part_to ).mount;
+        const point base = project_mount( parent );
+        for( const point &direction : { point::east, point::west } ) {
+            const auto neighbor = parent + direction;
+            const point p = project_mount( neighbor );
+            const point d = ( p - base ).abs();
+            const point side = ( p - offset ).abs();
+            if( d.x == 1 && d.y == 1 && side.x + side.y == 1 &&
+                !car.parts_at_relative( neighbor, true ).empty() ) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for( const vpart_reference &vp : car.get_all_parts_with_fakes( true ) ) {
+        const point offset = project_mount( vp.part().mount );
+        if( vp.part().is_fake && !fills_gap( vp.part(), offset ) ) {
+            continue;
+        }
+        const int x = eye.x() + offset.x;
+        const int y = eye.y() + offset.y;
+        if( !here.inbounds( point_bub_ms( x, y ) ) ) {
+            continue;
+        }
+        if( vp.has_feature( VPFLAG_BOARDABLE ) && !vp.part().is_broken() ) {
+            floor[x][y] = true;
+        }
+        if( vp.has_feature( VPFLAG_ROOF ) || vp.has_feature( VPFLAG_OPAQUE ) ) {
+            roof[x][y] = true;
+        }
+        if( vp.has_feature( VPFLAG_OPAQUE ) && !vp.part().is_broken() ) {
+            const int door = car.part_with_feature( vp.part_index(), VPFLAG_OPENABLE, true );
+            if( door < 0 || !car.part( door ).open ) {
+                transparency[x][y] = LIGHT_TRANSPARENCY_SOLID;
+            }
+        }
+    }
+    transparency[eye.x()][eye.y()] = LIGHT_TRANSPARENCY_OPEN_AIR;
+    current = this;
+}
+
+bool realtime::aircraft_sight::blocks_vertical( const tripoint_bub_ms &p ) const
+{
+    if( p.z() == eye.z() && area->inbounds( p ) ) {
+        if( floor[p.x()][p.y()] ) {
+            return true;
+        }
+        const auto at = area->veh_at( p );
+        if( at && &at->vehicle() == plane && !area->has_floor( p ) &&
+            !area->veh_at( p + tripoint::below ) ) {
+            return false;
+        }
+    }
+    return area->has_floor_or_support( p );
+}
+
+static float realtime_direct_visibility( const cata::mdarray<float, point_bub_ms> &transparency,
+        double x0, double y0,
         int x, int y, double distance )
 {
     const double depth = planar_visibility::optical_depth( x0, y0, x + 0.5, y + 0.5,
                          distance, LIGHT_TRANSPARENCY_OPEN_AIR, [&]( int i, int j ) {
-        return cache.vision_transparency_cache[i][j];
+        return transparency[i][j];
     } );
     return std::isfinite( depth ) ? static_cast<float>( std::exp( -depth ) ) : LIGHT_TRANSPARENCY_SOLID;
 }
@@ -827,8 +965,10 @@ void map::refresh_realtime_sight( const tripoint_bub_ms &origin, const avatar &v
 {
     auto &cache = get_cache( origin.z() );
     const auto &eye = viewer.realtime_tile_position();
-    const double x0 = origin.x() + eye[0];
-    const double y0 = origin.y() + eye[1];
+    const auto *plane = realtime::aircraft_sight::at( *this, origin );
+    const auto &transparency = plane ? plane->transparency : cache.vision_transparency_cache;
+    const double x0 = origin.x() + ( plane ? 0.5 : eye[0] );
+    const double y0 = origin.y() + ( plane ? 0.5 : eye[1] );
     const int radius = MAX_VIEW_DISTANCE;
     const int end_x = std::min( my_MAPSIZE * SEEX, origin.x() + radius + 1 );
     const int end_y = std::min( my_MAPSIZE * SEEY, origin.y() + radius + 1 );
@@ -844,7 +984,7 @@ void map::refresh_realtime_sight( const tripoint_bub_ms &origin, const avatar &v
                 seen = LIGHT_TRANSPARENCY_SOLID;
                 continue;
             }
-            seen = realtime_direct_visibility( cache, x0, y0, x, y, std::sqrt( squared ) );
+            seen = realtime_direct_visibility( transparency, x0, y0, x, y, std::sqrt( squared ) );
         }
     }
     cache.seen_cache[origin.x()][origin.y()] = VISIBILITY_FULL;
@@ -869,7 +1009,7 @@ static map::apparent_light_info evaluate_apparent_light( const level_cache &map_
         // An action may query sight before the next redraw. A small eye shift
         // can reveal or hide a corner, even if the distance hardly changes.
         seen = dist > MAX_VIEW_DISTANCE ? LIGHT_TRANSPARENCY_SOLID :
-               realtime_direct_visibility( map_cache, origin.x() + offset[0], origin.y() + offset[1],
+               realtime_direct_visibility( map_cache.vision_transparency_cache, origin.x() + offset[0], origin.y() + offset[1],
                                            p.x(), p.y(), dist );
     }
     const float camera = map_cache.camera_cache[p.x()][p.y()];
@@ -1265,6 +1405,17 @@ void map::build_seen_cache( const tripoint_bub_ms &origin, const int target_z, i
         cur_cache.seen_cache_dirty = false;
         if( origin.z() == z && cur_cache.no_floor_gaps ) {
             directions_to_cast = vertical_direction::UP;
+        }
+    }
+    const auto cabin = !camera && !cumulative && !penalty && this == &get_map() &&
+                       origin == get_avatar().pos_bub( *this ) ?
+                       realtime::aircraft_sight::project( *this, get_avatar() ) : nullptr;
+    if( cabin ) {
+        const int index = origin.z() + OVERMAP_DEPTH;
+        transparency_caches[index] = &cabin->transparency;
+        floor_caches[index] = &cabin->floor;
+        if( origin.z() < OVERMAP_HEIGHT ) {
+            floor_caches[index + 1] = &cabin->roof;
         }
     }
     if( origin.z() == target_z ) {

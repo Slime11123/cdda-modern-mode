@@ -97,7 +97,8 @@ void fp3d_menu::enable_worker_animations()
     for( const char *id : {
              "ANIMATIONS", "ANIMATION_PROJECTILES", "FP3D_SPRITE_WALK_ANIMATION",
              "FP3D_CREATURE_ANIMATION", "FP3D_CREATURE_ATTACK_ANIMATION",
-             "FP3D_MONSTER_FALL", "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_MONSTER_EVOLUTION"
+             "FP3D_MONSTER_FALL", "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_MONSTER_EVOLUTION",
+             "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE"
          } ) {
         get_options().get_option( id ).setValue( "true" );
     }
@@ -2221,6 +2222,12 @@ void options_manager::add_options_interface()
         add( "FP3D_2D_WATER", page_id, modern_option_text( "Flowing Water", "水面流动与微透明" ),
              modern_option_text( "Animate pixel ripples and show a hint of the bed through shallow water.",
                                  "水面泛起流动的像素波纹，浅水隐约透出水底纹理，深水和浑水透得更少。" ), false );
+        add( "FP3D_2D_DEBRIS", page_id, modern_option_text( "Destruction Particles", "建筑破坏粒子" ),
+             modern_option_text( "Show fragments when visible structures or furniture break in 2D. Always on in the animated menu background.",
+                                 "2D 视角下，墙体、门窗、家具等被破坏时飞出像素碎块。主界面动态背景始终显示此效果。" ), false );
+        add( "FP3D_2D_DOOR_SHAKE", page_id, modern_option_text( "Door Shake on Hit", "门受击摇晃" ),
+             modern_option_text( "In 2D, doors briefly shake when struck. Always on in the animated menu background.",
+                                 "2D 视角下，门受到攻击时短暂摇晃。主界面动态背景始终显示此效果。" ), false );
         add( "FP3D_2D_LIGHTING", page_id, modern_option_text( "Pixel Lighting", "像素光影" ),
              modern_option_text( "Show pixel shadows and pools of light from active lamps, fires, creatures and other emitters.",
                                  "显示像素投影、平滑环境光，以及灯具、火焰和发光生物周围的渐变光照。" ), false );

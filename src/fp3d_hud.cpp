@@ -18,6 +18,8 @@
 #include "magic.h"
 #include "fp3d_interaction.h"
 #include "fp3d_input.h"
+#include "action.h"
+#include "input_context.h"
 #include "fp3d_map.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_targeting.h"
@@ -275,12 +277,27 @@ std::optional<vehicle_view> vehicle_status( const avatar &you, map &here )
     return vehicle_status( you, here, *car );
 }
 
+std::string vehicle_view::flight_label( bool up ) const
+{
+    const input_context keys( "DEFAULTMODE", keyboard_mode::keycode );
+    const auto key = keys.get_desc( action_ident( up ? ACTION_MOVE_UP : ACTION_MOVE_DOWN ), 1 );
+    const char *label = !up ? fp3d_ui::text( "Descend / land", "下降 / 着陆" ) :
+                        airborne ? fp3d_ui::text( "Ascend", "上升" ) : fp3d_ui::text( "Take off", "起飞" );
+    return string_format( "%s [%s]", label, key );
+}
+
 vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &vehicle_data )
 {
     const vehicle *car = &vehicle_data;
     vehicle_view result;
     result.name = car->name;
     result.controlling = you.controlling_vehicle && car->player_in_control( here, you );
+    if( !car->rotors.empty() && get_creature_tracker().continuous_projection() ) {
+        result.airborne = car->is_flying_in_air();
+        result.flight_ready = result.controlling && car->engine_on && !car->skidding && !car->is_towed();
+        result.status.emplace_back( string_format( fp3d_ui::text( "Level %d", "高度 %d 层" ),
+                                    car->pos_abs().z() ) );
+    }
     const auto velocity = []( int speed ) {
         return string_format( "%d %s", static_cast<int>( convert_velocity( speed, VU_VEHICLE ) ),
                               velocity_units( VU_VEHICLE ) );

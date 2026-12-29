@@ -1072,7 +1072,11 @@ static std::optional<host_selection> show_multiplayer_preview(
                                           fp3d_multiplayer::chat::typing() );
         // A disconnect can also happen inside a nested guest dialog, before
         // the lobby loop samples was_playing.
-        if( panel.join_flow.admitted.id.empty() && ( was_playing || !is_main_menu_demo_active() ) ) {
+        // A guest can have loaded the world but still be waiting for a
+        // character or admission. Don't relaunch a second game in that gap.
+        if( panel.join_flow.admitted.id.empty() && !panel.join_flow.waiting &&
+            panel.join_flow.draft.empty() && !panel.join_flow.reconnecting() &&
+            ( was_playing || !is_main_menu_demo_active() ) ) {
             set_main_menu_demo_active( true );
             ui_manager::invalidate_all_ui_adaptors();
         }
@@ -1125,6 +1129,7 @@ static std::optional<host_selection> show_multiplayer_preview(
                                           "无法载入房间配置，请重新进入大厅。" ) );
                     continue;
             }
+            set_main_menu_demo_active( false );
             panel.join_flow.report_preparation( "loading" );
             const on_out_of_scope reset_status( [&] {
                 panel.join_flow.report_preparation( "waiting" );
@@ -1979,9 +1984,12 @@ bool main_menu::opening_screen()
     world_generator->set_active_world( nullptr );
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_compositor::set_input_context( "MAIN_MENU" );
-    // Reuse the sandbox prewarmed during window creation, or start a new
-    // session when returning from gameplay.
-    start_native_menu_demo();
+    // A queued world skips the title entirely. Do not spin up a second game
+    // while preparing a direct load or a replacement character.
+    const bool show_title = queued_world_to_load.empty() && queued_world_for_new_character.empty();
+    if( show_title ) {
+        start_native_menu_demo();
+    }
     on_out_of_scope restore_menu_demo( []() {
         set_main_menu_demo_active( false );
     } );
@@ -2000,7 +2008,7 @@ bool main_menu::opening_screen()
     // The backdrop is optional: show the menu as soon as its own data is ready.
     // The regular presentation path polls for a validated live frame.
     loading_ui::end_startup();
-    set_main_menu_demo_active( true );
+    set_main_menu_demo_active( show_title );
     bool first_menu_presentation = true;
 #endif
 
@@ -2107,10 +2115,12 @@ bool main_menu::opening_screen()
         if( first_menu_presentation ) {
             title_slide_start = std::chrono::steady_clock::now();
         }
-        // Present the title animation even while the sandbox backdrop is preparing.
-        if( is_main_menu_demo_active() ) {
-            ui.invalidate_ui();
+        // A cancelled character or failed load can return to this same
+        // menu instance. Only restart the producer once it is visible again.
+        if( !is_main_menu_demo_active() ) {
+            set_main_menu_demo_active( true );
         }
+        ui.invalidate_ui();
 #endif
         ui_manager::redraw();
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -2546,6 +2556,9 @@ bool main_menu::opening_screen()
                             }
                             if( start ) {
                                 break;
+                            }
+                            if( !is_main_menu_demo_active() ) {
+                                set_main_menu_demo_active( true );
                             }
                         }
                     }

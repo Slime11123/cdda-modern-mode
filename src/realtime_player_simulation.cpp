@@ -19,6 +19,9 @@
 #include "mattack_actors.h"
 #include "realtime_monster_fall.h"
 #include "realtime_evolution.h"
+#if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_debris.h"
+#endif
 #include "realtime_monster_life.h"
 #include "realtime_grab.h"
 #include "realtime_approach.h"
@@ -1613,6 +1616,9 @@ native_player_simulation::~native_player_simulation()
     life::revived.clear();
     life::local.clear();
     evolution::clear();
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_debris::reset();
+#endif
     reconcile_windows( owner, {} );
     for( const auto &entry : guests ) {
         forget_body( entry.second.body );
@@ -1632,7 +1638,7 @@ class guest_region final : public map
 {
     public:
         weather_manager local_weather;
-        guest_region() : map( MAPSIZE, false ) {
+        explicit guest_region( bool levels = false ) : map( MAPSIZE, levels ) {
             // Releasing a read-through view must not reload the host's NPCs.
             main_cleanup_override( false );
         }
@@ -2561,6 +2567,17 @@ static void advance_regions( int seconds )
         region_rain( *region, seconds );
         region->local_weather.clear_temp_cache();
     }
+}
+
+std::shared_ptr<map> vehicle_column( map &area )
+{
+    if( area.supports_zlevels() || !is_guest_region( area ) ) {
+        return {};
+    }
+    // Never change the main bubble or register a second ticking region.
+    auto column = std::make_shared<guest_region>( true );
+    column->load( area.get_abs_sub(), false, false );
+    return column;
 }
 
 void refresh_region( map &area )

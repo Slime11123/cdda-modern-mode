@@ -10,6 +10,8 @@
 #include "fp3d_pixel_effects.h"
 #include "fp3d_creature_motion.h"
 #include "fp3d_evolution.h"
+#include "fp3d_debris.h"
+#include "fp3d_debris_motion.h"
 #include "fp3d_zombie_speed.h"
 #include "fp3d_interaction.h"
 #include "cata_scope_helpers.h"
@@ -1647,6 +1649,8 @@ class pixel_water
 };
 } // namespace
 
+static thread_local fp3d_debris::shifts shaking_doors;
+
 bool cata_tiles::sprite_walk_redraw_due( uint64_t now ) const
 {
     return ( next_water_frame && now >= next_water_frame ) ||
@@ -1686,6 +1690,11 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 #endif
 #if defined(ENABLE_FP3D)
     const bool title_demo = is_native_menu_demo_worker();
+    shaking_doors.clear();
+    if( !skip_covered_map && !fp3d_compositor::view_3d() && !fp3d_debris::local.empty() ) {
+        shaking_doors = fp3d_debris::prepare( fp3d_debris::local, fp3d_debris::clock::now(), tile_width,
+                                             title_demo );
+    }
     animate_sprite_steps = !skip_covered_map && !fp3d_compositor::view_3d() &&
                            ( title_demo || get_option<bool>( fp3d_sprite_walk::option ) );
     if( animate_sprite_steps ) {
@@ -2360,6 +2369,30 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                 effects.add( here, ch, p, player_to_screen( p.xy() ) );
             } );
             next_weather_frame = effects.draw( renderer.get() );
+        }
+        auto &bursts = fp3d_debris::local;
+        const auto now = fp3d_debris::clock::now();
+        for( const auto &fx : bursts ) {
+            if( fx.shake ) {
+                continue;
+            }
+            const auto p = here.get_bub( fx.pos );
+            if( p.z() != center.z() || !here.inbounds( p ) ) {
+                continue;
+            }
+            const auto light = ch.visibility_cache[p.x()][p.y()];
+            if( !title_demo && would_apply_vision_effects( here.get_visibility( light, cache ) ) ) {
+                continue;
+            }
+            const point screen = player_to_screen( p.xy() );
+            draw_debris( fx.tile, screen.x + tile_width * .5f,
+                         screen.y + ( is_isometric() ? tile_height - tile_width * .25f : tile_height * .5f ),
+                         tile_width, std::chrono::duration<float, std::milli>( now - fx.created ).count(),
+                         fp3d_debris::seed_for( fx.pos.x(), fx.pos.y(), fx.tile ), light == lit_level::LOW );
+        }
+        if( !bursts.empty() ) {
+            sprite_walk_frame = SDL_GetTicks();
+            sprite_walk_frame_active = true;
         }
     }
 #endif
@@ -3519,7 +3552,7 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
     std::optional<tile_lookup_res> res;
 
     // translate from player-relative to screen relative tile position
-    const point screen_pos = player_to_screen( pos.xy() );
+    point screen_pos = player_to_screen( pos.xy() );
 
     if( retract < 0 && ( prevent_occlusion_transp || prevent_occlusion_retract ) ) {
         if( prevent_occlusion == 0 || disable_occlusion ) {
@@ -3934,6 +3967,16 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
     const bool prefer_vehicle_top = drawing_realtime_vehicles &&
                                     category == TILE_CATEGORY::VEHICLE_PART &&
                                     ll != lit_level::MEMORIZED;
+#if defined(ENABLE_FP3D)
+    if( !shaking_doors.empty() && ll != lit_level::MEMORIZED &&
+        ( category == TILE_CATEGORY::TERRAIN || category == TILE_CATEGORY::FURNITURE ) ) {
+        // A connected door may be drawn via a sub-tile or a looks_like alias.
+        // Match the underlying object, never the floor or occupant at that cell.
+        const auto &object = category == TILE_CATEGORY::TERRAIN ? here.ter( pos ).obj().id.str() :
+                             here.furn( pos ).obj().id.str();
+        screen_pos.x += fp3d_debris::shift( shaking_doors, here.get_abs( pos ), object );
+    }
+#endif
     draw_tile_at( display_tile, screen_pos, loc_rand, rota, ll,
                   nv_color_active, retract, height_3d, offset, prefer_vehicle_top );
 
@@ -3941,6 +3984,90 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
 }
 
 #if defined(ENABLE_FP3D)
+// Keep moving sprite edges inside their own atlas cell. Only guard the
+// exterior: insetting every limb or one-pixel strip would open seams.
+namespace
+{
+struct creature_uv {
+    float inset;
+    const SDL_Rect &src;
+    const SDL_Texture *tex;
+
+    creature_uv( SDL_Renderer *renderer, SDL_Texture *texture, const SDL_Rect &rect ) :
+        inset( 0.f ), src( rect ), tex( texture ) {
+        // SDL software geometry truncates source edges to whole texels.
+        // An inward offset there would erase the last column and row.
+        if( std::string_view( SDL_GetRendererName( renderer ) ) != "software" ) {
+            SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
+            SDL_GetTextureScaleMode( texture, &mode );
+            inset = mode == SDL_SCALEMODE_LINEAR ? .5f : .03125f;
+        }
+    }
+
+    float edge( float t, int origin, int size, int total ) const {
+        const float pos = t * size;
+        const float nearest = std::round( pos );
+        // Preserve fractional leg joints. Snap only floating point noise
+        // on exact pixel boundaries, including mirrored coordinates.
+        if( nearest >= inset && nearest <= size - inset && std::abs( pos - nearest ) < .0001f ) {
+            return fp3d_creature_attack::texel_edge( t, origin, size, total );
+        }
+        return ( origin + std::clamp( pos, inset, size - inset ) ) / total;
+    }
+
+    ImVec2 operator()( float u, float v ) const {
+        return { edge( u, src.x, src.w, tex->w ), edge( v, src.y, src.h, tex->h ) };
+    }
+
+    template<typename Emit>
+    void movement( int variant, int frame, bool mirror, Emit emit ) const {
+        using fp3d_creature_walk::movement_mesh;
+        if( !mirror || inset > 0 ) {
+            movement_mesh( variant, frame, mirror, false, emit );
+            return;
+        }
+        // SDL software triangles include the left boundary of a sloped quad.
+        // With reversed UVs this can read x == width. Draw the outer texel
+        // column forwards, keeping its original width, colour and silhouette.
+        struct corner {
+            float u, v, x, y;
+        };
+        corner q[4];
+        int n = 0;
+        movement_mesh( variant, frame, true, false, [&]( float u, float v, float x, float y ) {
+            q[n++] = { u, v, x, y };
+            if( n != 4 ) {
+                return;
+            }
+            n = 0;
+            auto &[a, b, c, d] = q;
+            const bool slope = a.x != d.x || b.x != c.x || a.y != b.y || c.y != d.y;
+            if( slope && a.u == 0 && d.u == 0 && b.u == c.u && b.u > 0 ) {
+                const float strip = std::min( b.u, 1.f / src.w );
+                const float t = strip / b.u;
+                const auto split = [t, strip]( corner l, corner r ) {
+                    return corner{ strip, l.v + t * ( r.v - l.v ),
+                                   l.x + t * ( r.x - l.x ), l.y + t * ( r.y - l.y ) };
+                };
+                const auto lo = split( a, b ), hi = split( d, c );
+                emit( strip, a.v, a.x, a.y );
+                emit( 0.f, lo.v, lo.x, lo.y );
+                emit( 0.f, hi.v, hi.x, hi.y );
+                emit( strip, d.v, d.x, d.y );
+                if( t == 1.f ) {
+                    return;
+                }
+                a = lo;
+                d = hi;
+            }
+            for( const auto &p : q ) {
+                emit( p.u, p.v, p.x, p.y );
+            }
+        } );
+    }
+};
+} // namespace
+
 bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FRect &rect,
                                   int variant, int frame, bool mirror,
                                   const fp3d_evolution::layer *growth ) const
@@ -3965,6 +4092,7 @@ bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FR
     }
     int count = 0;
     int used = 0;
+    const creature_uv sample( renderer.get(), sdl_texture_ptr.get(), srcrect );
     const auto vertex = [&]( float u, float v, float x, float y ) {
         if( mirror ) {
             u = 1.f - u;
@@ -3973,18 +4101,14 @@ bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FR
             vertices.resize( vertices.size() * 2 );
             indices.resize( indices.size() * 2 );
         }
-        const auto edge = [&]( float t, int offset, int size, int total ) {
-            return variant < 0 && !falling ? fp3d_creature_attack::texel_edge( t, offset, size, total ) :
-                   ( offset + t * size ) / total;
-        };
+        const auto uv = sample( u, v );
         const auto offset = [&]( float t, int size, float extent ) {
             return !growth && variant < 0 && !falling ? fp3d_creature_attack::pixel_offset( t, size, extent ) :
                    t * extent;
         };
         vertices[count++] = { { rect.x + offset( x, srcrect.w, rect.w ),
                 rect.y + offset( y, srcrect.h, rect.h ) }, { 1.f, 1.f, 1.f, 1.f },
-            { edge( u, srcrect.x, srcrect.w, sdl_texture_ptr->w ),
-              edge( v, srcrect.y, srcrect.h, sdl_texture_ptr->h ) } };
+            { uv.x, uv.y } };
         if( count % 4 == 0 ) {
             for( int i : { 0, 1, 2, 0, 2, 3 } ) {
                 indices[used++] = count - 4 + i;
@@ -3994,7 +4118,7 @@ bool texture::render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FR
     if( growth ) {
         growth->mesh( mirror, vertex );
     } else {
-        fp3d_creature_walk::movement_mesh( variant, frame, mirror, false, vertex );
+        sample.movement( variant, frame, mirror, vertex );
     }
     if( !SDL_RenderGeometry( renderer.get(), sdl_texture_ptr.get(), vertices.data(), count, indices.data(), used ) ) {
         return false;
@@ -4197,7 +4321,7 @@ bool cata_tiles::draw_sprite_at(
             }
         }
         if( !animated ) {
-            printErrorIf( !sprite_tex->render_quad( renderer, corners ), "SDL_RenderGeometry failed" );
+            printErrorIf( !sprite_tex->render_quad( renderer, corners, 1.f, true ), "SDL_RenderGeometry failed" );
         }
         height_3d += tile.height_3d;
         return true;
@@ -5937,6 +6061,140 @@ void cata_tiles::draw_peer_water( ImDrawList &list, const std::string &id, point
     }
 }
 
+void cata_tiles::draw_debris( const std::string &id, float x, float y, float size, float ms,
+                              unsigned seed, bool dim, ImDrawList *list ) const
+{
+    if( !tileset_ptr || size <= 0 || ms < 0 || ms >= fp3d_debris::duration.count() ) {
+        return;
+    }
+    const bool glass = id.find( "window" ) != std::string::npos || id.find( "glass" ) != std::string::npos;
+    const bool wood = id.find( "wood" ) != std::string::npos || id.find( "door" ) != std::string::npos ||
+                      id.find( "table" ) != std::string::npos || id.find( "bookcase" ) != std::string::npos;
+    const bool metal = id.find( "metal" ) != std::string::npos || id.find( "steel" ) != std::string::npos ||
+                       id.find( "bars" ) != std::string::npos;
+    const SDL_Color base = glass ? SDL_Color{ 158, 217, 231, 255 } :
+                           metal ? SDL_Color{ 156, 161, 171, 255 } :
+                           wood ? SDL_Color{ 173, 122, 76, 255 } : SDL_Color{ 157, 149, 136, 255 };
+    // Resolve on the displaying client, never send host atlas indices.
+    const auto category = furn_str_id( id ).is_valid() ? TILE_CATEGORY::FURNITURE : TILE_CATEGORY::TERRAIN;
+    auto found = find_tile_looks_like( id, category, "" );
+    if( found && found->tile().multitile ) {
+        for( const auto *suffix : { "_center", "_unconnected", "_edge" } ) {
+            auto tile = find_tile_with_season( found->id() + suffix );
+            if( tile && !tile->tile().fg.empty() ) {
+                found = tile;
+                break;
+            }
+        }
+    }
+    const texture *art = nullptr;
+    if( found ) {
+        const auto &tile = found->tile();
+        const auto *images = ( tile.fg.empty() ? tile.bg : tile.fg ).pick( seed );
+        if( images && !images->empty() ) {
+            art = tileset_ptr->get_tile( images->front() );
+        }
+    }
+    SDL_Texture *atlas = art ? art->sdl_texture_ptr.get() : nullptr;
+    // A common quad stream keeps SDL and ImGui trajectories, shading and UVs aligned.
+    std::vector<SDL_Vertex> vertices;
+    std::vector<int> indices;
+    SDL_BlendMode saved = SDL_BLENDMODE_NONE;
+    if( !list ) {
+        SDL_GetRenderDrawBlendMode( renderer.get(), &saved );
+        SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
+        vertices.reserve( 256 );
+        indices.reserve( 384 );
+    }
+    const auto quad = [&]( const std::array<ImVec2, 4> &v, SDL_Color tint, float shade, float alpha,
+                           const SDL_FRect *uv = nullptr ) {
+        const float light = shade * ( dim ? .54f : 1.f );
+        const SDL_FColor c{ light * tint.r / 255.f, light * tint.g / 255.f, light * tint.b / 255.f, alpha };
+        const SDL_FRect r = uv ? *uv : SDL_FRect{};
+        const ImVec2 coords[] = { { r.x, r.y }, { r.x + r.w, r.y },
+                                  { r.x + r.w, r.y + r.h }, { r.x, r.y + r.h } };
+        if( list ) {
+            const ImU32 color = ImGui::ColorConvertFloat4ToU32( { c.r, c.g, c.b, c.a } );
+            if( uv ) {
+                list->AddImageQuad( reinterpret_cast<ImTextureID>( atlas ), v[0], v[1], v[2], v[3],
+                                    coords[0], coords[1], coords[2], coords[3], color );
+            } else {
+                list->AddQuadFilled( v[0], v[1], v[2], v[3], color );
+            }
+        } else {
+            const int first = vertices.size();
+            for( int i = 0; i < 4; ++i ) {
+                vertices.push_back( { { v[i].x, v[i].y }, c, { coords[i].x, coords[i].y } } );
+            }
+            for( int j : { 0, 1, 2, 0, 2, 3 } ) {
+                indices.push_back( first + j );
+            }
+        }
+    };
+    using fp3d_debris::chip;
+    std::array<chip, 22> chips;
+    int count = 0;
+    fp3d_debris::simulate( seed, ms, glass, [&]( const chip &p ) {
+        chips[count++] = p;
+    } );
+    std::sort( chips.begin(), chips.begin() + count, []( const chip &a, const chip &b ) {
+        return a.ground < b.ground;
+    } );
+    // First batch: contact shadows, shaded sides and opaque colour beneath
+    // the sampled patch, including on very thin or partially transparent art.
+    for( int pass = 0; pass < ( atlas ? 2 : 1 ); ++pass ) {
+        for( int i = 0; i < count; ++i ) {
+            const chip &p = chips[i];
+            const float cx = std::round( x + size * p.x ), cy = std::round( y + size * p.y );
+            const float half = std::max( 1.f, std::round( p.size * size * .5f ) );
+            const float height = half * ( glass ? .49f : wood && i % 2 ? .64f : .92f );
+            const float a = std::cos( p.angle ), b = std::sin( p.angle );
+            const auto at = [&]( float u, float v, float depth = 0.f ) {
+                return ImVec2( cx + a * u - b * v + depth, cy + b * u + a * v + depth );
+            };
+            const float d = glass ? 0.f : std::max( 1.f, std::round( half * .47f ) );
+            const std::array<ImVec2, 4> face = { at( -half, -height ), at( half, -height ),
+                       at( half, height ), at( -half, height ) };
+            if( !pass ) {
+                const float ground = std::round( y + size * p.ground + half );
+                quad( { ImVec2( cx - half, ground ), ImVec2( cx + half, ground ),
+                        ImVec2( cx + half, ground + 1 ), ImVec2( cx - half, ground + 1 ) },
+                      { 10, 9, 13, 255 }, 1.f, .35f * p.alpha );
+                if( d > 0 ) {
+                    quad( { at( -half, -height, d ), at( half, -height, d ),
+                            at( half, height, d ), at( -half, height, d ) }, base, .40f, p.alpha );
+                }
+                quad( face, base, .72f + ( p.sample % 23 ) * .012f, p.alpha );
+                continue;
+            }
+            const auto &r = art->srcrect;
+            const int span = std::max( 1, std::min( r.w, r.h ) / 8 );
+            unsigned sample = p.sample;
+            for( int attempt = 0; attempt < 10; ++attempt ) {
+                sample = sample * 1664525u + 1013904223u;
+                const int u = ( sample >> 16 ) % ( r.w - span + 1 );
+                const int v = ( sample & 65535u ) % ( r.h - span + 1 );
+                if( !art->opaque( ( u + span * .5f ) / r.w, ( v + span * .5f ) / r.h ) ) {
+                    continue;
+                }
+                const SDL_FRect uv{ float( r.x + u ) / atlas->w, float( r.y + v ) / atlas->h,
+                                    float( span ) / atlas->w, float( span ) / atlas->h };
+                quad( face, { 255, 255, 255, 255 }, .8f + ( i % 3 ) * .1f, p.alpha, &uv );
+                break;
+            }
+        }
+        if( !list && !indices.empty() ) {
+            SDL_RenderGeometry( renderer.get(), pass ? atlas : nullptr, vertices.data(),
+                                vertices.size(), indices.data(), indices.size() );
+            vertices.clear();
+            indices.clear();
+        }
+    }
+    if( !list ) {
+        SDL_SetRenderDrawBlendMode( renderer.get(), saved );
+    }
+}
+
 bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float x, float y,
                                  float size, bool left, lit_level light, bool night_vision,
                                  const ImVec2 *cursor, TILE_CATEGORY category, uint64_t entity_id,
@@ -6112,24 +6370,19 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
             const auto *body = variant >= first_gait ? &movement_body( variant ) : nullptr;
             if( growth || falling || ( attack && variant ) || ( variant && r.w == ( body ? body->width : 32 ) &&
                               r.h == ( body ? body->height : 32 ) ) ) {
+                const creature_uv sprite_uv( renderer.get(), tex, r );
                 ImVec2 points[4], uv[4], source[4];
                 int n = 0;
                 const auto vertex = [&]( float a, float b, float px, float py ) {
                     source[n] = { a, b };
                     const float sample = left ? 1.f - a : a;
-                    if( growth ) {
-                        points[n] = { start.x + px * ( end.x - start.x ), start.y + py * ( end.y - start.y ) };
-                        uv[n] = { fp3d_creature_attack::texel_edge( sample, r.x, r.w, tex->w ),
-                                  fp3d_creature_attack::texel_edge( b, r.y, r.h, tex->h ) };
-                    } else if( attack && variant < 0 ) {
+                    uv[n] = sprite_uv( sample, b );
+                    if( !growth && attack && variant < 0 ) {
                         namespace pixels = fp3d_creature_attack;
                         points[n] = { start.x + pixels::pixel_offset( px, r.w, end.x - start.x ),
                                       start.y + pixels::pixel_offset( py, r.h, end.y - start.y ) };
-                        uv[n] = { pixels::texel_edge( sample, r.x, r.w, tex->w ),
-                                  pixels::texel_edge( b, r.y, r.h, tex->h ) };
                     } else {
                         points[n] = { start.x + px * ( end.x - start.x ), start.y + py * ( end.y - start.y ) };
-                        uv[n] = { u + sample * ( u2 - u ), v + b * ( v2 - v ) };
                     }
                     if( ++n == 4 ) {
                         list.AddImageQuad( reinterpret_cast<ImTextureID>( tex ), points[0], points[1],
@@ -6164,7 +6417,7 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
                     growth->mesh( left, vertex );
                     return;
                 }
-                movement_mesh( variant, walk_frame, left, false, vertex );
+                sprite_uv.movement( variant, walk_frame, left, vertex );
                 // Accents are cosmetic. Never extend the peer's click target.
                 fp3d_creature_attack::cast_fx( variant, walk_frame, left,
                 [&]( const fp3d_creature_attack::accent &p ) {
@@ -6186,8 +6439,14 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
             hit = hit || ( art && art->opaque( left ? flipped : sx, sy ) );
         }
         const int begin = list.VtxBuffer.Size;
-        list.AddImage( reinterpret_cast<ImTextureID>( tex ), start, end,
-                       ImVec2( left ? u2 : u, v ), ImVec2( left ? u : u2, v2 ) );
+        if( category == TILE_CATEGORY::MONSTER ) {
+            const creature_uv sprite_uv( renderer.get(), tex, r );
+            list.AddImage( reinterpret_cast<ImTextureID>( tex ), start, end,
+                           sprite_uv( left ? 1.f : 0.f, 0.f ), sprite_uv( left ? 0.f : 1.f, 1.f ) );
+        } else {
+            list.AddImage( reinterpret_cast<ImTextureID>( tex ), start, end,
+                           ImVec2( left ? u2 : u, v ), ImVec2( left ? u : u2, v2 ) );
+        }
         const int turns = rotation % 4;
         if( foreground && turns && indices->size() == 1 && !is_isometric() ) {
             for( int i = begin; i < list.VtxBuffer.Size; ++i ) {

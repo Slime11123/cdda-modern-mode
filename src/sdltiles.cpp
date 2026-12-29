@@ -87,6 +87,7 @@ void draw_native_menu_combat_effects();
 #endif
 
 #include "avatar.h"
+#include "loading_ui.h"
 #include "cached_options.h"
 #include "cata_assert.h"
 #include "cata_scope_helpers.h"
@@ -3240,8 +3241,9 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             detail += status;
         }
         auto rows = foldstring( detail, columns );
+        const int flight_height = vehicle_buttons && car.flight_ready ? font->height + pad / 2 + pad : 0;
         const int h = ( ( vehicle_buttons ? 3 : 2 ) + static_cast<int>( rows.size() ) ) *
-                      font->height + ( vehicle_buttons ? 5 : 3 ) * pad;
+                      font->height + ( vehicle_buttons ? 5 : 3 ) * pad + flight_height;
         const int x = std::max( { log_dest.x, body_dest.x + body_dest.w + pad,
                                   effects_dest.x + effects_dest.w + pad } );
         const int activity_reserve = show_activity ? std::max( 2 * pad, stack_height / 5 ) : 0;
@@ -3278,7 +3280,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 text_y += font->height;
             }
             if( vehicle_buttons ) {
-                const SDL_Rect control{ x0, box.y + box.h - pad - font->height - pad / 2,
+                const SDL_Rect control{ x0, box.y + box.h - pad - font->height - pad / 2 - flight_height,
                                         ( box.w - 3 * pad ) / 2, font->height + pad / 2 };
                 const SDL_Rect devices{ control.x + control.w + pad, control.y, control.w, control.h };
                 const bool status_only = realtime && !peer && fp3d_compositor::view_3d();
@@ -3286,6 +3288,14 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                             car.controlling ? fp3d_ui::text( "Control", "控制" ) : fp3d_ui::text( "Drive", "驾驶" ),
                             fp3d_hud::command::vehicle_control );
                 hud_button( box, devices, fp3d_ui::text( "Devices", "设备" ), fp3d_hud::command::vehicle_devices );
+                if( flight_height ) {
+                    const SDL_Rect up{ control.x, control.y + flight_height, control.w, control.h };
+                    const SDL_Rect down{ devices.x, up.y, devices.w, devices.h };
+                    hud_button( box, up, utf8_truncate( car.flight_label( true ), columns / 2 - 1 ),
+                                fp3d_hud::command::vehicle_ascend );
+                    hud_button( box, down, utf8_truncate( car.flight_label( false ), columns / 2 - 1 ),
+                                fp3d_hud::command::vehicle_descend, car.airborne );
+                }
             }
             end_panel();
             activity_bottom = std::min( activity_bottom, destination.y - pad );
@@ -5819,7 +5829,7 @@ static void CheckMessages( bool defer_panel_present = false
     const Uint32 edge_now = SDL_GetTicks();
     // Recompose without returning a fake key/timeout to a modal or running
     // its UI callbacks. This also polls for the first frame and the PNG fallback.
-    if( fp3d_menu::popup_frame_due( main_menu_demo_active, title_link_input,
+    if( fp3d_menu::popup_frame_due( main_menu_demo_active && !loading_ui::active(), title_link_input,
                                     menu_worker_started, edge_now - lastupdate ) ) {
         needupdate = true;
     }
@@ -6558,6 +6568,10 @@ static void CheckMessages( bool defer_panel_present = false
                     const std::string quickload = action_ident( ACTION_QUICKLOAD );
                     world_bindings.register_action( quicksave );
                     world_bindings.register_action( quickload );
+                    if( classic || get_avatar().controlling_vehicle ) {
+                        world_bindings.register_action( action_ident( ACTION_MOVE_UP ) );
+                        world_bindings.register_action( action_ident( ACTION_MOVE_DOWN ) );
+                    }
                     if( classic ) {
                         // Only dispatch actions supported by the live simulation.
                         for( const action_id id : { ACTION_USE, ACTION_MAP, ACTION_PAUSE, ACTION_TOGGLE_RUN, ACTION_TOGGLE_CROUCH, ACTION_TOGGLE_PRONE,
@@ -6569,7 +6583,7 @@ static void CheckMessages( bool defer_panel_present = false
                                 ACTION_SORT_ARMOR, ACTION_MISSIONS, ACTION_MESSAGES, ACTION_MORALE,
                                 ACTION_MEDICAL, ACTION_BODYSTATUS, ACTION_PL_INFO, ACTION_DIARY,
                                 ACTION_FACTIONS, ACTION_BIONICS, ACTION_MUTATIONS, ACTION_CONTROL_VEHICLE,
-                                ACTION_WAIT, ACTION_DISASSEMBLE, ACTION_MEND, ACTION_MOVE_UP, ACTION_MOVE_DOWN,
+                                ACTION_WAIT, ACTION_DISASSEMBLE, ACTION_MEND,
                                 ACTION_ZOOM_IN, ACTION_ZOOM_OUT, ACTION_HELP } ) {
                             world_bindings.register_action( action_ident( id ) );
                         }
@@ -6608,6 +6622,11 @@ static void CheckMessages( bool defer_panel_present = false
                     }
                     if( world_action == sleep ) {
                         realtime->sleep_pressed = true;
+                        break;
+                    }
+                    if( get_avatar().controlling_vehicle && ( world_action == action_ident( ACTION_MOVE_UP ) ||
+                            world_action == action_ident( ACTION_MOVE_DOWN ) ) ) {
+                        realtime->classic_action = look_up_action( world_action );
                         break;
                     }
                     if( classic && world_action != "ERROR" && key != SDLK_F5 && key != SDLK_ESCAPE ) {
@@ -7391,6 +7410,9 @@ void poll_realtime_frame_input( realtime_frame_input &input, bool panel_open, bo
         input.cancel_pressed |= request == fp3d_hud::command::cancel_activity;
         input.vehicle_control_pressed = request == fp3d_hud::command::vehicle_control;
         input.vehicle_devices_pressed = request == fp3d_hud::command::vehicle_devices;
+        if( request == fp3d_hud::command::vehicle_ascend || request == fp3d_hud::command::vehicle_descend ) {
+            input.classic_action = request == fp3d_hud::command::vehicle_ascend ? ACTION_MOVE_UP : ACTION_MOVE_DOWN;
+        }
         // CheckMessages may stop at another shortcut before reaching the
         // release. Classify that press at its SDL timestamp on the next pass.
         if( input.reload_gesture.holding() && !SDL_HasEvent( SDL_EVENT_KEY_UP ) ) {
@@ -7822,8 +7844,16 @@ void input_manager::pump_events()
         return;
     }
 
-    // Handle all events, but ignore any keypress
-    CheckMessages();
+    // Mapgen and item finalization pump once per record. Bound repeated
+    // empty polls during a loading screen while servicing queued input and
+    // multiplayer heartbeats. Ordinary game and menu input is unchanged.
+    static Uint64 next_loading_poll = 0;
+    const bool bulk_load = loading_ui::active() && !loading_ui::startup_active();
+    const Uint64 now = SDL_GetTicks();
+    if( !bulk_load || now >= next_loading_poll || SDL_HasEvents( SDL_EVENT_FIRST, SDL_EVENT_LAST ) ) {
+        next_loading_poll = bulk_load ? now + 16 : 0;
+        CheckMessages();
+    }
 
     last_input = input_event();
     previously_pressed_key = 0;

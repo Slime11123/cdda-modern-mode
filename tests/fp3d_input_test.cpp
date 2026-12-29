@@ -390,6 +390,22 @@ TEST_CASE( "realtime_movement_reads_physical_bindings_in_character_input_mode",
     CHECK( crouching.stance == realtime::movement_stance::crouch );
 }
 
+TEST_CASE( "flight_controls_share_the_vertical_bindings_with_guests", "[realtime_transport][input]" )
+{
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    input_context bindings( "DEFAULTMODE", keyboard_mode::keycode );
+    for( const auto action : { ACTION_MOVE_UP, ACTION_MOVE_DOWN } ) {
+        const int key = action == ACTION_MOVE_UP ? SDLK_PAGEUP : SDLK_PAGEDOWN;
+        const auto id = action_ident( action );
+        bindings.register_action( id );
+        CHECK( bindings.input_to_action( input_event( key, input_event_t::keyboard_code ) ) == id );
+        CHECK( fp3d_input::match_peer_shortcut( "DEFAULTMODE", id, SDL_KMOD_NONE,
+                                                [key]( int pressed ) { return key == pressed; } ) == key );
+    }
+}
+
 TEST_CASE( "fp3d_three_modes_keep_2d_movement_independent", "[fp3d][input]" )
 {
     restore_on_out_of_scope restore_manager( inp_mngr );

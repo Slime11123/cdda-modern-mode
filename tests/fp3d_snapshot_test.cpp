@@ -42,6 +42,7 @@
 #include "fp3d_materials.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_peer_vehicles.h"
 #include "fp3d_scene.h"
 #include "item.h"
 #include "item_location.h"
@@ -315,6 +316,134 @@ TEST_CASE( "fp3d_station_wagon_rear_quarters_follow_the_fixed_body", "[fp3d][geo
     CHECK( quarter_exists( right, 1.f ) );
 }
 
+TEST_CASE( "vehicle_windscreen_has_no_internal_posts_or_holes_below_the_sill",
+           "[fp3d][geometry][vehicle][vehicle_finish]" )
+{
+    using fp3d_vehicle::role;
+    for( const std::string id : { "SmallFlier1", "2seater2", "Medevac1", "helicopter_apache_1a",
+                                  "helicopter_blackhawk_3a", "helicopter_osprey_2a", "car_micro",
+                                  "car_sedan", "pickup_technical", "bus", "train_diesel_locomotive",
+                                  "train_electrical_loco1300", "boat_motor_single", "excavator",
+                                  "fire_engine", "fire_truck", "trencher", "road_roller" } ) {
+        DYNAMIC_SECTION( id ) {
+            prepare_scene();
+            auto &here = get_map();
+            auto &you = get_avatar();
+            const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+            REQUIRE( here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 ) );
+            refresh_vision( here, mount.z() );
+            auto scene = fp3d_snapshot::capture( you, here );
+            REQUIRE( scene.vehicles.size() == 1 );
+            auto &v = scene.vehicles.front();
+            const auto rel = v.origin - scene.origin;
+            const bool boat = id == "boat_motor_single";
+            int front = std::numeric_limits<int>::min();
+            for( const auto &p : v.parts ) {
+                if( p.kind == role::window && p.id.find( "windshield" ) != std::string::npos ) {
+                    front = std::max( front, p.mount_x );
+                }
+            }
+            REQUIRE( front != std::numeric_limits<int>::min() );
+            const float x = rel.x() - v.pivot_x + front;
+            int lo = 100, hi = -100;
+            for( auto &p : v.parts ) {
+                p.open = false;
+                if( p.mount_x == front && p.kind == role::window ) {
+                    lo = std::min( lo, p.mount_y );
+                    hi = std::max( hi, p.mount_y );
+                }
+            }
+            REQUIRE( ( boat ? hi == lo : hi - lo >= 2 ) );
+            const float z = rel.y() - v.pivot_y + .5f * ( lo + hi );
+            const auto panes = [&]() {
+                fp3d_geometry::mesh glass;
+                std::vector<fp3d_geometry::draw_range> ranges;
+                fp3d_vehicle::append_gpu_vehicle_glass( scene, fp3d_camera::frustum( 90.f, 0.f, 1.33f ),
+                                                       {}, glass, ranges );
+                int count = 0;
+                for( size_t i = 0; i + 3 < glass.vertices.size(); i += 4 ) {
+                    const auto &a = glass.vertices[i].position;
+                    const auto &b = glass.vertices[i + 1].position;
+                    // Lateral glazing and triangular quarter lights do not
+                    // have a transverse bottom/top edge on the front row.
+                    if( std::abs( a[0] - b[0] ) < .001f && std::abs( a[0] - x ) < .55f &&
+                        std::abs( a[2] - b[2] ) > .3f ) {
+                        ++count;
+                    }
+                }
+                return count;
+            };
+            CHECK( panes() == 1 );
+            fp3d_geometry::mesh mesh;
+            std::vector<fp3d_geometry::draw_range> ranges;
+            fp3d_vehicle::append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, mesh, ranges );
+            // Shoot a horizontal ray through the projected triangles. No
+            // opaque face may cross the center of the windscreen.
+            const auto hit = [&]( float y, float lateral, float near, float far ) {
+                for( size_t i = 0; i < mesh.indices.size(); i += 3 ) {
+                    const auto &a = mesh.vertices[mesh.indices[i]].position;
+                    const auto &b = mesh.vertices[mesh.indices[i + 1]].position;
+                    const auto &c = mesh.vertices[mesh.indices[i + 2]].position;
+                    const float by = b[1] - a[1], bz = b[2] - a[2];
+                    const float cy = c[1] - a[1], cz = c[2] - a[2];
+                    const float det = by * cz - bz * cy;
+                    if( std::abs( det ) < 1e-7f ) {
+                        continue;
+                    }
+                    const float u = ( ( y - a[1] ) * cz - ( z + lateral - a[2] ) * cy ) / det;
+                    const float w = ( by * ( z + lateral - a[2] ) - bz * ( y - a[1] ) ) / det;
+                    const float dx = a[0] - x + u * ( b[0] - a[0] ) + w * ( c[0] - a[0] );
+                    if( u >= 0 && w >= 0 && u + w <= 1 && dx >= near && dx <= far ) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for( int i = -15; i <= 15; ++i ) {
+                CAPTURE( i );
+                CHECK_FALSE( hit( boat ? 1.10f : 1.64f, i * ( boat ? .02f : .04f ), -.45f, .56f ) );
+                if( id == "excavator" ) {
+                    CHECK_FALSE( hit( 1.64f, i * .04f, .56f, 1.85f ) );
+                }
+                if( id == "pickup_technical" ) {
+                    // Additional armor must stay below the windscreen.
+                    CHECK_FALSE( hit( 1.50f, i * .04f, .10f, .56f ) );
+                }
+            }
+            CHECK( hit( boat ? .83f : .80f, .08f, .35f, 1.65f ) );
+            for( auto &p : v.parts ) {
+                if( p.mount_x == front && p.mount_y == ( boat ? lo : lo + 1 ) && p.kind == role::window ) {
+                    p.broken = true;
+                }
+            }
+            CHECK( panes() == ( boat ? 0 : 2 ) );
+        }
+    }
+}
+
+TEST_CASE( "vehicle_open_frame_windshield_merges_only_present_panes",
+           "[fp3d][geometry][vehicle][vehicle_finish]" )
+{
+    fp3d_snapshot::scene_snapshot scene;
+    auto &car = scene.vehicles.emplace_back();
+    car.origin = scene.origin + tripoint_rel_ms( 6, 0, 0 );
+    for( int z = -1; z <= 1; ++z ) {
+        auto &p = car.parts.emplace_back();
+        p.kind = fp3d_vehicle::role::window;
+        p.id = "windshield";
+        p.mount_y = z;
+    }
+    const auto panes = [&]() {
+        fp3d_geometry::mesh mesh;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        return fp3d_vehicle::append_gpu_vehicle_glass( scene, fp3d_camera::frustum( 90.f, 0.f, 1.33f ),
+                {}, mesh, ranges );
+    };
+    CHECK( panes() == 1 );
+    car.parts[1].broken = true;
+    CHECK( panes() == 2 );
+}
+
 TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
 {
     const char *ids_path = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_IDS" );
@@ -381,7 +510,7 @@ TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
         avatar &you = get_avatar();
         map &here = get_map();
         const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
-        const auto *spawned = here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 );
+        auto *spawned = here.add_vehicle( vproto_id( id ), mount, 0_degrees, 100, 0 );
         CHECK( spawned != nullptr );
         if( !spawned ) {
             report << id << "\t0\tspawn_failed\t0\t0\t0\t0\t0\t0\t0\t0\t0\tFAIL\n";
@@ -396,6 +525,18 @@ TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
         }
         auto &vehicle = scene.vehicles.front();
         const auto original = vehicle.parts;
+        // Use the same visible mounts on all three paths. The remote
+        // renderer receives no prototype name or local vehicle pointer.
+        using namespace fp3d_multiplayer;
+        spawned->realtime_entity_id = 97;
+        visible_map visible;
+        for( const auto &p : original ) {
+            visible[{ p.native_position.x(), p.native_position.y() }].first = "t_pavement";
+        }
+        const auto host = capture_vehicles( {spawned}, visible, mount.z(), {} );
+        REQUIRE( host.count( 97 ) );
+        REQUIRE( host.at( 97 )->parts.size() == original.size() );
+        visible_vehicles previous, received;
         CHECK_FALSE( original.empty() );
         for( int state = 0; state < 3; ++state ) {
             vehicle.parts = original;
@@ -429,6 +570,42 @@ TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
                                    scene, view, {}, glass, glass_ranges );
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - start ).count();
+            auto update = std::make_shared<fp3d_vehicle::vehicle_view>( *host.at( 97 ) );
+            update->angle_degrees = vehicle.angle_degrees;
+            for( size_t i = 0; i < vehicle.parts.size(); ++i ) {
+                update->parts[i].open = vehicle.parts[i].open;
+                update->parts[i].broken = vehicle.parts[i].broken;
+                update->parts[i].health = vehicle.parts[i].health;
+            }
+            const visible_vehicles current{ {97, update} };
+            std::ostringstream packet;
+            JsonOut out( packet );
+            out.start_object();
+            write_vehicles( out, previous, current, state == 0 );
+            out.end_object();
+            REQUIRE( read_vehicles( json_loader::from_string( packet.str() ).get_object(),
+                                    mount.z(), visible, received ) );
+            previous = current;
+            REQUIRE( received.count( 97 ) );
+            const auto matches = []( const fp3d_geometry::mesh &a, const fp3d_geometry::mesh &b ) {
+                return a.indices == b.indices && a.vertices.size() == b.vertices.size() &&
+                       std::equal( a.vertices.begin(), a.vertices.end(), b.vertices.begin(),
+                []( const auto &u, const auto &w ) {
+                    return u.position == w.position && u.normal == w.normal && u.color == w.color;
+                } );
+            };
+            for( const auto *source : { &current, static_cast<const visible_vehicles *>( &received ) } ) {
+                CAPTURE( source == &current );
+                fp3d_snapshot::scene_snapshot remote;
+                remote.origin = scene.origin;
+                remote.vehicles.push_back( *source->at( 97 ) );
+                fp3d_geometry::mesh body, windows;
+                std::vector<fp3d_geometry::draw_range> body_ranges, window_ranges;
+                fp3d_vehicle::append_gpu_vehicle_geometry( remote, {}, {}, 800, 600, body, body_ranges );
+                fp3d_vehicle::append_gpu_vehicle_glass( remote, view, {}, windows, window_ranges );
+                CHECK( matches( opaque, body ) );
+                CHECK( matches( glass, windows ) );
+            }
             const bool ok = valid_mesh( opaque, ranges ) && valid_mesh( glass, glass_ranges ) &&
                             ( !opaque.indices.empty() || !glass.indices.empty() );
             CHECK( ok );

@@ -258,6 +258,132 @@ TEST_CASE( "realtime_creature_progress_reaches_the_observer", "[creature_bar]" )
     FAIL( "No two active simulation steps were observed" );
 }
 
+TEST_CASE( "destruction_particles_follow_real_breaks_and_each_observer", "[mp_debris]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81574 ) );
+    guest.name = "Builder";
+    tripoint_bub_ms p( 65, 65, 0 );
+    host.setpos( here, p + tripoint::west );
+    guest.setpos( here, p + tripoint::east );
+    const int mode = GENERATE( 0, 1, 2, 3, 4 );
+    CAPTURE( mode );
+    const bool host_on = mode != 2;
+    const bool guest_on = mode != 1;
+    const override_option rattle( "FP3D_2D_DOOR_SHAKE", host_on ? "false" : "true" );
+    const override_option preference( "FP3D_2D_DEBRIS", host_on ? "true" : "false" );
+    if( mode == 4 ) {
+        guest.setpos( here, tripoint_bub_ms( 69, 65, 0 ) );
+        here.ter_set( tripoint_bub_ms( 67, 65, 0 ), ter_str_id( "t_wall" ) );
+    }
+    const bool furniture = mode == 3;
+    const std::string id = furniture ? "f_bookcase" : "t_door_c";
+    here.ter_set( p, ter_str_id( "t_door_o" ) );
+    here.ter_set( p, ter_str_id( furniture ? "t_floor" : id ) );
+    if( furniture ) {
+        here.furn_set( p, furn_str_id( id ) );
+    }
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope leave( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    fp3d_debris::reset();
+    here.bash( p, 0, true );
+    REQUIRE( fp3d_debris::local.empty() );
+    const auto before = creature_frame::capture( guest, 1 );
+    REQUIRE( before.debris.empty() );
+    peer_view client;
+    REQUIRE( client.apply_creatures( before.encode( {} ) ) );
+    avatar &attacker = mode == 2 || mode == 3 ? guest : host;
+    // A weak hit must move only the intact door. The two effect switches are independent.
+    here.bash( p, 1, true );
+    const auto strike = creature_frame::capture( guest, 2 );
+    const bool saw_door = mode && mode != 4 && !furniture;
+    REQUIRE( strike.debris.size() == ( saw_door ? 1U : 0U ) );
+    REQUIRE( fp3d_debris::local.size() == ( mode == 2 ? 1U : 0U ) );
+    {
+        const override_option local_shake( "FP3D_2D_DOOR_SHAKE", guest_on ? "false" : "true" );
+        REQUIRE( client.apply_creatures( strike.encode( before ) ) );
+        REQUIRE( client.debris.size() == ( mode == 1 ? 1U : 0U ) );
+        if( mode == 1 ) {
+            const auto &fx = client.debris.front();
+            REQUIRE( fx.shake );
+            const auto start = fx.created;
+            const auto motion = fp3d_debris::prepare( client.debris, start + 30ms, 48.f );
+            CHECK( fp3d_debris::shift( motion, here.get_abs( p ), id ) == 3 );
+            CHECK( fp3d_debris::shift( motion, here.get_abs( p ), "t_door_o" ) == 0 );
+            CHECK( fp3d_debris::shift( motion, here.get_abs( p ) + tripoint::east, id ) == 0 );
+            CHECK( fp3d_debris::prepare( client.debris, start + 240ms, 48.f ).empty() );
+        }
+    }
+    fp3d_debris::local.clear();
+    attacker.set_wielded_item( item( itype_id( "hammer_sledge" ) ) );
+    attacker.set_str_bonus( 150 );
+    attacker.set_moves( 100 );
+    REQUIRE( attacker.smash( p ).did_smash );
+    REQUIRE( ( furniture ? here.furn( p ).id().str() : here.ter( p ).id().str() ) != id );
+    const auto after = creature_frame::capture( guest, 3, &strike );
+    CHECK( fp3d_debris::local.size() == ( host_on ? 1U : 0U ) );
+    if( host_on ) {
+        REQUIRE_FALSE( fp3d_debris::local.empty() );
+        CHECK( fp3d_debris::local.front().tile == id );
+        CHECK( fp3d_debris::local.front().pos == here.get_abs( p ) );
+    }
+    const bool witnessed = mode && mode != 4;
+    CHECK( after.debris.size() == ( witnessed ? 1U : 0U ) );
+    const override_option remote( "FP3D_2D_DEBRIS", guest_on ? "true" : "false" );
+    REQUIRE( client.apply_creatures( after.encode( strike ) ) );
+    const size_t expected = guest_on && witnessed ? 1U : 0U;
+    REQUIRE( client.debris.size() == expected );
+    if( expected ) {
+        CHECK( client.debris.front().tile == id );
+        CHECK( client.debris.front().pos == here.get_abs( p ) );
+    }
+    const auto next = creature_frame::capture( guest, 4 );
+    REQUIRE( client.apply_creatures( next.encode( after ) ) );
+    CHECK( client.debris.size() == expected );
+    peer_view late;
+    REQUIRE( late.apply_creatures( next.encode( {} ) ) );
+    CHECK( late.debris.empty() );
+}
+
+TEST_CASE( "debris_limit_coalescing_and_expiry", "[mp_debris]" )
+{
+    using namespace std::chrono_literals;
+    const auto now = fp3d_debris::clock::now();
+    fp3d_debris::queue events;
+    for( int i = 0; i < 100; ++i ) {
+        const tripoint_abs_ms p( i, 10, 0 );
+        fp3d_debris::append( events, { p, "t_door_c", 0, now } );
+        fp3d_debris::append( events, { p, "t_door_b", 0, now } );
+    }
+    REQUIRE( events.size() == fp3d_debris::limit );
+    CHECK( events.back().tile == "t_door_c" );
+    fp3d_debris::expire( events, now + 720ms );
+    CHECK( events.empty() );
+}
+
 TEST_CASE( "live_evolution_requires_a_witness_and_a_changed_appearance", "[monster_evolution]" )
 {
     using namespace realtime;

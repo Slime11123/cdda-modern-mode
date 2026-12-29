@@ -64,8 +64,11 @@ void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
     const float y = radius + .012f * scale;
     const float half_thickness = ( narrow ? .105f : .20f ) * scale;
     constexpr float pi = 3.14159265358979323846f;
-    constexpr int sides = 16;
+    constexpr int sides = 20;
     sink.textured( false );
+    // Round the shoulders into the sidewalls, keeping the center tread
+    // exactly on the rolling radius. Reuse the two existing shoulder strips.
+    const float shoulder = damaged ? radius : radius * .94f;
     const auto rubber_strip = [&]( float lo, float hi, bool patterned ) {
         sink.begin( primitive::quad_strip );
         for( int i = 0; i <= sides; ++i ) {
@@ -73,19 +76,20 @@ void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
             const float rubber = patterned ? ( i % 2 == 0 ? .093f : .080f ) : .086f;
             sink.color( damaged ? .23f : rubber, damaged ? .19f : rubber + .003f,
                         damaged ? .09f : rubber + .004f );
-            sink.normal( std::cos( a ), std::sin( a ), 0 );
-            sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ),
-                        z + lo * half_thickness );
-            sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ),
-                        z + hi * half_thickness );
+            for( const float u : { lo, hi } ) {
+                const bool edge = std::abs( u ) == 1.f;
+                const float r = edge ? shoulder : radius;
+                const float radial = edge && !damaged ? .60f : 1.f;
+                sink.normal( radial * std::cos( a ), radial * std::sin( a ),
+                             edge && !damaged ? .80f * u : 0.f );
+                sink.point( x + r * std::cos( a ), y + r * std::sin( a ), z + u * half_thickness );
+            }
         }
         sink.end();
     };
-    if( detailed && !damaged ) {
-        // The tread and shoulders partition the same cylinder. Never overlay
-        // unsupported patches at a larger radius: they float above each facet.
+    if( !damaged ) {
         rubber_strip( -1.f, -.69f, false );
-        rubber_strip( -.69f, .69f, true );
+        rubber_strip( -.69f, .69f, detailed );
         rubber_strip( .69f, 1.f, false );
     } else {
         rubber_strip( -1.f, 1.f, false );
@@ -102,7 +106,7 @@ void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
         sink.point( x, y, side );
         for( int i = 0; i <= sides; ++i ) {
             const float a = 2 * pi * i / sides;
-            sink.point( x + radius * std::cos( a ), y + radius * std::sin( a ), side );
+            sink.point( x + shoulder * std::cos( a ), y + shoulder * std::sin( a ), side );
         }
         sink.end();
         if( decal ) {
@@ -136,6 +140,20 @@ void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
                         y + radius * .29f * std::sin( a ), side );
         }
         sink.end();
+        if( !detailed && !damaged ) {
+            // Small cart and motorcycle rims get a dark center cap.
+            const float sign = side < z ? -1.f : 1.f;
+            sink.color( .20f, .225f, .245f );
+            sink.begin( primitive::triangle_fan );
+            sink.normal( 0, 0, sign );
+            sink.point( x, y, side + sign * .012f );
+            for( int i = 0; i <= 8; ++i ) {
+                const float a = sign * 2.f * pi * i / 8;
+                sink.point( x + radius * .16f * std::cos( a ), y + radius * .16f * std::sin( a ),
+                            side + sign * .005f );
+            }
+            sink.end();
+        }
         if( detailed ) {
             // Keep atlas sidewall artwork; the hub details occupy only
             // its central metal region and remain inside the tire radius.
@@ -148,7 +166,7 @@ void vehicle_wheel( Sink &sink, float x, float z, bool damaged, bool narrow,
                 const auto point = [&]( float angle, float rad ) {
                     sink.point( x + radius * rad * std::cos( angle ),
                                 y + radius * rad * std::sin( angle ),
-                                side + sign * offset * scale );
+                                side + sign * ( offset + ( rad == outer ? .007f : 0.f ) ) * scale );
                 };
                 for( int i = 0; i < sides; ++i ) {
                     const float a = sign * 2.f * pi * i / sides;

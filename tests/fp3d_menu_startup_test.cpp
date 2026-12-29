@@ -64,7 +64,7 @@ TEST_CASE( "title worker shows creature actions even with every animation disabl
     const char *const animations[] = {
         "FP3D_CREATURE_ANIMATION", "FP3D_CREATURE_ATTACK_ANIMATION", "FP3D_MONSTER_FALL",
         "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_SPRITE_WALK_ANIMATION",
-        "ANIMATIONS", "ANIMATION_PROJECTILES"
+        "ANIMATIONS", "ANIMATION_PROJECTILES", "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE"
     };
     std::list<override_option> disabled;
     for( const char *id : animations ) {

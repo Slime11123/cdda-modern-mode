@@ -74,6 +74,19 @@ TEST_CASE( "fp3d_furniture_blueprints_use_native_projects_without_changing_the_w
     CHECK( rng_get_engine() == engine );
 }
 
+TEST_CASE( "unarmed_visibility_after_aim_does_not_advance_the_simulation_rng",
+           "[fp3d][vision][realtime_transport]" )
+{
+    clear_avatar();
+    avatar &you = get_avatar();
+    REQUIRE_FALSE( you.get_wielded_item() );
+    restore_on_out_of_scope restore_target( you.last_target_pos );
+    you.last_target_pos = you.pos_abs() + tripoint_rel_ms::north;
+    const auto before = rng_get_engine();
+    you.rebuild_aim_cache();
+    CHECK( rng_get_engine() == before );
+}
+
 TEST_CASE( "fp3d_furniture_capture_items_and_revalidation_follow_native_visibility",
            "[fp3d][furniture][vision][interaction]" )
 {

@@ -2772,6 +2772,12 @@ bool fp3d_interaction::vehicle_panel_target::stop_driving( avatar &you, map &her
         realtime::driven_vehicle( here, you ) != car ) {
         return false;
     }
+    // While coasting or hovering, release just the station as on the peer HUD.
+    // The native "Stop driving" callback also kills the engine mid-manoeuvre.
+    if( get_creature_tracker().continuous_projection() &&
+        ( car->is_flying_in_air() || realtime::vehicle_in_motion( *car ) ) ) {
+        return realtime::interact_with_vehicle_controls( you, here, you.pos_abs() );
+    }
     // Stopping from the status window must never run the E-key exit action.
     return stop_from_vehicle_status( you, here, *car, position( you, here ) );
 }
@@ -2832,6 +2838,9 @@ bool fp3d_interaction::vehicle_panel_target::apply_driving_action( avatar &you, 
         return false;
     }
     switch( action ) {
+        case driving_action::ascend:
+        case driving_action::descend:
+            return realtime::change_altitude( you, here, *car, action == driving_action::ascend ? 1 : -1 );
         case driving_action::cruise_up:
             return realtime::change_cruise( you, here, *car, realtime::cruise_change::increase );
         case driving_action::cruise_down:
@@ -2880,6 +2889,9 @@ fp3d_interaction::driving_action fp3d_interaction::vehicle_panel_target::show(
             stop_driving( you, here );
             return driving_action::none;
         }
+        if( choice == fp3d_vehicle_popup_choice::ascend || choice == fp3d_vehicle_popup_choice::descend ) {
+            return choice == fp3d_vehicle_popup_choice::ascend ? driving_action::ascend : driving_action::descend;
+        }
         if( choice != fp3d_vehicle_popup_choice::devices ) {
             return driving_action::none;
         }
@@ -2902,6 +2914,12 @@ fp3d_interaction::driving_action fp3d_interaction::vehicle_panel_target::show(
             if( allow_driving && follow_seat && seat >= 0 && realtime::driven_vehicle( here, you ) == car &&
                 car->avail_part_with_feature( mount, "CONTROLS" ) == control ) {
                 if( car->engine_on && !car->skidding && !car->is_towed() ) {
+                    if( !car->rotors.empty() ) {
+                        request( fp3d_ui::text( "Take off / ascend", "起飞 / 上升" ), driving_action::ascend );
+                        if( car->is_flying_in_air() ) {
+                            request( fp3d_ui::text( "Descend / land", "下降 / 着陆" ), driving_action::descend );
+                        }
+                    }
                     request( fp3d_ui::text( "Increase cruise speed", "提高巡航目标速度" ), driving_action::cruise_up );
                     request( fp3d_ui::text( "Decrease cruise speed", "降低巡航目标速度" ), driving_action::cruise_down );
                 }

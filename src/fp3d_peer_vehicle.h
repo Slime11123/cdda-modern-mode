@@ -37,6 +37,7 @@ struct vehicle_dashboard {
     bool controls = false;
     std::vector<vehicle_device> devices;
 
+    std::optional<int> flight_row( bool up ) const;
     bool read( const JsonObject &hud, fp3d_hud::data &data );
 };
 

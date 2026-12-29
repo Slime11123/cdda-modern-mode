@@ -353,8 +353,16 @@ bool emit_open_utility_cart_part( const vehicle_view &v, const part_view &part,
             return p.kind == role::wheel && p.mount_x == part.mount_x && p.mount_y == part.mount_y;
         } );
         const float inset = wheel_mount ? .081f : 0.f;
-        box( x, z + ( left ? inset : -inset ), .99f, part.broken ? .13f : .99f - 2 * inset,
+        const float sign = left ? -1.f : 1.f;
+        box( x, z - sign * inset, 1.f, part.broken ? .13f : 1.f - 2 * inset,
              .24f, .32f, paint );
+        if( !part.broken ) {
+            // Folded flange and two shallow stiffening ribs per deck plate.
+            box( x, z + sign * ( .47f - 2 * inset ), 1.f, .06f, .23f, .355f, steel );
+            for( const float dx : { -.25f, .25f } ) {
+                box( x + dx, z - sign * inset, .047f, .82f - 2 * inset, .32f, .334f, steel );
+            }
+        }
     } else if( part.kind == role::roof ) {
         const float side = left ? -.44f : .44f;
         const bool supported = cycle_frame_at( v, part.mount_x, part.mount_y );

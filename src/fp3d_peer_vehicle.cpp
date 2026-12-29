@@ -520,6 +520,12 @@ std::vector<vehicle_device> devices_for( vehicle &car, map &area, const avatar &
     }
     if( realtime::driven_vehicle( area, viewer ) == &car ) {
         if( car.engine_on && !car.skidding && !car.is_towed() ) {
+            if( !car.rotors.empty() ) {
+                result.push_back( { "FLIGHT_UP", fp3d_ui::text( "Take off / ascend", "起飞 / 上升" ), true } );
+                if( car.is_flying_in_air() ) {
+                    result.push_back( { "FLIGHT_DOWN", fp3d_ui::text( "Descend / land", "下降 / 着陆" ), true } );
+                }
+            }
             result.push_back( { "CRUISE_UP", fp3d_ui::text( "Increase cruise speed", "提高巡航目标速度" ), true } );
             result.push_back( { "CRUISE_DOWN", fp3d_ui::text( "Decrease cruise speed", "降低巡航目标速度" ), true } );
         }
@@ -1057,6 +1063,14 @@ void vehicle_session::publish( avatar &viewer, map &area, JsonOut &out, const fp
     out.member( "fraction", status.speed_fraction );
     out.member( "controlling", status.controlling );
     out.member( "status", status.status );
+    // Leave the device rows backward compatible. Bind flight controls to the
+    // same revision-checked rows as the device menu, never to translated text.
+    for( size_t i = 0; i < current.devices.size(); ++i ) {
+        const auto &device = current.devices[i];
+        if( device.enabled && ( device.action == "FLIGHT_UP" || device.action == "FLIGHT_DOWN" ) ) {
+            out.member( device.action, static_cast<int>( i ) );
+        }
+    }
     out.member( "devices" );
     out.start_array();
     for( const auto &device : current.devices ) {
@@ -1104,6 +1118,11 @@ bool vehicle_session::execute( avatar &viewer, map &area, std::uint64_t vehicle_
         return false;
     }
     const auto &id = current.devices[row].action;
+    if( id == "FLIGHT_UP" || id == "FLIGHT_DOWN" ) {
+        using fp3d_interaction::driving_action;
+        return station->apply_driving_action( viewer, area, id == "FLIGHT_UP" ?
+                                             driving_action::ascend : driving_action::descend );
+    }
     if( id == "CRUISE_UP" || id == "CRUISE_DOWN" || id == "CRUISE_CANCEL" ) {
         using fp3d_interaction::driving_action;
         const auto change = id == "CRUISE_UP" ? driving_action::cruise_up :
@@ -1130,6 +1149,18 @@ bool vehicle_session::execute( avatar &viewer, map &area, std::uint64_t vehicle_
     area.invalidate_visibility_cache();
     area.invalidate_map_cache( viewer.posz() );
     return true;
+}
+
+std::optional<int> vehicle_dashboard::flight_row( bool up ) const
+{
+    if( controls ) {
+        for( size_t i = 0; i < devices.size(); ++i ) {
+            if( devices[i].enabled && devices[i].action == ( up ? "FLIGHT_UP" : "FLIGHT_DOWN" ) ) {
+                return static_cast<int>( i );
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 bool vehicle_dashboard::read( const JsonObject &hud, fp3d_hud::data &data )
@@ -1167,6 +1198,21 @@ bool vehicle_dashboard::read( const JsonObject &hud, fp3d_hud::data &data )
             return false;
         }
         next.devices.push_back( { {}, row.get_string( 0 ), row[1].get_bool() } );
+    }
+    for( const char *key : { "FLIGHT_UP", "FLIGHT_DOWN" } ) {
+        if( obj.has_member( key ) ) {
+            const int row = obj.get_int( key );
+            if( !next.controls || row < 0 || static_cast<size_t>( row ) >= next.devices.size() ||
+                !next.devices[row].enabled || !next.devices[row].action.empty() ) {
+                return false;
+            }
+            next.devices[row].action = key;
+        }
+    }
+    status.flight_ready = next.flight_row( true ).has_value();
+    status.airborne = next.flight_row( false ).has_value();
+    if( status.airborne && !status.flight_ready ) {
+        return false;
     }
     *this = std::move( next );
     data.driving = std::move( status );

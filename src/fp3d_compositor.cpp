@@ -2201,6 +2201,8 @@ std::string pending_hud_input()
         case fp3d_hud::command::wait:
         case fp3d_hud::command::wait_five: return action_ident( ACTION_WAIT );
         case fp3d_hud::command::sleep: return action_ident( ACTION_SLEEP );
+        case fp3d_hud::command::vehicle_ascend:
+        case fp3d_hud::command::vehicle_descend:
         case fp3d_hud::command::stop_waiting:
         case fp3d_hud::command::work_speed:
         case fp3d_hud::command::cancel_activity: return {};

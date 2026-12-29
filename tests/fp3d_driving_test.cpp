@@ -17,6 +17,10 @@
 #include "scent_map.h"
 #include "timed_event.h"
 #include "realtime_vehicle.h"
+#include "realtime_aircraft_sight.h"
+#include "level_cache.h"
+#include "realtime_regions.h"
+#include "current_map.h"
 #include "realtime_monster_motion.h"
 #include <algorithm>
 #include <cmath>
@@ -355,6 +359,422 @@ TEST_CASE( "realtime_bicycle_starts_from_rest_at_the_saddle", "[realtime_bicycle
     }
 }
 
+static fp3d_multiplayer::vehicle_dashboard transport_dashboard(
+    fp3d_multiplayer::vehicle_session &server, avatar &rider, map &here, const vehicle &car, bool driving )
+{
+    fp3d_hud::data hud;
+    hud.driving = fp3d_hud::vehicle_status( rider, here );
+    REQUIRE( hud.driving );
+    REQUIRE( hud.driving->controlling == driving );
+    std::ostringstream wire;
+    JsonOut out( wire );
+    out.start_object();
+    server.publish( rider, here, out, hud );
+    out.end_object();
+    fp3d_multiplayer::vehicle_dashboard view;
+    fp3d_hud::data client;
+    REQUIRE( view.read( json_loader::from_string( wire.str() ).get_object(), client ) );
+    REQUIRE( client.driving );
+    REQUIRE( client.driving->controlling == driving );
+    REQUIRE( view.vehicle_id == car.realtime_entity_id );
+    CHECK( client.driving->flight_ready == hud.driving->flight_ready );
+    CHECK( view.flight_row( true ).has_value() == hud.driving->flight_ready );
+    CHECK( view.flight_row( false ).has_value() == ( hud.driving->flight_ready && car.is_flying_in_air() ) );
+    if( hud.driving->flight_ready ) {
+        CHECK( client.driving->airborne == car.is_flying_in_air() );
+        CHECK( client.driving->flight_label( true ) == hud.driving->flight_label( true ) );
+    }
+    return view;
+}
+
+TEST_CASE( "continuous_driving_across_vehicle_types", "[realtime_transport]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    using fp3d_interaction::driving_action;
+    const int role = GENERATE( 0, 1, 2 );
+    const std::string type = GENERATE( "2seater2", "SmallFlier1", "Medevac1",
+                                      "motorcycle_rail", "motorized_draisine_2seats", "motorized_draisine_6seats",
+                                      "miniature_train_loco", "miniature_train_loco_steerable",
+                                      "train_diesel_locomotive", "train_electrical_loco1300",
+                                      "boat_motor_single", "wood_rowboat_double", "inflatable_boat",
+                                      "kayak_racing", "cabin_cruiser_wood", "DUKW" );
+    CAPTURE( role, type );
+    const bool flight = type == "2seater2" || type == "SmallFlier1" || type == "Medevac1";
+    const bool rail = type == "motorcycle_rail" || type.find( "motorized_draisine" ) == 0 ||
+                      type.find( "train_" ) != std::string::npos;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81277 ) );
+    const tripoint_bub_ms start( 65, 65, 0 );
+    const ter_id terrain( flight ? "t_pavement" : rail ? "t_railroad_track" : "t_water_dp" );
+    for( const auto &p : here.points_in_radius( start, 21, 0 ) ) {
+        here.ter_set( p, terrain );
+        here.furn_set( p, furn_id( "f_null" ) );
+        if( flight ) {
+            here.ter_set( p + tripoint::above, ter_id( "t_open_air" ) );
+        }
+    }
+    const auto heading = type == "SmallFlier1" ? 30_degrees : 0_degrees;
+    vehicle *car = here.add_vehicle( vproto_id( type ), start, heading, 100, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope cleanup( [&] { here.destroy_vehicle( car ); } );
+    car->is_locked = false;
+    car->engine_on = true;
+    for( int engine : car->engines ) {
+        car->part( engine ).enabled = true;
+    }
+    here.rebuild_vehicle_level_caches();
+    const auto controls = car->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto station = ( *controls.begin() ).pos_bub( here );
+    avatar &rider = role == 2 ? guest : host;
+    avatar &other = role == 2 ? host : guest;
+    rider.setpos( here, station );
+    const bool tandem = role && ( type == "2seater2" || type == "motorized_draisine_2seats" );
+    const auto second = tandem ? start + point( 0, flight ? 1 : 2 ) : start + point( 25, 25 );
+    other.setpos( here, second );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( tandem && other.in_vehicle ) {
+            here.unboard_passenger( other, other.pos_bub( here ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    here.board_vehicle( station, &rider );
+    REQUIRE( rider.in_vehicle );
+    if( tandem ) {
+        here.board_vehicle( second, &other );
+        REQUIRE( other.in_vehicle );
+    }
+    const int second_seat = passenger_seat( *car, other );
+    const int seat = passenger_seat( *car, rider );
+    REQUIRE( seat >= 0 );
+    fp3d_multiplayer::vehicle_session server;
+    const auto control = [&]( driving_action action ) {
+        if( role == 2 ) {
+            const auto view = transport_dashboard( server, rider, here, *car, rider.controlling_vehicle );
+            if( action == driving_action::ascend || action == driving_action::descend ) {
+                // A guest has only the decoded dashboard, not the host's action list.
+                const auto row = view.flight_row( action == driving_action::ascend );
+                REQUIRE( row );
+                return server.execute( rider, here, view.vehicle_id, view.revision, *row );
+            }
+            return server.execute( rider, here, view.vehicle_id, view.revision, -1 );
+        }
+        const fp3d_interaction::vehicle_panel_target panel( rider, here, rider.pos_bub( here ), true );
+        return action == driving_action::none ? panel.stop_driving( rider, here ) :
+               panel.apply_driving_action( rider, here, action );
+    };
+    REQUIRE( control( driving_action::take_control ) );
+    REQUIRE( car->get_driver( here ) == &rider );
+    if( flight ) {
+        car->set_flyable( true );
+        const auto grounded = fp3d_hud::vehicle_status( rider, here, *car );
+        REQUIRE( grounded.flight_ready );
+        CHECK_FALSE( grounded.airborne );
+        CHECK_FALSE( fp3d_hud::vehicle_status( other, here, *car ).flight_ready );
+        REQUIRE_FALSE( control( driving_action::ascend ) );
+        rider.add_proficiency( proficiency_id( "prof_helicopter_pilot" ) );
+        REQUIRE( car->can_control_in_air( rider ) );
+        REQUIRE( car->is_rotorcraft( here ) );
+        here.ter_set( start + tripoint::above, ter_id( "t_concrete_wall" ) );
+        REQUIRE_FALSE( control( driving_action::ascend ) );
+        here.ter_set( start + tripoint::above, ter_id( "t_open_air" ) );
+        REQUIRE( control( driving_action::ascend ) );
+        REQUIRE( car->is_flying_in_air() );
+        REQUIRE( rider.posz() == 1 );
+        const auto airborne = fp3d_hud::vehicle_status( rider, here, *car );
+        REQUIRE( airborne.flight_ready );
+        CHECK( airborne.airborne );
+        CHECK( grounded.flight_label( true ) != airborne.flight_label( true ) );
+        CHECK( other.posz() == ( tandem ? 1 : 0 ) );
+    }
+    if( rail ) {
+        REQUIRE( car->can_use_rails( here ) );
+    }
+    player_command cmd;
+    const player_id id = role == 2 ? player_id{ 2 } : player_id{ 1 };
+    const auto tick = [&] {
+        ++cmd.sequence;
+        sim.step( 50ms, { { id, cmd } } );
+    };
+    const auto from = ground_vehicle_pose( *car );
+    cmd.movement.y = -1;
+    cmd.movement.x = rail ? 1 : 0;
+    tick();
+    const auto first = ground_vehicle_pose( *car );
+    REQUIRE( first.x > from.x );
+    REQUIRE( first.x < from.x + 1.0 );
+    REQUIRE( control( driving_action::none ) );
+    REQUIRE_FALSE( rider.controlling_vehicle );
+    REQUIRE( car->engine_on );
+    REQUIRE( control( driving_action::take_control ) );
+    REQUIRE( passenger_seat( *car, rider ) == seat );
+    if( flight ) {
+        CHECK_FALSE( control( driving_action::descend ) );
+    }
+    // A moving helicopter crosses tile edges at different instants for
+    // every part. On a fixed heading the view through the cabin must not
+    // alternately open and close onto the same unobstructed sky.
+    std::vector<bool> previous_view;
+    for( int i = 0; i < 100 && ground_vehicle_pose( *car ).x < from.x + 1.25; ++i ) {
+        tick();
+        if( !flight ) {
+            continue;
+        }
+        const auto eye = rider.pos_bub( here );
+        here.build_map_cache( host.posz() );
+        const auto &sky = here.get_cache_ref( eye.z() );
+        const auto &ground = here.get_cache_ref( eye.z() - 1 );
+        const auto cabin = role == 2 ? aircraft_sight::project( here, rider ) : nullptr;
+        REQUIRE( ( role != 2 || cabin != nullptr ) );
+        std::vector<bool> visible;
+        for( int x = -10; x <= 10; ++x ) {
+            for( int y = -10; y <= 10; ++y ) {
+                const auto p = eye + point( x, y );
+                visible.push_back( role == 2 ? here.sees( eye, p, 20 ) : sky.seen_cache[p.x()][p.y()] > .1f );
+                visible.push_back( role == 2 ? here.sees( eye, p + tripoint::below, 20 ) :
+                                   ground.seen_cache[p.x()][p.y()] > .1f );
+            }
+        }
+        CHECK( std::count( visible.begin(), visible.end(), true ) > 40 );
+        if( !previous_view.empty() ) {
+            CHECK( ( previous_view == visible ) );
+        }
+        previous_view = std::move( visible );
+    }
+    CHECK_FALSE( aircraft_sight::at( here, rider.pos_bub( here ) ) );
+    REQUIRE( ground_vehicle_pose( *car ).x >= from.x + 1.25 );
+    CHECK( car->get_driver( here ) == &rider );
+    if( rail ) {
+        CHECK( ground_vehicle_pose( *car ).heading == Approx( from.heading ) );
+        CHECK( ground_vehicle_pose( *car ).y == Approx( from.y ) );
+    }
+    cmd.movement = {};
+    cmd.movement.brake = true;
+    for( int i = 0; i < 60 && vehicle_in_motion( *car ); ++i ) {
+        tick();
+    }
+    REQUIRE_FALSE( vehicle_in_motion( *car ) );
+    if( type == "2seater2" || type == "motorized_draisine_2seats" || type == "boat_motor_single" ) {
+        int front = 0;
+        for( const auto &part : car->get_all_parts() ) {
+            front = std::max( front, part.pos_bub( here ).x() );
+        }
+        const int z = rider.posz();
+        for( int y = 55; y <= 75; ++y ) {
+            // A free-standing wall on z=1 will collapse on the next physics tick.
+            here.ter_set( tripoint_bub_ms( front + 2, y, 0 ), ter_id( "t_concrete_wall" ) );
+            if( flight ) {
+                here.ter_set( tripoint_bub_ms( front + 2, y, z ), ter_id( "t_concrete_wall" ) );
+            }
+        }
+        cmd.movement = {};
+        cmd.movement.y = -1;
+        const double before = ground_vehicle_pose( *car ).x;
+        tick();
+        for( int n = 0; n < 100 && vehicle_in_motion( *car ); ++n ) {
+            tick();
+        }
+        const double contact = ground_vehicle_pose( *car ).x;
+        CAPTURE( before, contact, car->velocity, front, z );
+        REQUIRE_FALSE( vehicle_in_motion( *car ) );
+        REQUIRE( contact > before );
+        REQUIRE( contact < before + 2.0 );
+        REQUIRE( car->get_driver( here ) == &rider );
+        cmd.movement.y = 1;
+        for( int n = 0; n < 65 && ground_vehicle_pose( *car ).x > contact - 0.5; ++n ) {
+            tick();
+        }
+        REQUIRE( ground_vehicle_pose( *car ).x <= contact - 0.5 );
+        cmd.movement = {};
+        cmd.movement.brake = true;
+        for( int n = 0; n < 60 && vehicle_in_motion( *car ); ++n ) {
+            tick();
+        }
+        REQUIRE_FALSE( vehicle_in_motion( *car ) );
+        for( int y = 55; y <= 75; ++y ) {
+            here.ter_set( tripoint_bub_ms( front + 2, y, 0 ), terrain );
+            if( flight ) {
+                here.ter_set( tripoint_bub_ms( front + 2, y, z ), ter_id( "t_open_air" ) );
+            }
+        }
+    }
+    if( tandem ) {
+        REQUIRE( other.in_vehicle );
+        CHECK( passenger_seat( *car, other ) == second_seat );
+        CHECK( other.posz() == rider.posz() );
+    }
+    if( rail ) {
+        // At a fork both directions are diagonal. Keep a fractional turn,
+        // and don't re-snap the heading when an axle crosses into the curve.
+        for( const auto &p : here.points_in_radius( start, 21, 0 ) ) {
+            here.ter_set( p, ter_id( "t_railroad_track_d" ) );
+        }
+        cmd.movement = {};
+        cmd.movement.x = 1;
+        cmd.movement.y = -1;
+        for( int i = 0; i < 100 && ground_vehicle_pose( *car ).heading == 0; ++i ) {
+            tick();
+        }
+        const auto curve = ground_vehicle_pose( *car );
+        REQUIRE( curve.heading > 0.0 );
+        REQUIRE( curve.heading < 45.0 );
+        for( int i = 0; i < 100 && ground_vehicle_pose( *car ).heading < 45.0; ++i ) {
+            tick();
+        }
+        CHECK( ground_vehicle_pose( *car ).heading == Approx( 45.0 ) );
+        CHECK( ground_vehicle_pose( *car ).y > curve.y );
+        CHECK( passenger_seat( *car, rider ) == seat );
+    }
+    if( !rail ) {
+        cmd.movement = {};
+        cmd.movement.x = -1;
+        tick();
+        const auto turned = ground_vehicle_pose( *car ).heading;
+        CHECK( turned < from.heading );
+        CHECK( turned > from.heading - 5.0 );
+    }
+    if( flight ) {
+        REQUIRE( car->is_flying_in_air() );
+        REQUIRE( car->is_rotorcraft( here ) );
+        REQUIRE_FALSE( car->is_falling );
+        for( const auto &p : car->get_points( true ) ) {
+            REQUIRE( p.z() == rider.posz() );
+        }
+        if( tandem ) {
+            // A damaged frame prevents another takeoff but never traps a crew in midair.
+            car->set_flyable( false );
+            REQUIRE_FALSE( control( driving_action::ascend ) );
+        }
+        REQUIRE( control( driving_action::descend ) );
+        CHECK_FALSE( car->is_flying_in_air() );
+        CHECK( rider.posz() == 0 );
+        CHECK( other.posz() == 0 );
+        if( tandem ) {
+            CHECK_FALSE( control( driving_action::ascend ) );
+            CHECK( passenger_seat( *car, other ) == second_seat );
+        }
+        CHECK( passenger_seat( *car, rider ) == seat );
+    }
+}
+
+TEST_CASE( "remote_aircraft_changes_level_without_moving_host", "[realtime_transport][remote_flight]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &primary = get_map();
+    auto &host = get_avatar();
+    host.setpos( primary, tripoint_bub_ms( 64, 64, 0 ) );
+    const auto host_pos = host.pos_abs();
+    const auto base = primary.get_abs_sub();
+    const auto far = host_pos + point( 165, 0 );
+    auto lower = region_for( primary, far );
+    auto upper = region_for( primary, far + tripoint::above );
+    REQUIRE( lower );
+    REQUIRE( upper );
+    for( map *area : { lower.get(), upper.get() } ) {
+        clear_vehicles( area );
+        const int z = area->get_abs_sub().z();
+        const auto center = area->get_bub( tripoint_abs_ms( far.xy(), z ) );
+        for( const auto &pt : area->points_in_radius( center, 12, 0 ) ) {
+            area->ter_set( pt, ter_id( z ? "t_open_air" : "t_pavement" ) );
+            area->furn_set( pt, furn_id( "f_null" ) );
+            area->clear_fields( pt );
+        }
+    }
+    vehicle *heli = lower->add_vehicle( vproto_id( "2seater2" ), lower->get_bub( far ),
+                                      0_degrees, 100, 0, false );
+    REQUIRE( heli );
+    heli->set_flyable( true );
+    heli->engine_on = true;
+    heli->is_locked = false;
+    for( int e : heli->engines ) {
+        heli->part( e ).enabled = true;
+    }
+    refresh_region( *lower );
+    const auto controls = heli->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto station = ( *controls.begin() ).pos_bub( *lower );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81279 ) );
+    guest.add_proficiency( proficiency_id( "prof_helicopter_pilot" ) );
+    guest.setpos( *lower, station );
+    const player_id endpoint{ 2 };
+    native_player_simulation sim( *g, primary, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    REQUIRE( sim.attach_guest( endpoint, guest, 0 ) );
+    const on_out_of_scope cleanup( [&] {
+        auto &area = heli->pos_abs().z() ? *upper : *lower;
+        refresh_region( area );
+        if( guest.in_vehicle ) {
+            area.unboard_passenger( guest, guest.pos_bub( area ) );
+        }
+        sim.detach_guest( endpoint );
+        area.destroy_vehicle( heli );
+    } );
+    {
+        const swap_map context( *lower );
+        lower->board_vehicle( station, &guest );
+        REQUIRE( guest.in_vehicle );
+        REQUIRE( interact_with_vehicle_controls( guest, *lower, guest.pos_abs() ) );
+        REQUIRE( change_altitude( guest, *lower, *heli, 1 ) );
+    }
+    REQUIRE( guest.posz() == 1 );
+    REQUIRE( heli->is_flying_in_air() );
+    REQUIRE( host.pos_abs() == host_pos );
+    REQUIRE( primary.get_abs_sub() == base );
+    player_command cmd;
+    cmd.movement.y = -1;
+    cmd.sequence = 1;
+    const auto from = ground_vehicle_pose( *heli );
+    sim.step( 50ms, { { endpoint, cmd } } );
+    CHECK( ground_vehicle_pose( *heli ).x > from.x );
+    cmd.movement = {};
+    cmd.movement.brake = true;
+    for( int n = 0; n < 20 && vehicle_in_motion( *heli ); ++n ) {
+        ++cmd.sequence;
+        sim.step( 50ms, { { endpoint, cmd } } );
+    }
+    {
+        map &area = sim.guest_map( endpoint );
+        const swap_map context( area );
+        REQUIRE( driven_vehicle( area, guest ) == heli );
+        REQUIRE( heli->is_flying_in_air() );
+        REQUIRE( heli->is_rotorcraft( area ) );
+        for( const auto &p : heli->get_points( true ) ) {
+            REQUIRE( p.z() == 1 );
+        }
+        REQUIRE( change_altitude( guest, area, *heli, -1 ) );
+    }
+    CHECK( guest.posz() == 0 );
+    CHECK( host.pos_abs() == host_pos );
+    CHECK( primary.get_abs_sub() == base );
+}
+
 TEST_CASE( "diagonal_canoe_keeps_paddle_power_and_dashboard_after_releasing_controls",
            "[realtime_boats][canoe_retake]" )
 {
@@ -424,22 +844,7 @@ TEST_CASE( "diagonal_canoe_keeps_paddle_power_and_dashboard_after_releasing_cont
     REQUIRE( seat >= 0 );
     fp3d_multiplayer::vehicle_session server;
     const auto dashboard = [&]( bool driving ) {
-        fp3d_hud::data hud;
-        hud.driving = fp3d_hud::vehicle_status( rider, here );
-        REQUIRE( hud.driving );
-        REQUIRE( hud.driving->controlling == driving );
-        std::ostringstream wire;
-        JsonOut out( wire );
-        out.start_object();
-        server.publish( rider, here, out, hud );
-        out.end_object();
-        fp3d_multiplayer::vehicle_dashboard view;
-        fp3d_hud::data client;
-        REQUIRE( view.read( json_loader::from_string( wire.str() ).get_object(), client ) );
-        REQUIRE( client.driving );
-        REQUIRE( client.driving->controlling == driving );
-        REQUIRE( view.vehicle_id == boat->realtime_entity_id );
-        return view;
+        return transport_dashboard( server, rider, here, *boat, driving );
     };
     const auto toggle = [&]( bool driving ) {
         if( role == 2 ) {
