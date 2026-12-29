@@ -6,6 +6,13 @@ Scavenge for supplies, build a shelter and repair vehicles in *Cataclysm: Dark D
 
 > Whales created Cataclysm. The [CDDA contributors](UPSTREAM_AUTHORS.txt) developed [Cataclysm: Dark Days Ahead](https://github.com/CleverRaven/Cataclysm-DDA/tree/7b2efa5cea38e4d4d97dd0e63b28b9148623da59). [Slime11123](https://github.com/Slime11123) developed this unofficial adaptation with coding assistance from OpenAI GPT. The original game and applicable adaptations use [CC BY-SA](https://creativecommons.org/licenses/by-sa/3.0/). [Original notices](UPSTREAM_LICENSE.txt) · [Project credits](docs/ATTRIBUTION.md)
 
+<p>
+  <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
+  &nbsp; <strong><a href="https://github.com/Slime11123">Slime11123</a></strong> · Creator and lead developer of Modern Mode
+</p>
+
+Modern Mode is a personal project I work on for fun in my spare time. There’s still a lot I’d like to improve, so thank you for your patience and for giving it a try! If you run into a problem or have an idea, I’d love to hear from you.
+
 ![Exploring the world in third person](docs/images/ingame-gameplay-third-person-2026-12-06.png)
 
 ## Choose how to play

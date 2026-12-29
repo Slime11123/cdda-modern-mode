@@ -6,6 +6,13 @@
 
 > Whales 创作了 Cataclysm，[CDDA 贡献者](UPSTREAM_AUTHORS.txt) 共同开发了[《大灾变：浩劫余生》](https://github.com/CleverRaven/Cataclysm-DDA/tree/7b2efa5cea38e4d4d97dd0e63b28b9148623da59)。[Slime11123](https://github.com/Slime11123) 使用 OpenAI GPT 辅助编写代码，开发了这个非官方改编项目。原作与适用的改编内容采用 [CC BY-SA](https://creativecommons.org/licenses/by-sa/3.0/) 许可。[原作声明](UPSTREAM_LICENSE.txt) · [项目署名](docs/ATTRIBUTION.md)
 
+<p>
+  <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
+  &nbsp; <strong><a href="https://github.com/Slime11123">Slime11123</a></strong> · Modern Mode 创建者与主要开发者
+</p>
+
+Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
+
 ![第三人称视角下的游戏实景](docs/images/ingame-gameplay-third-person-2026-12-06.png)
 
 ## 选择玩法
