@@ -37,6 +37,43 @@ inline const landmarks *find_joints( uint32_t signature )
     return it != std::end( attack_joints ) && it->signature == signature ? it : nullptr;
 }
 
+// The hand used in melee is often far from the actual mouth or barrel.
+// AltiCa and UltiCa can share a shape, while colour variants keep their
+// own source pixels. A single silhouette can support several abilities.
+struct cast_point {
+    uint32_t signature;
+    int style;
+    uint8_t x, y;
+    uint8_t mount = 0; // First fixed row, relative to visible height. Zero for handheld guns.
+    uint8_t barrel = 0; // Width of the fixed housing, measured from the rear.
+};
+
+inline const cast_point *find_port( const landmarks *j, int style )
+{
+    using namespace realtime::monster_attack;
+    if( !j || style < acid_spray ) {
+        return nullptr;
+    }
+    static constexpr cast_point points[] = {
+#include "fp3d_cast_points.inc"
+    };
+    auto it = std::lower_bound( std::begin( points ), std::end( points ), j->signature,
+    []( const cast_point &point, uint32_t signature ) {
+        return point.signature < signature;
+    } );
+    for( ; it != std::end( points ) && it->signature == j->signature; ++it ) {
+        if( it->style == ( style == scream ? acid_spray : style ) ) {
+            return it;
+        }
+    }
+    return nullptr;
+}
+
+inline bool faces_left( const cast_point *point, const landmarks *j )
+{
+    return point && point->style == realtime::monster_attack::shoot ? point->x < 100 : j && j->left;
+}
+
 // Pixel-space translations for the chest and the two distal pieces. A hand
 // moves as a unit through its fingertips. Only the elbow takes up the bend.
 struct strike {
@@ -52,6 +89,7 @@ struct strike {
     bool mouth = false;
     bool airborne = false;
     bool solid = false;
+    bool firearm = false;
     bool paws = false;
     float opening = 0;
 
@@ -188,6 +226,137 @@ struct strike {
                 end = { step * ( 1.97f * hit - .93f * load ), trunk.y * .43f };
                 other = { step * ( -.63f * hit + .56f * load ), trunk.y };
                 break;
+            case attack::acid_spray:
+            case attack::scream: {
+                mouth = true;
+                tx = j.face_x / 255.f;
+                ty = j.face_y / 255.f;
+                radius = std::max( radius, std::min( .21f * w, .19f * h ) );
+                const bool spit = style == attack::acid_spray;
+                trunk = { step * ( .72f * hit - .50f * load ), rise * ( .55f * load - .56f * hit ) };
+                end = { step * ( ( spit ? 1.65f : .9f ) * swing - .85f * load ),
+                        rise * ( spit ? .7f * hit - load : -1.55f * swing + .64f * load ) };
+                opening = std::clamp( .09f * h, 1.f, 3.f ) * ( .48f * load + swing );
+                break;
+            }
+            case attack::discharge:
+            case attack::cast_spell: {
+                const bool spell = style == attack::cast_spell;
+                both = true;
+                trunk = { step * ( .44f * hit - .25f * load ), rise * ( .56f * hit - .7f * load ) };
+                end = { step * ( 1.28f * swing - .33f * load ),
+                        -rise * ( ( spell ? 1.85f : .82f ) * load + .51f * swing ) };
+                other = { step * ( .68f * swing - .41f * load ), -rise * ( 1.33f * load - .29f * hit ) };
+                break;
+            }
+            case attack::shoot:
+                firearm = true;
+                trunk = { step * ( .25f * load - .68f * swing ), .47f * rise * load };
+                end = { step * ( .4f * load - 1.1f * swing ), -rise * ( .43f * load + .76f * swing ) };
+                break;
+            case attack::detonate:
+                both = true;
+                trunk = { 0, rise * ( .87f * load - 1.42f * hit ) };
+                end = { step * ( .68f * load + 1.25f * swing ), -rise * ( .7f * load + swing ) };
+                other = { -end.x, end.y };
+                break;
+            case attack::revive:
+            case attack::empower:
+            case attack::summon:
+            case attack::rally:
+            case attack::mind_wave:
+            case attack::heal:
+            case attack::pull_field: {
+                const bool pull = style == attack::pull_field;
+                const bool raise = style == attack::revive || style == attack::summon;
+                const float lift = raise ? 1.75f : style == attack::empower ? 1.35f : .8f;
+                both = true;
+                trunk = { step * ( .38f * hit - .27f * load ), rise * ( .51f * load - .78f * hit ) };
+                end = { step * ( pull ? 1.21f * load - swing : .58f * load + .92f * swing ),
+                        -rise * ( .87f * load + lift * swing ) };
+                other = { step * ( raise ? -.83f * swing : .64f * hit ),
+                          -rise * ( .66f * load + ( raise ? 1.46f : .78f ) * swing ) };
+                break;
+            }
+            case attack::feed:
+            case attack::mimic:
+            case attack::whistle:
+            case attack::haze:
+            case attack::sludge:
+            case attack::drain: {
+                mouth = true;
+                tx = j.face_x / 255.f;
+                ty = j.face_y / 255.f;
+                const bool eating = style == attack::feed;
+                const bool sip = style == attack::drain;
+                const float nod = eating ? 1.56f : sip ? .38f : -.84f;
+                trunk = { .32f * step * reach, rise * ( nod * .56f * hit - .27f * load ) };
+                end = { step * ( ( sip ? 1.6f : .77f ) * swing - .31f * load ),
+                        rise * ( nod * swing + ( eating ? .68f : .27f ) * load ) };
+                opening = std::clamp( .08f * h, 1.f, 3.f ) * ( load + .72f * snap );
+                break;
+            }
+            case attack::spore_burst:
+            case attack::bloom:
+            case attack::roots:
+            case attack::sprout:
+            case attack::barricade:
+            case attack::morph:
+            case attack::divide_body:
+            case attack::ingest:
+            case attack::fuse: {
+                both = true;
+                const bool inward = style == attack::ingest || style == attack::fuse;
+                const bool split = style == attack::divide_body;
+                const float spread = step * ( inward ? .91f * load - .78f * swing :
+                                             ( split ? 1.62f : .9f ) * swing - .41f * load );
+                trunk = { .26f * step * reach, rise * ( 1.07f * load - ( inward ? .58f : 1.15f ) * hit ) };
+                end = { spread, trunk.y * ( split ? .48f : 1.36f ) };
+                other = { -spread, trunk.y };
+                break;
+            }
+            case attack::throw_arc:
+            case attack::deploy:
+            case attack::web:
+            case attack::operate:
+            case attack::corrosive_cut:
+            case attack::shock_charge: {
+                const bool overhead = style == attack::throw_arc || style == attack::deploy;
+                both = style == attack::operate;
+                trunk = { step * ( ( style == attack::shock_charge ? 1.42f : .66f ) * hit - .54f * load ),
+                          rise * ( .48f * hit - .43f * load ) };
+                end = { step * ( 1.85f * swing - ( overhead ? 1.17f : .61f ) * load ),
+                        rise * ( ( style == attack::corrosive_cut ? 1.f : -.42f ) * swing -
+                                 ( overhead ? 2.12f : 1.f ) * load ) };
+                other = { step * ( .96f * hit + .21f * load ), rise * ( .37f * load + .44f * swing ) };
+                break;
+            }
+            case attack::disappear:
+            case attack::conceal:
+            case attack::takeoff:
+            case attack::teleport:
+                airborne = style == attack::takeoff;
+                trunk = { .42f * step * reach, rise * ( .86f * load - 1.6f * swing ) };
+                end = trunk;
+                break;
+            case attack::dance:
+            case attack::rattle:
+                both = true;
+                trunk = { step * ( .78f * load - .7f * hit ), -.66f * rise * swing };
+                end = { step * ( swing - load ), rise * ( 1.21f * load - 1.49f * swing ) };
+                other = { -end.x, -end.y };
+                break;
+            case attack::searchlight:
+                // The light sweeps independently of the fixed post.
+                trunk = end = { 0, 0 };
+                break;
+            case attack::photo:
+            case attack::broadcast:
+            case attack::dynamo:
+            case attack::dazzle:
+                trunk = { .27f * step * reach, rise * ( .72f * load - .84f * hit ) };
+                end = { step * ( .76f * swing - .3f * load ), -rise * ( load + .61f * hit ) };
+                break;
             case attack::mechanical:
             case attack::thrust:
                 solid = true;
@@ -207,6 +376,15 @@ struct strike {
             t = std::clamp( t, 0.f, 1.f );
             return t * t * ( 3 - 2 * t );
         };
+        if( firearm ) {
+            // Translate the receiver and barrel together. Absorb the recoil
+            // at the mount or shoulder, leaving feet and tracks in place.
+            const float band = std::clamp( ty + .065f, .27f, .68f );
+            const float gun = 1 - fade( ( y - band ) / .19f );
+            const float base = ( 1 - gun ) * ( 1 - fade( ( y - .38f ) / .35f ) );
+            return { ( j.left ? -1.f : 1.f ) * ( end.x * gun + trunk.x * base ),
+                     end.y * gun + trunk.y * base };
+        }
         const float upper = airborne || h < 4 ? 1.f : fade( ( support - y ) / .29f );
         const auto weight = [&]( float cx, float cy ) {
             const float dx = ( u - cx ) * w;

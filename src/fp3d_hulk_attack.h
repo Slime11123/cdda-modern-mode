@@ -150,7 +150,7 @@ inline pose sample( bool tall, int tick, int style = realtime::monster_attack::s
             return tall ? interpolate( gnaw_high, tick ) : interpolate( gnaw, tick );
         case rake:
             return tall ? interpolate( scratch_high, tick ) : interpolate( scratch, tick );
-        case grab:
+        case realtime::monster_attack::grab:
             return tall ? interpolate( clutch_high, tick ) : interpolate( clutch, tick );
         default:
             return tall ? interpolate( high, tick ) : interpolate( low, tick );
@@ -334,7 +334,7 @@ inline drawing draw( const fp3d_creature_walk::gait_profile &body, int frame )
                         palette{{ {44,33}, {39,37}, {39,35}, {33,45} }};
     const auto k = sample( tall, tick, style );
     const bool open = tick < 6 || tick >= 44 || style == rake ||
-                      ( style == grab && ( tick < 25 || tick > 40 ) );
+                      ( style == realtime::monster_attack::grab && ( tick < 25 || tick > 40 ) );
     const pixel offset = chibi ? pixel{ -5, -3 } : pixel{};
     drawing out;
     out.reserve( 900 );

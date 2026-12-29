@@ -3,6 +3,7 @@
 #include <initializer_list>
 #include <string_view>
 #include "realtime_monster_attack.h"
+#include "realtime_special_moves.h"
 
 namespace realtime::monster_attack
 {
@@ -14,6 +15,24 @@ inline int classify( std::string_view id, std::string_view body, std::string_vie
         } );
     };
     if( !special.empty() ) {
+        if( special == "SUICIDE" && id == "mon_spider_cellar_leg" ) {
+            return disappear;
+        }
+        if( const int named = named_special( special ); named >= 0 ) {
+            return named;
+        }
+        if( has( special, { "ACID", "acid_spit", "acid_sniper", "acid_spray", "BOOMER", "SPIT_SAP" } ) ) {
+            return acid_spray;
+        }
+        if( has( special, { "SHRIEK", "SCREAM", "spur_shrill" } ) ) {
+            return scream;
+        }
+        if( has( special, { "SHOCKSTORM", "SHOCKING_REVEAL", "TAZER", "shock_blast", "shock_cone" } ) ) {
+            return discharge;
+        }
+        if( has( special, { "SUICIDE", "KAMIKAZE", "boomer_claymore_initial" } ) ) {
+            return detonate;
+        }
         if( has( special, { "bite", "BITE", "blood_drinking" } ) ) {
             return bite;
         }
@@ -26,7 +45,7 @@ inline int classify( std::string_view id, std::string_view body, std::string_vie
         if( has( special, { "grab", "pull", "drag", "TAKEDOWN", "takedown" } ) ) {
             return grab;
         }
-        if( has( special, { "sting", "STING", "INJECT", "BRISTLE", "TAZER" } ) ) {
+        if( has( special, { "sting", "STING", "INJECT", "BRISTLE" } ) ) {
             return sting;
         }
         if( has( special, { "impale", "IMPALE", "knife", "spear", "rapier", "bayonet", "shiv", "scalpel" } ) ) {
@@ -47,8 +66,7 @@ inline int classify( std::string_view id, std::string_view body, std::string_vie
         if( has( special, { "smash", "SMASH", "slam", "feral_weapon", "FLESH_GOLEM" } ) ) {
             return smash;
         }
-        if( has( special, { "ACID", "SPIT", "BOOMER", "gun", "spell", "GRENADIER",
-                            "SHRIEK", "SHOCKSTORM", "SUICIDE", "KAMIKAZE", "shock_blast", "shock_cone", "ranged", "shoot" } ) ) {
+        if( has( special, { "SPIT", "gun", "spell", "GRENADIER", "ranged", "shoot" } ) ) {
             return -1;
         }
     }

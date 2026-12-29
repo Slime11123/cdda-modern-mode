@@ -1128,6 +1128,21 @@ void effect_on_condition::load( const JsonObject &jo, std::string_view src )
     }
     verified_proficiency_gains.erase( id );
     verified_spell_bonuses.erase( id );
+    // Only replay the two actor-local adjustments for a remote spellbook.
+    if( src == "bombastic_perks" && id.str() == "EOC_metamagic_quicken" &&
+        type == eoc_type::EVENT && required_event == event_type::opens_spellbook && !global &&
+        !was_loaded && !jo.has_member( "copy-from" ) && !has_deactivate_condition &&
+        !has_false_effect && has_condition && jo.has_array( "effect" ) ) {
+        const auto steps = jo.get_array( "effect" );
+        const std::string filter = "', 'mod': 'magiclysm', 'flag_blacklist': 'CONSUMES_RUNES' )";
+        if( steps.size() == 2 && steps.has_object( 0 ) && steps.has_object( 1 ) &&
+            matches_spell_math( steps.get_object( 0 ), {
+                "u_spellcasting_adjustment('casting_time" + filter + " = -0.95" } ) &&
+            matches_spell_math( steps.get_object( 1 ), {
+                "u_spellcasting_adjustment('cost" + filter + " = 1" } ) ) {
+            verified_spell_bonuses.insert( id );
+        }
+    }
     if( !global && !was_loaded && !jo.has_member( "copy-from" ) && !has_deactivate_condition &&
         !has_false_effect && !has_condition && jo.has_array( "effect" ) &&
         id.str().find( "_PROFICIENCY_" ) != std::string::npos ) {

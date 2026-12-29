@@ -539,7 +539,7 @@ namespace
 {
 bool access_work_site( const avatar &you, map &here, const tripoint_abs_ms &site )
 {
-    if( !get_creature_tracker().continuous_projection() || you.in_vehicle || you.is_mounted() ||
+    if( !get_creature_tracker().continuous_projection() || you.is_mounted() ||
         you.is_hauling() || you.is_underwater() || you.is_dead_state() || you.in_sleep_state() ||
         site.z() != you.posz() || !here.inbounds( site ) || square_dist( site, you.pos_abs() ) > 1 ||
         !guest_sees_tile( you, site ) ) {
@@ -550,7 +550,8 @@ bool access_work_site( const avatar &you, map &here, const tripoint_abs_ms &site
         return false;
     }
     const auto &car = vp->vehicle();
-    return car.realtime_entity_id && !car.is_appliance() && !car.is_locked &&
+    return ( !you.in_vehicle || &car == realtime::passenger_vehicle( here, you ) ) &&
+           car.realtime_entity_id && !car.is_appliance() && !car.is_locked &&
            car.is_owned_by( you, true ) && realtime::vehicle_stationary_for_work( car );
 }
 
@@ -636,7 +637,7 @@ bool check_peer_vehicle_job( avatar &you, map &here, player_activity &work, bool
     if( work.id().str() == "ACT_BIKERACK_RACKING" || work.id().str() == "ACT_BIKERACK_UNRACKING" ) {
         // The native actor binds chassis, exact rack and part IDs, and both poses.
         // Keep checking guest access as well, including the separate vehicle before loading.
-        if( &here != &get_map() || !access_work_site( you, here, work.placement ) ) {
+        if( you.in_vehicle || &here != &get_map() || !access_work_site( you, here, work.placement ) ) {
             return false;
         }
         if( work.id().str() == "ACT_BIKERACK_UNRACKING" ) {
@@ -784,7 +785,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
             auto &job = offered->jobs[row];
             viewer.invalidate_crafting_inventory();
             if( !viewer.activity && job.id() == activity_id( "ACT_VEHICLE_FOLD" ) ) {
-                if( access_work_site( viewer, here, offered->site ) &&
+                if( !viewer.in_vehicle && access_work_site( viewer, here, offered->site ) &&
                     realtime::validate_fold_work( viewer, here, job ) &&
                     &here.veh_at( offered->site )->vehicle() == &here.veh_at( job.placement )->vehicle() ) {
                     viewer.assign_activity( vehicle_folding_activity_actor( here.veh_at( job.placement )->vehicle() ) );
@@ -828,7 +829,7 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         const auto mount = vp->mount_pos();
         viewer.invalidate_crafting_inventory();
         const auto &inv = viewer.crafting_inventory();
-        if( car.is_foldable() ) {
+        if( !viewer.in_vehicle && car.is_foldable() ) {
             player_activity fold( activity_id( "ACT_VEHICLE_FOLD" ), to_moves<int>( car.folding_time() ) );
             if( realtime::bind_fold_work( viewer, here, car, fold ) && window.take() ) {
                 garage->site = site;
@@ -1084,6 +1085,7 @@ bool vehicle_session::execute( avatar &viewer, map &area, std::uint64_t vehicle_
         // As in the native Let go action, release only this driver's
         // controls. The regular interact key may also eject a parked rider.
         if( current.controls ) {
+            realtime::cancel_cruise( *car );
             viewer.controlling_vehicle = false;
             car->stop_autodriving( false );
             station.reset();

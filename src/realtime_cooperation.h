@@ -26,6 +26,18 @@ struct work_status {
 struct work_timing {
     int rate = interaction_rate();
     bool instant_short = true;
+    // Jobs always use the 50-minute reference day, independent of the world's
+    // calendar. Keep work, saved progress and the instant threshold in native ms.
+    int reference_day_minutes = world_simulation_settings::default_day_minutes;
+
+    static constexpr work_timing combat() {
+        // Reloading ammunition, drawing and casting keep their fixed 10x clock.
+        return { 10, false, world_simulation_settings::minutes_per_game_day };
+    }
+
+    std::int64_t work_minutes( int participants ) const {
+        return std::int64_t( rate ) * participants * world_simulation_settings::minutes_per_game_day;
+    }
 };
 
 // The lower bound belongs to the assignment, not each click, swing or helper.
@@ -54,7 +66,7 @@ struct work_pace {
             }
         }
         age += delta;
-        ms budget = delta * ( timing.rate * participants );
+        ms budget = delta * timing.work_minutes( participants ) / timing.reference_day_minutes;
         if( age < minimum && nominal.count() > 0 ) {
             // Divide the available budget across the whole minimum interval.
             // Never round up to a final move before the two-second boundary.
@@ -73,8 +85,8 @@ struct work_pace {
             ( !work || assignment != work || age == ms::zero() ) ) {
             return ms::zero();
         }
-        const int speed = timing.rate * participants;
-        const ms scaled( ( duration.count() + speed - 1 ) / speed );
+        const auto speed = timing.work_minutes( participants );
+        const ms scaled( ( duration.count() * timing.reference_day_minutes + speed - 1 ) / speed );
         const ms floor = minimum - ( work && assignment == work ? age : ms::zero() );
         return scaled > floor ? scaled : floor;
     }

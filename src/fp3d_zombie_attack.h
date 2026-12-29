@@ -81,7 +81,7 @@ void mesh( int variant, int frame, bool mirror, Emit emit )
     const int tick = ( frame - first ) % span;
     const int action = ( frame - first ) / span;
     const auto k = action == bite ? sample( tick, gnaw ) : action == rake ? sample( tick, claw ) :
-                   action == grab ? sample( tick, pull ) : sample( tick, keys );
+                   action == realtime::monster_attack::grab ? sample( tick, pull ) : sample( tick, keys );
     const auto quad = [&]( int l, int t, int r, int b, int dx, int dy ) {
         const auto vertex = [&]( int x, int y ) {
             const float u = ( mirror ? 32 - x : x ) / 32.f;

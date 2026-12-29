@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "coordinates.h"
+#include "fp3d_trace_offsets.h"
 
 class Creature;
 class map;
@@ -16,7 +17,8 @@ enum class kind : unsigned;
 namespace fp3d_multiplayer
 {
 // The simulation supplies the traversed tiles, including misses, before local rendering.
-void record_projectile( const std::vector<tripoint_abs_ms> &path, fp3d_projectile_fx::kind type );
+void record_projectile( const std::vector<tripoint_abs_ms> &path, fp3d_projectile_fx::kind type,
+                        const fp3d_projectile_fx::trace_offsets &offsets = {} );
 void render_native_strike( const map &area, const tripoint_bub_ms &origin,
                            const tripoint_bub_ms &target, fp3d_projectile_fx::kind type,
                            const std::vector<tripoint_bub_ms> *route = nullptr );

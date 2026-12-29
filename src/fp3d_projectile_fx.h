@@ -35,6 +35,11 @@ class scoped_shot
         const Creature *old_actor;
         std::optional<kind> old_type;
 };
+constexpr bool firearm_trace( kind type )
+{
+    return type == kind::bullet || type == kind::npc_bullet;
+}
+
 constexpr bool monster_trace( kind type )
 {
     return type >= kind::death_splash && type <= kind::impact;
@@ -102,8 +107,17 @@ struct tracer_frame {
     float opacity;
 };
 
-inline tracer_frame tracer_at( std::uint64_t elapsed, kind type = kind::bullet )
+// Native firearms finish their complete ray and damage in one simulation
+// step. Draw the resolved streak on the very first frame, then let only the
+// tail recede. This clock is shared by tiled, peer and depth-tested views.
+constexpr unsigned shot_ms = 120;
+inline tracer_frame tracer_at( std::uint64_t elapsed, kind type = kind::bullet,
+                               bool realtime = false )
 {
+    if( realtime && firearm_trace( type ) ) {
+        const float t = std::min( 1.f, elapsed / static_cast<float>( shot_ms ) );
+        return { 1.f, .8f * t, 1.f - t * t };
+    }
     const float t = std::min( 1.f, elapsed / static_cast<float>( tracer_ms ) );
     if( type == kind::lash || type == kind::spike || type == kind::impact ) {
         return { std::clamp( std::min( .14f + 2.4f * t, 2.f - 2.f * t ), 0.f, 1.f ),
@@ -164,8 +178,12 @@ void tracer_strips( float x, float y, float tx, float ty, float tile_size,
     strip( 3.5f, 6.5f, 165, 38, 36 );
 }
 
-inline unsigned duration( kind type, std::size_t steps, bool overhead = false )
+inline unsigned duration( kind type, std::size_t steps, bool overhead = false,
+                          bool realtime = false )
 {
+    if( realtime && firearm_trace( type ) ) {
+        return shot_ms;
+    }
     if( monster_trace( type ) || uses_tracer( type, overhead ) ) {
         return tracer_ms;
     }
@@ -175,12 +193,13 @@ inline unsigned duration( kind type, std::size_t steps, bool overhead = false )
 
 inline std::optional<segment> sample( const std::vector<position> &path,
                                       const fp3d_gpu_camera_math::matrix4 &camera,
-                                      kind type, std::uint64_t elapsed, bool overhead = false )
+                                      kind type, std::uint64_t elapsed, bool overhead = false,
+                                      bool realtime = false )
 {
     if( path.size() < 2 ) {
         return std::nullopt;
     }
-    const auto lifetime = duration( type, path.size() - 1, overhead );
+    const auto lifetime = duration( type, path.size() - 1, overhead, realtime );
     if( elapsed >= lifetime ) {
         return std::nullopt;
     }
@@ -189,7 +208,8 @@ inline std::optional<segment> sample( const std::vector<position> &path,
     const float tail_tiles = type == kind::bullet ? 2.2f : type == kind::arrow ? .85f : .48f;
     const float tail_t = std::max( .025f, head_t - tail_tiles / ( path.size() - 1 ) );
     const bool tracer = monster_trace( type ) || uses_tracer( type, overhead );
-    const auto frame = tracer_at( elapsed, type );
+    const auto frame = tracer_at( elapsed, type, realtime );
+    const bool resolved = realtime && firearm_trace( type );
     const auto straight = [&]( float t ) {
         position result{};
         for( unsigned i = 0; i < result.size(); ++i ) {
@@ -197,8 +217,8 @@ inline std::optional<segment> sample( const std::vector<position> &path,
         }
         return result;
     };
-    const auto a = tracer ? straight( frame.head ) : sample_path( path, head_t );
-    const auto b = tracer ? straight( frame.tail ) : sample_path( path, tail_t );
+    const auto a = resolved ? path.back() : tracer ? straight( frame.head ) : sample_path( path, head_t );
+    const auto b = tracer || resolved ? straight( frame.tail ) : sample_path( path, tail_t );
     auto head = camera.transform( a[0], a[1], a[2] );
     auto tail = camera.transform( b[0], b[1], b[2] );
     constexpr float minimum_w = .08f;
@@ -221,7 +241,7 @@ inline std::optional<segment> sample( const std::vector<position> &path,
     if( tracer ) {
         return segment{ head, tail, { 1.f, .647f, .149f, 1.f }, { 6.5f, 0.f, frame.opacity, 1.f } };
     }
-    const float alpha = std::min( 1.f, ( 1.f - time ) * 3.f );
+    const float alpha = resolved ? frame.opacity : std::min( 1.f, ( 1.f - time ) * 3.f );
     const point4 color = type == kind::arrow ? point4{ 1.f, .93f, .70f, 1.f } :
                          type == kind::thrown ? point4{ .88f, .92f, 1.f, 1.f } :
                          type == kind::stream ? point4{ 1.f, .43f, .12f, 1.f } :

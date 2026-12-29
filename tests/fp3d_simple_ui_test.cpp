@@ -550,6 +550,88 @@ TEST_CASE( "modern_reload_wheel_requires_a_current_carried_choice", "[fp3d_reloa
     }
 }
 
+TEST_CASE( "guest_evolution_draws_the_witnessed_skins_in_both_directions", "[.][peer_evolution_tiles]" )
+{
+    using namespace fp3d_multiplayer;
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 256, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const std::string pack = GENERATE( std::string( "UNDEAD_PEOPLE_BASE" ),
+                             std::string( "UltimateCataclysm" ), std::string( "Chibi_Ultica" ),
+                             std::string( "Alternative Ultica" ) );
+    CAPTURE( pack );
+    const bool external = pack == "UNDEAD_PEOPLE_BASE";
+    if( external && !udp ) {
+        return;
+    }
+    const std::string folder = pack == "Chibi_Ultica" ? "ChibiUltica" :
+                               pack == "Alternative Ultica" ? "Altica" : pack;
+    TILESETS.insert_or_assign( pack, external ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / folder );
+    tilecontext->load_tileset( pack, false, false, false );
+    REQUIRE( tilecontext->is_valid() );
+    tilecontext->set_draw_scale( 16 );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 512, 256 );
+    ImGui_ImplSDLRenderer3_NewFrame();
+    ImGui::NewFrame();
+    auto &list = *ImGui::GetBackgroundDrawList();
+    for( bool left : { false, true } ) {
+        const auto draw = [&]( const std::string &id, int phase, const std::string &old = "" ) {
+            const int before = list.VtxBuffer.Size;
+            tilecontext->draw_peer_tile( list, id, 128, 96, 64, left, lit_level::LIT, false, nullptr,
+                                         TILE_CATEGORY::MONSTER, 75, -1, -1, phase, old );
+            std::vector<std::array<float, 4>> mesh;
+            for( int i = before; i < list.VtxBuffer.Size; ++i ) {
+                const auto &v = list.VtxBuffer[i];
+                mesh.push_back( { v.pos.x, v.pos.y, v.uv.x, v.uv.y } );
+            }
+            return mesh;
+        };
+        const auto original = draw( "mon_zombie", -1 );
+        const auto evolved = draw( "mon_zombie_tough", -1 );
+        REQUIRE( original.size() >= 4 );
+        REQUIRE( evolved.size() >= 4 );
+        const auto phase = [&]( int step ) {
+            return draw( "mon_zombie_tough", realtime::evolution::first + step, "mon_zombie" );
+        };
+        // ImGui native rectangles and the mesh enumerate corners in opposite orders.
+        const auto same = []( auto a, auto b ) {
+            std::sort( a.begin(), a.end() );
+            std::sort( b.begin(), b.end() );
+            if( a.size() != b.size() ) {
+                return false;
+            }
+            for( size_t i = 0; i < a.size(); ++i ) {
+                for( int k = 0; k < 4; ++k ) {
+                    if( std::abs( a[i][k] - b[i][k] ) > .00001f ) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        CHECK( same( phase( 0 ), original ) );
+        CHECK( same( phase( realtime::evolution::steps - 1 ), evolved ) );
+        CHECK( phase( 24 ).size() > 8 );
+        CHECK( same( draw( "mon_zombie_tough", realtime::evolution::first + 24,
+                           "mon_missing_evolution_skin" ), evolved ) );
+    }
+    ImGui::Render();
+}
+
 TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tiles]" )
 {
     using namespace fp3d_multiplayer;

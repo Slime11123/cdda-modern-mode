@@ -27,6 +27,9 @@ if (ENABLE_FP3D)
     # Route remote action messages and spatial events through the hosting session.
     set_source_files_properties(realtime_player_simulation.cpp timed_event.cpp mission.cpp
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Only opt the native attack actors into the creature animation event.
+    set_property(SOURCE monattack.cpp mattack_actors.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS ENABLE_FP3D_CREATURE_ATTACK)
     # Enable equipment hooks without opting the base character simulation into unrelated 3D logic.
     set_source_files_properties(character.cpp character_attire.cpp
         PROPERTIES COMPILE_DEFINITIONS ENABLE_FP3D_ITEM_ANIMATIONS)

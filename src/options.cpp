@@ -91,6 +91,19 @@ void fp3d_menu::set_worker_user_gfx( const std::string &path )
 }
 #endif
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+void fp3d_menu::enable_worker_animations()
+{
+    for( const char *id : {
+             "ANIMATIONS", "ANIMATION_PROJECTILES", "FP3D_SPRITE_WALK_ANIMATION",
+             "FP3D_CREATURE_ANIMATION", "FP3D_CREATURE_ATTACK_ANIMATION",
+             "FP3D_MONSTER_FALL", "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_MONSTER_EVOLUTION"
+         } ) {
+        get_options().get_option( id ).setValue( "true" );
+    }
+}
+#endif
+
 /** @relates string_id */
 template<>
 const option_slider &string_id<option_slider>::obj() const
@@ -2196,6 +2209,9 @@ void options_manager::add_options_interface()
              modern_option_text( "Enable Animated Main Menu Background", "开启主界面动态背景" ),
              modern_option_text( "Run live scenes behind the main menu. Turn off to stop the background simulation.",
                                  "在主界面播放实时场景。关闭后停止后台模拟，减少资源占用。" ), true );
+        add( "FP3D_SPELL_EFFECTS", page_id, modern_option_text( "Spell Visual Effects", "法术视觉效果" ),
+             modern_option_text( "Show realtime spell trails and impacts on this screen. Aiming previews stay visible.",
+                                 "在本机显示实时制法术轨迹和命中特效。关闭后仍保留瞄准范围和读条。" ), true );
         add( "FP3D_2D_WEATHER", page_id, modern_option_text( "Pixel Weather", "像素天气" ),
              modern_option_text( "Show sunshine, clouds, rain splashes, drifting snow, fog and storm effects.",
                                  "晴光、云影、雨滴与水花、飘雪、雾气和各类风暴。" ), false );
@@ -2217,8 +2233,20 @@ void options_manager::add_options_interface()
              false );
         add( "FP3D_CREATURE_ATTACK_ANIMATION", page_id,
              modern_option_text( "Creature Attack Animation", "生物攻击动画" ),
-             modern_option_text( "Animate monster attacks in sync with realtime melee warnings for UndeadPeople, UltiCa, AltiCa and ChibiUltica.",
-                                 "实时制下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物贴图随近战预警条播放挥击、扑咬、冲撞等动作。" ), false );
+             modern_option_text( "Animate melee attacks and special abilities in realtime for UndeadPeople, UltiCa, AltiCa and ChibiUltica. Missing sprites keep their symbols and show skill effects.",
+                                 "实时制下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物会随攻击进度播放近战和特殊技能动画。缺图时保留原字符并显示技能特效。" ), false );
+        add( "FP3D_MONSTER_DEATH", page_id,
+             modern_option_text( "Creature Death Animation", "生物死亡动画" ),
+             modern_option_text( "Show visible monsters collapsing on death in realtime. Excludes players and NPCs.",
+                                 "实时制下，生物死亡时播放倒下动作，衔接地上的尸体或残骸。不影响玩家和 NPC。" ), false );
+        add( "FP3D_CORPSE_REVIVAL", page_id,
+             modern_option_text( "Corpse Revival Animation", "尸体复活动画" ),
+             modern_option_text( "Show a revived creature stirring and getting up as its knockdown ends.",
+                                 "尸体成功复活后，随倒地时间播放抽动、撑地和起身动作。" ), false );
+        add( "FP3D_MONSTER_EVOLUTION", page_id,
+             modern_option_text( "Creature Evolution Animation", "生物进化动画" ),
+             modern_option_text( "Animate visible changes of form in realtime when both sprites are available.",
+                                 "实时制下，目睹生物进化时播放形态变化。进化前后均有原贴图时生效。" ), false );
         add( "FP3D_MONSTER_FALL", page_id,
              modern_option_text( "Monster Knockdown Animation", "怪物倒地动画" ),
              modern_option_text( "Animate knockdowns and recovery in realtime with UndeadPeople, UltiCa, ChibiUltica or AltiCa.",

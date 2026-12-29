@@ -801,7 +801,13 @@ bool vehicle::start_engine( map &here, vehicle_part &vp )
         return false;
     }
 
-    Character &player_character = get_player_character();
+    const bool live_muscle = vpi.fuel_type == fuel_type_muscle &&
+                             get_creature_tracker().continuous_projection();
+    Character *const rider = live_muscle ? get_driver( here ) : nullptr;
+    if( live_muscle && !rider ) {
+        return false;
+    }
+    Character &player_character = rider ? *rider : get_player_character();
     const bool out_of_fuel = !auto_select_fuel( here, vp );
     if( out_of_fuel ) {
         if( vpi.fuel_type == fuel_type_muscle ) {
@@ -811,6 +817,9 @@ bool vehicle::start_engine( map &here, vehicle_part &vp )
                 return false;
             } else if( vpi.has_flag( "MUSCLE_LEGS" ) && ( player_character.get_working_leg_count() < 2 ) ) {
                 add_msg( _( "You cannot use %s without at least two legs." ), vp.name() );
+                return false;
+            }
+            if( live_muscle ) {
                 return false;
             }
         } else {

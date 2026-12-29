@@ -2657,7 +2657,11 @@ vehicle *fp3d_interaction::vehicle_panel_target::resolve( const avatar &you, map
         return nullptr;
     }
     const auto vp = here.veh_at( tile );
-    if( !vp || &vp->vehicle() != chassis.get() || vp->mount_pos() != mount ) {
+    // The tile cache holds just one mount, even when two parts of a
+    // diagonal vehicle occupy it. A seated panel is bound to both part IDs
+    // below. External panels must still match the exact selected mount.
+    const bool seated = follow_seat && seat >= 0 && get_creature_tracker().continuous_projection();
+    if( !vp || &vp->vehicle() != chassis.get() || ( !seated && vp->mount_pos() != mount ) ) {
         return nullptr;
     }
     vehicle &car = vp->vehicle();

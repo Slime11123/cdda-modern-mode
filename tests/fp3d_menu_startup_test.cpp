@@ -8,6 +8,7 @@
 #include "fp3d_menu_preload.h"
 
 #include <cstdlib>
+#include <list>
 #include <string>
 
 #include "cata_catch.h"
@@ -55,6 +56,32 @@ TEST_CASE( "title background defaults on but can skip worker startup", "[fp3d_me
     CHECK_FALSE( native_menu_demo_status().session_active );
 }
 
+TEST_CASE( "title worker shows creature actions even with every animation disabled",
+           "[fp3d_menu_startup][fp3d_menu_animations]" )
+{
+    const override_option background( fp3d_menu::background_option, "false" );
+    const auto tileset = get_option<std::string>( "TILES" );
+    const char *const animations[] = {
+        "FP3D_CREATURE_ANIMATION", "FP3D_CREATURE_ATTACK_ANIMATION", "FP3D_MONSTER_FALL",
+        "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_SPRITE_WALK_ANIMATION",
+        "ANIMATIONS", "ANIMATION_PROJECTILES"
+    };
+    std::list<override_option> disabled;
+    for( const char *id : animations ) {
+        CAPTURE( id );
+        disabled.emplace_back( id, "false" );
+        REQUIRE_FALSE( get_option<bool>( id ) );
+    }
+
+    fp3d_menu::enable_worker_animations();
+    for( const char *id : animations ) {
+        CAPTURE( id );
+        CHECK( get_option<bool>( id ) );
+    }
+    CHECK_FALSE( get_option<bool>( fp3d_menu::background_option ) );
+    CHECK( get_option<std::string>( "TILES" ) == tileset );
+}
+
 TEST_CASE( "title demo dismisses realtime event popups without input", "[fp3d_menu_startup]" )
 {
     const char *prior = std::getenv( "CDDA_NATIVE_MENU_DEMO" );
@@ -69,6 +96,29 @@ TEST_CASE( "title demo dismisses realtime event popups without input", "[fp3d_me
     const auto result = event.query_once();
     CHECK_FALSE( result.wait_input );
     CHECK( result.action == "QUIT" );
+}
+
+TEST_CASE( "title popups keep presenting while blocked on input", "[fp3d_menu_startup]" )
+{
+    using fp3d_menu::frame_interval_ms;
+    using fp3d_menu::popup_frame_due;
+    // The parent title loop already wakes on new frames. An inner modal has
+    // its own timeout (possibly infinite), and must not inherit that wakeup.
+    CHECK_FALSE( popup_frame_due( true, true, true, 1000 ) );
+    CHECK_FALSE( popup_frame_due( true, false, true, frame_interval_ms - 1 ) );
+    CHECK( popup_frame_due( true, false, true, frame_interval_ms ) );
+    CHECK( popup_frame_due( true, false, true, 1000 ) );
+    CHECK_FALSE( popup_frame_due( false, false, true, 1000 ) );
+    CHECK_FALSE( popup_frame_due( true, false, false, 1000 ) );
+
+    const override_option disabled( fp3d_menu::background_option, "false" );
+    const on_out_of_scope leave_title( [] { set_main_menu_demo_active( false ); } );
+    set_main_menu_demo_active( true );
+    CHECK( is_main_menu_demo_active() );
+    CHECK_FALSE( native_menu_demo_status().worker_running );
+    set_main_menu_demo_active( false );
+    CHECK_FALSE( is_main_menu_demo_active() );
+    CHECK_FALSE( native_menu_demo_status().session_active );
 }
 #endif
 

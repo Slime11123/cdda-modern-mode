@@ -594,6 +594,21 @@ TEST_CASE( "live_construction_retains_paid_work_at_the_site",
                                         get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     REQUIRE( fp3d_construction::start( project, target, 1 ) );
     CHECK_FALSE( you.activity.can_resume() );
+    SECTION( "the live work clock builds a table independently of the 30-minute world day" ) {
+        authority.set_room_work_clock( true );
+        // 30 native minutes at the legacy 10x rate take 6.25 real seconds.
+        REQUIRE( authority.estimated_activity_time() == 6250ms );
+        for( int step = 0; step < 124; ++step ) {
+            authority.step( 50ms, {} );
+        }
+        REQUIRE( here.partial_con_at( p ) );
+        CHECK( authority.estimated_activity_time() == 50ms );
+        authority.step( 50ms, {} );
+        CHECK_FALSE( you.activity );
+        CHECK_FALSE( here.partial_con_at( p ) );
+        CHECK( here.furn( p ) == furn_str_id( "f_table" ) );
+        return;
+    }
     authority.step( 50ms, {} );
     REQUIRE( here.partial_con_at( p ) );
     const int progress = here.partial_con_at( p )->counter;

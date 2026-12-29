@@ -341,7 +341,7 @@ TEST_CASE( "solo_work_keeps_its_deadline_between_simulations", "[solo_pace][real
                                       saved ? &*saved : nullptr );
         sim.set_room_work_clock( true );
         if( !saved ) {
-            you.assign_activity( delay, to_moves<int>( longer ? 1_minutes : 10_seconds ) );
+            you.assign_activity( delay, to_moves<int>( longer ? 1728_seconds : 10_seconds ) );
         }
         const auto remaining = sim.estimated_activity_time();
         REQUIRE( remaining );
@@ -1719,7 +1719,7 @@ TEST_CASE( "npc_meals_use_fixed_work_time_only_in_realtime", "[solo_npc_route][s
         native_player_simulation sim( *g, area, get_avatar(), tracker, get_weather(),
                                       get_timed_events(), get_scent(), player_id{ 1 }, minutes );
         sim.step( 50ms, {} );
-        const auto deadline = snack ? 2s : 5s;
+        constexpr auto deadline = 2s;
         REQUIRE( walker.realtime_next_decision == deadline );
         CHECK( walker.get_moves() == 17 );
         CHECK( walker.is_travelling() );

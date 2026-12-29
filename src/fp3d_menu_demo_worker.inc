@@ -10,6 +10,7 @@
 #include "cursesport.h"
 #include "fp3d_menu_demo.h"
 #include "fp3d_menu_preload.h"
+#include "fp3d_menu_startup.h"
 #include "fp3d_realtime_2d_pose.h"
 #include "json_loader.h"
 #include "level_cache.h"
@@ -39,7 +40,7 @@ constexpr int menu_demo_drive_steps = 64;
 constexpr int menu_demo_drive_step_ms = 180;
 constexpr int menu_demo_stat_every = 12;
 // Pace frame starts at 40 FPS; simulation runs independently at 20 Hz.
-constexpr Uint32 menu_demo_draw_interval = 25;
+constexpr Uint32 menu_demo_draw_interval = fp3d_menu::frame_interval_ms;
 // Keep the cached street shot first, then alternate old and new scenes so
 // even a short visit to the title screen shows the additional content.
 // Kind 7 remains reserved for the isolated skylight QA fixture.
@@ -103,7 +104,9 @@ static int run_fp3d_native_menu_worker( const std::string &frame_output, int can
         get_options().get_option( "SAFEMODE" ).setValue( "false" );
         get_options().get_option( "AUTOSAFEMODE" ).setValue( "false" );
         get_options().get_option( "SOUND_ENABLED" ).setValue( "false" );
-        get_options().get_option( "ANIMATION_PROJECTILES" ).setValue( "true" );
+        // Enable the showcase before either loading the cache or generating a
+        // world. Death events already consult the option when they are recorded.
+        fp3d_menu::enable_worker_animations();
         // This sandbox loads only the bundled base game. Keep data finalization,
         // but leave the separate consistency check to normal world loading.
         get_options().get_option( "SKIP_VERIFICATION" ).setValue( "true" );

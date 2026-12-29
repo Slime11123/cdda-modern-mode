@@ -3309,7 +3309,19 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
         }
     }
     const double distance = pose.speed * tiles_per_second_per_velocity * dt;
-    double turn = driving ? input.x * distance * 8.0 *
+    // A paddle or propeller can turn a hull even at zero forward speed.
+    // Use the normal swept footprint and rider displacement for pivots too.
+    const bool helm = driving && !automatic && input.x && !input.brake &&
+                      veh.is_watercraft() && veh.can_float( here );
+    double rotation_step = distance * 8.0;
+    if( helm && std::abs( rotation_step ) < 25.0 * dt &&
+        ( acceleration > 0.0 || veh.water_acceleration( here, true, speed ) > 0 ) ) {
+        rotation_step = ( distance < 0.0 ? -25.0 : 25.0 ) * dt;
+        if( !throttle ) {
+            veh.consume_realtime_drive( here, static_cast<int>( elapsed.count() ) );
+        }
+    }
+    double turn = driving ? input.x * rotation_step *
                   std::clamp( veh.steering_effectiveness( here ), 0.0f, 1.0f ) : 0.0;
     if( !shove_turns.empty() ) {
         turn += take_shove_turn( veh, pull ? 0.0 : distance );
@@ -3319,7 +3331,7 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
         turn = pull->sideways ? 0.0 : std::clamp( std::remainder( pull->heading - pose.heading, 360.0 ),
                 -limit, limit );
     }
-    if( distance == 0.0 ) {
+    if( distance == 0.0 && turn == 0.0 ) {
         veh.velocity = 0;
         veh.skidding = false;
         veh.move = veh.face;
@@ -3344,8 +3356,24 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
         next.heading = std::remainder( pose.heading + turn / substeps, 360.0 );
         next.x += r.c * distance / substeps;
         next.y += r.s * distance / substeps;
-        const auto next_origin = on_entering_tile( here, origin, projected_origin( next, origin.z() ).xy() );
+        auto next_origin = on_entering_tile( here, origin, projected_origin( next, origin.z() ).xy() );
         contact = find_contact( here, veh, pose, next, next_origin, mounts, riders, other_parts, occupants );
+        // Along a bank the bow or stern may be unable to swing out, while
+        // propulsion parallel to the bank is still possible. Retry this
+        // substep without yaw. Never skip the hull or occupant sweep.
+        if( contact && helm && distance != 0.0 && turn != 0.0 && !contact->other &&
+            !contact->creature && here.inbounds( here.get_bub( contact->tile ) ) ) {
+            vehicle_pose straight = pose;
+            const rotation forward = axes( pose.heading );
+            straight.x += forward.c * distance / substeps;
+            straight.y += forward.s * distance / substeps;
+            const auto slid = on_entering_tile( here, origin, projected_origin( straight, origin.z() ).xy() );
+            if( !find_contact( here, veh, pose, straight, slid, mounts, riders, other_parts, occupants ) ) {
+                next = straight;
+                next_origin = slid;
+                contact.reset();
+            }
+        }
         if( contact ) {
             break;
         }

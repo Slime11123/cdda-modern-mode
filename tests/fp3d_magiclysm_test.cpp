@@ -25,7 +25,10 @@
 #include "event_bus.h"
 #include "event_subscriber.h"
 #include "explosion.h"
+#include "fp3d_spell_fx.h"
 #include "fp3d_spell_map.h"
+#include "options.h"
+#include "options_helpers.h"
 #include "fp3d_spell_preview.h"
 #include "imgui/imgui_impl_sdlrenderer3.h"
 #include "fp3d_peer_view.h"
@@ -274,6 +277,50 @@ static void check_spell_pixels( fp3d_spell_mode::preview preview, int role, bool
                                    probe.x() - origin.x(), .06f, probe.y() - origin.y() );
             REQUIRE( projected );
             xy = { ( 1 + ( *projected )[0] ) * 240, ( 1 - ( *projected )[1] ) * 160 };
+        }
+        // Draw one visible missile and then toggle only the cosmetic layer.
+        // The ordinary range probes below still run with effects disabled.
+        const override_option hide_fx( "FP3D_SPELL_EFFECTS", "false" );
+        for( const bool playback : { true, false } ) {
+            const override_option opt( "FP3D_SPELL_EFFECTS", playback ? "true" : "false" );
+            namespace fx = fp3d_spell_fx;
+            fx::queue events{ { origin, preview.target, fx::element::arcane, fx::form::bolt,
+                                0, 0, fx::clock::now() - 300ms } };
+            const auto visible = []( const auto & ) { return true; };
+            SDL_SetRenderDrawColor( renderer, 20, 20, 20, 255 );
+            SDL_RenderClear( renderer );
+            if( mode ) {
+                fx::draw_world( events, renderer, view, origin, cameras[mode - 1], 1.5f, visible );
+            } else {
+                if( role == 2 ) {
+                    ImGui_ImplSDLRenderer3_NewFrame();
+                    ImGui::NewFrame();
+                }
+                fx::draw( events, renderer, role == 2 ? ImGui::GetBackgroundDrawList() : nullptr,
+                          view, origin.z(), [&]( const tripoint_abs_ms &p, float ) {
+                    return flat( p, 0, 0 );
+                }, visible, 18.f );
+                if( role == 2 ) {
+                    ImGui::Render();
+                    ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer );
+                }
+            }
+            SDL_RenderPresent( renderer );
+            CHECK( events.empty() == !playback );
+            SDL_FPoint hit = flat( preview.target, 0, 0 );
+            if( mode ) {
+                const auto pos = fp3d_camera::project( cameras[mode - 1], 1.5f,
+                                 preview.target.x() - origin.x(), .85f, preview.target.y() - origin.y() );
+                REQUIRE( pos );
+                hit = { ( 1 + ( *pos )[0] ) * 240, ( 1 - ( *pos )[1] ) * 160 };
+            }
+            const auto pixel = sample( hit );
+            CHECK( ( pixel.b > 20 ) == playback );
+            if( const char *dir = std::getenv( "CDDA_MAGIC_PIXEL_DIR" ); dir && playback && !vortex ) {
+                const auto path = std::string( dir ) + "/spell-fx-" +
+                                  std::to_string( role ) + "-" + std::to_string( mode ) + ".png";
+                REQUIRE( IMG_SavePNG( surface, path.c_str() ) );
+            }
         }
         for( int state = 0; state < 3; ++state ) {
             CAPTURE( state );
@@ -758,6 +805,9 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                     CHECK( std::equal( expected.begin(), expected.end(), received.begin(), received.end() ) );
                 }
             }
+            const override_option show_effects( "FP3D_SPELL_EFFECTS", "true" );
+            fp3d_spell_fx::reset();
+            const on_out_of_scope clear_visuals( [] { fp3d_spell_fx::reset(); } );
             spell_outcome recorded;
             get_event_bus().subscribe( &recorded );
             std::uint64_t serial = 677;
@@ -894,6 +944,7 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                 start_cast();
                 resolve( response::cancel );
                 REQUIRE( recorded.success.empty() );
+                CHECK( fp3d_spell_fx::local.empty() );
                 REQUIRE_FALSE( caster.activity );
                 REQUIRE( caster.magic->available_mana() == mana );
                 REQUIRE( caster.pos_abs() == begin_at );
@@ -908,6 +959,7 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                 start_cast();
                 resolve( response::stale );
                 REQUIRE( recorded.success.empty() );
+                CHECK( fp3d_spell_fx::local.empty() );
                 REQUIRE_FALSE( caster.activity );
                 REQUIRE( caster.magic->available_mana() == mana );
                 REQUIRE( caster.pos_abs() == begin_at );
@@ -920,7 +972,19 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                 extra_herb = true;
             }
             start_cast();
+            CHECK( fp3d_spell_fx::local.empty() );
             resolve( response::confirm );
+            const auto visuals = remote_cast ?
+                                 fp3d_multiplayer::creature_frame::capture( visitor, 10 ).spell_effects.size() :
+                                 fp3d_spell_fx::local.size();
+            CHECK( visuals <= 1 );
+            if( remote_cast && caster.posz() != begin_at.z() ) {
+                // Stone Slumber has already moved its owner underground.
+                // A new floor's baseline must not replay the surface cast.
+                CHECK( visuals == 0 );
+            } else if( !random ) {
+                CHECK( visuals == 1 );
+            }
             if( extra_herb ) {
                 int protected_count = 0;
                 for( const auto &food : caster.all_items_loc() ) {
@@ -979,6 +1043,189 @@ TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][
                 CHECK( caster.has_effect( efftype_id( "effect_biomancer_aura_caustic" ) ) );
             }
         }
+    }
+}
+
+TEST_CASE( "magiclysm_visuals_are_local_and_sent_once_to_visible_peers", "[.][mp_magiclysm][magic_fx]" )
+{
+    using namespace fp3d_multiplayer;
+    namespace fx = fp3d_spell_fx;
+    const bool remote = GENERATE( false, true );
+    const bool host_effects = GENERATE( false, true );
+    CAPTURE( remote, host_effects );
+    const isolated_spell_world world;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    avatar observer;
+    const tripoint_bub_ms site( 65, 65, 0 );
+    const auto flank = site + point( 0, -3 );
+    prepare_mage( host, remote ? flank : site );
+    prepare_mage( guest, remote ? site : flank );
+    observer.set_body();
+    observer.normalize();
+    observer.setID( character_id( 81009 ) );
+    observer.setpos( here, site + point( 0, 3 ) );
+    observer.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    REQUIRE( sim.attach_guest( player_id{ 3 }, observer, 0 ) );
+    const on_out_of_scope leave( [&] {
+        fx::reset();
+        sim.detach_guest( player_id{ 3 } );
+        sim.detach_guest( player_id{ 2 } );
+    } );
+    fx::reset();
+    const auto base = creature_frame::capture( observer, 1 );
+    const auto own = creature_frame::capture( guest, 1 );
+    const spell missile( spell_id( "magic_missile" ) );
+    const auto tile = site + point( 4, 0 );
+    const auto origin = here.get_abs( site );
+    const auto target = here.get_abs( tile );
+    const auto rng = rng_get_engine();
+    {
+        const override_option playback( "FP3D_SPELL_EFFECTS", host_effects ? "true" : "false" );
+        const override_option no_bullets( "ANIMATION_PROJECTILES", "false" );
+        fx::cast( missile, remote ? guest : host, tile );
+        REQUIRE( fx::local.size() == ( host_effects ? 1 : 0 ) );
+        if( host_effects ) {
+            CHECK( fx::local.front().from == origin );
+            CHECK( fx::local.front().to == target );
+        }
+    }
+    CHECK( bool( rng == rng_get_engine() ) );
+    const auto frame = creature_frame::capture( observer, 2, &base );
+    const auto other = creature_frame::capture( guest, 2, &own );
+    REQUIRE( frame.spell_effects.size() == 1 );
+    REQUIRE( other.spell_effects.size() == 1 );
+    CHECK( frame.encode( {} ).find( "spell_fx" ) == std::string::npos );
+    CHECK( creature_frame::capture( guest, 3, &other ).encode( other ).find( "spell_fx" ) == std::string::npos );
+    for( const bool playback : { false, true } ) {
+        const override_option opt( "FP3D_SPELL_EFFECTS", playback ? "true" : "false" );
+        peer_view client;
+        REQUIRE( client.apply_creatures( base.encode( {} ) ) );
+        auto corrupt = frame;
+        corrupt.spell_effects.front().radius = fx::max_radius + 1;
+        CHECK_FALSE( client.apply_creatures( corrupt.encode( base ) ) );
+        const auto wire = frame.encode( base );
+        REQUIRE( client.apply_creatures( wire ) );
+        CHECK_FALSE( client.apply_creatures( wire ) );
+        REQUIRE( client.spell_effects.size() == ( playback ? 1 : 0 ) );
+        CHECK( client.projectiles.empty() );
+        CHECK_FALSE( client.visible_spell_overlay() );
+        if( playback ) {
+            const auto &seen = client.spell_effects.front();
+            CHECK( seen.from == origin );
+            CHECK( seen.to == target );
+            CHECK( seen.color == fx::element::arcane );
+            CHECK( seen.shape == fx::form::bolt );
+            CHECK_FALSE( fx::witnessed( seen, [&]( const auto &p ) { return p != target; } ) );
+            const auto obscured = fx::witnessed( seen, [&]( const auto &p ) {
+                return p != origin + point::east;
+            } );
+            REQUIRE( obscured );
+            CHECK( obscured->from == target );
+            CHECK( obscured->shape == fx::form::burst );
+        }
+    }
+}
+
+TEST_CASE( "magiclysm_attribute_effect_frames", "[.][mp_magiclysm][magic_fx]" )
+{
+    namespace fx = fp3d_spell_fx;
+    const isolated_spell_world world;
+    clear_map();
+    clear_avatar();
+    auto &mage = get_avatar();
+    prepare_mage( mage, tripoint_bub_ms( 64, 65, 0 ) );
+    const std::pair<const char *, fx::element> samples[] = {
+        { "magic_missile", fx::element::arcane }, { "fireball", fx::element::fire },
+        { "lightning_bolt", fx::element::electric }, { "cone_cold", fx::element::ice },
+        { "bio_acidicspray", fx::element::acid }, { "light_healing", fx::element::healing }
+    };
+    SDL_Surface *surface = SDL_CreateSurface( 480, 240, SDL_PIXELFORMAT_RGBA32 );
+    REQUIRE( surface );
+    const on_out_of_scope free_surface( [&] { SDL_DestroySurface( surface ); } );
+    SDL_Renderer *renderer = SDL_CreateSoftwareRenderer( surface );
+    REQUIRE( renderer );
+    const on_out_of_scope free_renderer( [&] { SDL_DestroyRenderer( renderer ); } );
+    REQUIRE( SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_BLEND ) );
+    const override_option playback( "FP3D_SPELL_EFFECTS", "true" );
+    const auto packs = get_options().get_option( "TILES" ).getItems();
+    REQUIRE_FALSE( packs.empty() );
+    for( const auto &entry : packs ) {
+        const override_option pack( "TILES", entry.first );
+        CAPTURE( entry.first );
+        REQUIRE( get_option<std::string>( "TILES" ) == entry.first );
+        const auto origin = mage.pos_abs();
+        const auto dest = origin + point( 7, 0 );
+        fx::queue events{ { origin, dest, fx::element::arcane, fx::form::bolt, 0, 0, fx::clock::now() - 350ms } };
+        SDL_SetRenderDrawColor( renderer, 0, 0, 0, 255 );
+        SDL_RenderClear( renderer );
+        fx::draw( events, renderer, nullptr, { 0, 0, 480, 240 }, 0,
+        [&]( const tripoint_abs_ms &p, float ) {
+            return SDL_FPoint{ p == dest ? 380.f : 100.f, 120.f };
+        }, []( const auto & ) { return true; }, 40.f );
+        SDL_RenderPresent( renderer );
+        SDL_Color c{};
+        REQUIRE( SDL_ReadSurfacePixel( surface, 380, 120, &c.r, &c.g, &c.b, &c.a ) );
+        CHECK( c.b > 0 );
+    }
+    std::cout << "spell-fx tileset settings checked: " << packs.size() << std::endl;
+    const char *out = std::getenv( "CDDA_SPELL_FX_DIR" );
+    for( const auto &[id, color] : samples ) {
+        CAPTURE( id );
+        const spell_id spell_name( id );
+        REQUIRE( spell_name.is_valid() );
+        const spell sp( spell_name );
+        const bool self = color == fx::element::healing;
+        const auto target = mage.pos_abs() + point( self ? 0 : 7, 0 );
+        const auto rng = rng_get_engine();
+        const auto effect = fx::describe( sp, mage, target );
+        CHECK( color == effect.color );
+        SDL_Texture *scene = nullptr;
+        if( out ) {
+            scene = IMG_LoadTexture( renderer, ( std::string( out ) + ( self ? "/self.png" : "/cast.png" ) ).c_str() );
+            REQUIRE( scene );
+        }
+        const on_out_of_scope free_scene( [&] { if( scene ) { SDL_DestroyTexture( scene ); } } );
+        std::vector<SDL_Vertex> mesh;
+        const SDL_FPoint start{ self ? 240.f : 100.f, 120.f };
+        const SDL_FPoint end{ self ? 240.f : 380.f, 120.f };
+        for( int frame = 0; frame < 36; ++frame ) {
+            mesh.clear();
+            fx::paint( mesh, effect, ( frame - 3 ) * 33.333f, start, end, 40.f );
+            CHECK( mesh.size() % 3 == 0 );
+            CHECK( mesh.size() < 5000 );
+            if( frame == 0 || frame == 35 ) {
+                CHECK( mesh.empty() );
+            } else if( frame == 8 || frame == 15 ) {
+                CHECK_FALSE( mesh.empty() );
+            }
+            if( out || frame == 8 ) {
+                SDL_SetRenderDrawColor( renderer, 15, 21, 33, 255 );
+                SDL_RenderClear( renderer );
+                if( scene ) {
+                    SDL_RenderTexture( renderer, scene, nullptr, nullptr );
+                }
+                if( !mesh.empty() ) {
+                    REQUIRE( SDL_RenderGeometry( renderer, nullptr, mesh.data(), static_cast<int>( mesh.size() ),
+                                                 nullptr, 0 ) );
+                }
+                SDL_RenderPresent( renderer );
+                if( out ) {
+                    const auto file = std::string( out ) + "/" + id + std::to_string( 100 + frame ) + ".png";
+                    REQUIRE( IMG_SavePNG( surface, file.c_str() ) );
+                }
+            }
+        }
+        CHECK( bool( rng == rng_get_engine() ) );
     }
 }
 

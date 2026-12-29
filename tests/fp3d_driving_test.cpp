@@ -3,9 +3,13 @@
 #include "action.h"
 #include "fp3d_hud.h"
 #include "fp3d_menu_demo.h"
+#include "fp3d_peer_vehicle.h"
+#include "json_loader.h"
 #include "fp3d_vehicle_panel.h"
 #include "creature_tracker.h"
 #include "realtime_modal_input.h"
+#include "realtime_notifications.h"
+#include "fp3d_spell_mode.h"
 #include "realtime_session.h"
 #include "realtime_player_simulation.h"
 #include "game.h"
@@ -191,6 +195,44 @@ TEST_CASE( "fractional_cabin_impact_keeps_the_registered_passenger", "[cabin_imp
     CHECK( empty.get_tileset_id().empty() );
 }
 
+TEST_CASE( "realtime_notification_and_spell_gestures_are_scoped", "[mp_spell][rt_notifications]" )
+{
+    CHECK_FALSE( realtime::notification_queue::defer( "classic" ) );
+    {
+        realtime::notification_queue events;
+        REQUIRE( realtime::notification_queue::defer( "first" ) );
+        REQUIRE( realtime::notification_queue::defer( "second", true ) );
+        const auto first = events.pop();
+        CHECK( first.text == "first" );
+        CHECK_FALSE( first.dialogue );
+        const auto second = events.pop();
+        CHECK( second.text == "second" );
+        CHECK( second.dialogue );
+        CHECK( events.empty() );
+    }
+    CHECK_FALSE( realtime::notification_queue::defer( "outside" ) );
+    using namespace fp3d_spell_mode;
+    restore_on_out_of_scope restore_selected( selected );
+    restore_on_out_of_scope restore_bindings( shortcuts );
+    shortcuts = {};
+    CHECK_FALSE( select_shortcut( 0 ) );
+    selection quick;
+    quick.id = "test";
+    quick.locked_monster = 543;
+    shortcuts[7] = quick;
+    REQUIRE( select_shortcut( 7 ) );
+    CHECK( selected->id == quick.id );
+    CHECK( selected->locked_monster == 0 );
+    CHECK_FALSE( selected->lock_on_press( 20 ) );
+    gesture input;
+    for( int i = 0; i < 2; ++i ) {
+        input.sample( true, true, true );
+        CHECK( input.aiming( true, true, false ) );
+        input.sample( false, false, true );
+        CHECK( input.aiming( true, false, false ) );
+    }
+}
+
 TEST_CASE( "realtime_bicycle_starts_from_rest_at_the_saddle", "[realtime_bicycle]" )
 {
     using namespace realtime;
@@ -292,6 +334,263 @@ TEST_CASE( "realtime_bicycle_starts_from_rest_at_the_saddle", "[realtime_bicycle
         sim.step( 50ms, { { id, cmd } } );
     }
     CHECK( bike->pos_abs().x() > stopped.x() );
+    if( !paddle ) {
+        const auto wall = bike->pos_abs() + tripoint_rel_ms( 4, 0, 0 );
+        here.ter_set( here.get_bub( wall ), ter_id( "t_wall" ) );
+        bike->realtime_pose->speed = bike->velocity = 1800;
+        for( int i = 0; i < 100 && bike->velocity != 0; ++i ) {
+            ++cmd.sequence;
+            sim.step( 50ms, { { id, cmd } } );
+        }
+        REQUIRE( bike->velocity == 0 );
+        REQUIRE( rider.in_vehicle );
+        REQUIRE( fp3d_hud::vehicle_status( rider, here ) );
+        cmd.movement.y = 1;
+        const auto impact = bike->pos_abs();
+        for( int i = 0; i < 80 && bike->pos_abs() == impact; ++i ) {
+            ++cmd.sequence;
+            sim.step( 50ms, { { id, cmd } } );
+        }
+        CHECK( bike->pos_abs().x() < impact.x() );
+    }
+}
+
+TEST_CASE( "diagonal_canoe_keeps_paddle_power_and_dashboard_after_releasing_controls",
+           "[realtime_boats][canoe_retake]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81276 ) );
+    const tripoint_bub_ms start( 65, 65, 0 );
+    for( const auto &p : here.points_in_radius( start, 30, 0 ) ) {
+        here.ter_set( p, ter_id( "t_water_dp" ) );
+        here.furn_set( p, furn_id( "f_null" ) );
+    }
+    // Keep the observer and dry tile outside the swept turning circle.
+    const auto away = start + tripoint( 18, 18, 0 );
+    here.ter_set( away, ter_id( "t_pavement" ) );
+    const int steering = GENERATE( 0, -1, 1 );
+    const std::string hull = GENERATE( "canoe", "kayak", "raft" );
+    CAPTURE( steering, hull );
+    vehicle *boat = here.add_vehicle( vproto_id( hull ), start,
+                                     steering ? 0_degrees : 45_degrees, 0, 0, false );
+    REQUIRE( boat );
+    boat->is_locked = false;
+    here.rebuild_vehicle_level_caches();
+    const auto controls = boat->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto seat_tile = ( *controls.begin() ).pos_bub( here );
+    const bool tandem = role && hull == "canoe" && !steering;
+    const auto other_tile = tandem ? seat_tile + point::south_east : away;
+    host.setpos( here, role == 2 ? other_tile : seat_tile );
+    guest.setpos( here, role == 2 ? seat_tile : other_tile );
+    auto &rider = role == 2 ? guest : host;
+    auto &other = role == 2 ? host : guest;
+    const player_id id = role == 2 ? player_id{ 2 } : player_id{ 1 };
+    const on_out_of_scope cleanup( [&] { here.destroy_vehicle( boat ); } );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( tandem && other.in_vehicle ) {
+            here.unboard_passenger( other, other.pos_bub( here ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    here.board_vehicle( seat_tile, &rider );
+    if( tandem ) {
+        here.board_vehicle( other_tile, &other );
+        REQUIRE( other.in_vehicle );
+    }
+    const int seat = passenger_seat( *boat, rider );
+    REQUIRE( seat >= 0 );
+    fp3d_multiplayer::vehicle_session server;
+    const auto dashboard = [&]( bool driving ) {
+        fp3d_hud::data hud;
+        hud.driving = fp3d_hud::vehicle_status( rider, here );
+        REQUIRE( hud.driving );
+        REQUIRE( hud.driving->controlling == driving );
+        std::ostringstream wire;
+        JsonOut out( wire );
+        out.start_object();
+        server.publish( rider, here, out, hud );
+        out.end_object();
+        fp3d_multiplayer::vehicle_dashboard view;
+        fp3d_hud::data client;
+        REQUIRE( view.read( json_loader::from_string( wire.str() ).get_object(), client ) );
+        REQUIRE( client.driving );
+        REQUIRE( client.driving->controlling == driving );
+        REQUIRE( view.vehicle_id == boat->realtime_entity_id );
+        return view;
+    };
+    const auto toggle = [&]( bool driving ) {
+        if( role == 2 ) {
+            const auto view = dashboard( driving );
+            REQUIRE( server.execute( rider, here, view.vehicle_id, view.revision, -1 ) );
+        } else {
+            const fp3d_interaction::vehicle_panel_target panel( rider, here, rider.pos_bub( here ), true );
+            REQUIRE( panel.resolve( rider, here ) == boat );
+            if( driving ) {
+                REQUIRE( panel.stop_driving( rider, here ) );
+            } else {
+                REQUIRE( panel.apply_driving_action( rider, here, fp3d_interaction::driving_action::take_control ) );
+            }
+        }
+        REQUIRE( rider.controlling_vehicle != driving );
+        REQUIRE( passenger_seat( *boat, rider ) == seat );
+    };
+    toggle( false );
+    player_command cmd;
+    const auto tick = [&]( int y ) {
+        cmd.movement.y = y;
+        ++cmd.sequence;
+        sim.step( 50ms, { { id, cmd } } );
+    };
+    const itype_id muscle( "muscle" );
+    SECTION( "the helm cannot pin the boat against a parallel bank" ) {
+        if( steering ) {
+            int edge = start.y();
+            for( const auto &part : boat->get_all_parts() ) {
+                edge = std::max( edge, part.pos_bub( here ).y() );
+            }
+            for( int x = start.x() - 10; x < start.x() + 15; ++x ) {
+                here.ter_set( tripoint_bub_ms( x, edge + 1, 0 ), ter_id( "t_pavement" ) );
+            }
+            const auto before = ground_vehicle_pose( *boat );
+            cmd.movement.x = steering;
+            for( int i = 0; i < 100 && ground_vehicle_pose( *boat ).x < before.x + 2; ++i ) {
+                tick( -1 );
+            }
+            CHECK( ground_vehicle_pose( *boat ).x >= before.x + 2 );
+            CHECK( boat->get_driver( here ) == &rider );
+            for( const auto &part : boat->get_all_parts() ) {
+                CHECK( part.pos_bub( here ).y() <= edge );
+            }
+        }
+        return;
+    }
+    SECTION( "sustained steering keeps propulsion through two revolutions" ) {
+        if( steering ) {
+            cmd.movement.x = steering;
+            const auto start = ground_vehicle_pose( *boat );
+            for( int i = 0; i < 10; ++i ) {
+                tick( 0 );
+            }
+            const auto pivot = ground_vehicle_pose( *boat );
+            CHECK( steering * std::remainder( pivot.heading - start.heading, 360.0 ) > 10 );
+            CHECK( pivot.x == Approx( start.x ) );
+            CHECK( pivot.y == Approx( start.y ) );
+            double travelled = 0;
+            double prior = pivot.heading;
+            for( int i = 0; i < 2000 && travelled < 720; ++i ) {
+                tick( -1 );
+                const auto pose = ground_vehicle_pose( *boat );
+                CAPTURE( i, pose.heading, pose.x, pose.y, pose.speed, boat->engine_on, rider.in_vehicle );
+                REQUIRE( boat->get_driver( here ) == &rider );
+                REQUIRE( pose.speed > 0 );
+                travelled += steering * std::remainder( pose.heading - prior, 360.0 );
+                prior = pose.heading;
+            }
+            CHECK( travelled >= 720 );
+        }
+        return;
+    }
+    SECTION( "release and retake" ) {
+        if( steering ) {
+            // Start straight, turn under power, then continue on the new heading.
+            const auto from = boat->pos_abs();
+            for( int i = 0; i < 100 && boat->pos_abs().x() < from.x() + 2; ++i ) {
+                tick( -1 );
+            }
+            REQUIRE( boat->pos_abs().x() >= from.x() + 2 );
+            cmd.movement.x = steering;
+            for( int i = 0; i < 120 && ground_vehicle_pose( *boat ).heading * steering < 43; ++i ) {
+                tick( -1 );
+                REQUIRE( boat->fuel_left( here, muscle ) > 0 );
+                REQUIRE( boat->engine_on );
+            }
+            REQUIRE( ground_vehicle_pose( *boat ).heading * steering >= 43 );
+            cmd.movement.x = 0;
+        } else {
+            // Two adjacent mounts periodically round to the same cell at 45 degrees.
+            bool shared = false;
+            for( int i = 0; i < 100 && !shared; ++i ) {
+                tick( -1 );
+                const auto vp = here.veh_at( rider.pos_bub( here ) );
+                shared = vp && vp->mount_pos() != boat->part( seat ).mount;
+            }
+            REQUIRE( shared );
+        }
+        REQUIRE( boat->get_driver( here ) == &rider );
+        CHECK( boat->fuel_left( here, muscle ) > 0 );
+        boat->idle( here, true, true );
+        CHECK( boat->engine_on );
+        const bool stopped = GENERATE( false, true );
+        CAPTURE( stopped );
+        if( stopped ) {
+            boat->stop( here );
+        } else {
+            REQUIRE( change_cruise( rider, here, *boat, cruise_change::increase ) );
+        }
+        toggle( true );
+        CHECK_FALSE( boat->realtime_cruise_controls );
+        CHECK( boat->fuel_left( here, muscle ) == 0 );
+        for( int i = 0; i < 60; ++i ) {
+            tick( 0 );
+        }
+        REQUIRE_FALSE( rider.controlling_vehicle );
+        REQUIRE( rider.in_vehicle );
+        if( tandem ) {
+            REQUIRE( other.in_vehicle );
+            CHECK_FALSE( fp3d_input::vehicle_controls_at( other, here ) );
+            CHECK_FALSE( interact_with_vehicle_controls( other, here, other.pos_abs() ) );
+            CHECK_FALSE( other.controlling_vehicle );
+        }
+        if( stopped && !steering ) {
+            const auto vp = here.veh_at( rider.pos_bub( here ) );
+            REQUIRE( vp );
+            REQUIRE( vp->mount_pos() != boat->part( seat ).mount );
+        }
+        toggle( false );
+        const auto from = boat->pos_abs();
+        for( int i = 0; i < 400 && boat->pos_abs().x() < from.x() + 12; ++i ) {
+            tick( -1 );
+            REQUIRE( boat->get_driver( here ) == &rider );
+            REQUIRE( boat->fuel_left( here, muscle ) > 0 );
+        }
+        CHECK( boat->engine_on );
+        CHECK( boat->pos_abs().x() >= from.x() + 12 );
+        if( tandem ) {
+            REQUIRE( passenger_seat( *boat, other ) >= 0 );
+            CHECK( passenger_vehicle( here, other ) == boat );
+            CHECK( square_dist( other.pos_abs(), rider.pos_abs() ) <= 2 );
+            CHECK( host.pos_bub( here ).x() >= HALF_MAPSIZE_X );
+            CHECK( host.pos_bub( here ).x() < HALF_MAPSIZE_X + SEEX );
+            CHECK( host.pos_bub( here ).y() >= HALF_MAPSIZE_Y );
+            CHECK( host.pos_bub( here ).y() < HALF_MAPSIZE_Y + SEEY );
+        }
+        if( role == 2 ) {
+            dashboard( true );
+        }
+    }
 }
 
 TEST_CASE( "realtime_hulls_move_continuously_and_back_away_from_bridges", "[realtime_boats]" )

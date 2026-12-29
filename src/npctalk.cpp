@@ -123,6 +123,8 @@
 #include "npctalk_rules.h"
 #include "npctrade.h"
 #include "realtime_modal_input.h"
+#include "realtime_notifications.h"
+#include "cached_options.h"
 #include "output.h"
 #include "overmap_ui.h"
 #include "overmapbuffer.h"
@@ -6041,10 +6043,21 @@ talk_effect_fun_t::func f_open_dialogue( const JsonObject &jo, std::string_view 
         if( has_member ) {
             actual_topic = topic.evaluate( d );
         }
-        if( !d.actor( false )->get_character()->is_avatar() ) { //only open a dialog if the avatar is alpha
+        const Character *speaker = d.actor( false ) ? d.actor( false )->get_character() : nullptr;
+        if( !speaker || !speaker->is_avatar() ) {
             run_eoc_vector( false_eocs, d );
             return;
-        } else if( !actual_topic.empty() ) {
+        }
+        // Bombastic Perks can open the perk menu from inside the kill event.
+        // Save only the topic, never a dialogue referencing a dying monster.
+        // An explicit request for the same menu must still open immediately.
+        if( actual_topic == "TALK_PERK_MENU_MAIN" && true_eocs.empty() && false_eocs.empty() &&
+            d.get_callstack().find( "EOC: EOC_level_up_notification" ) != std::string::npos &&
+            ( speaker != &get_avatar() || realtime::notification_queue::defer( actual_topic, true ) ||
+              test_mode ) ) {
+            return;
+        }
+        if( !actual_topic.empty() ) {
             get_avatar().talk_to( get_talker_for( std::vector<std::string> { actual_topic } ), false, false,
                                   true );
         } else {

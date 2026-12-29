@@ -9,6 +9,7 @@
 #include "cached_options.h"
 #include "fp3d_sprite_walk.h"
 #include "fp3d_creature_motion.h"
+#include "fp3d_evolution.h"
 #include "fp3d_camera.h"
 #include "fp3d_camera_coverage.h"
 #include "fp3d_compositor.h"
@@ -25,6 +26,7 @@
 #include "fp3d_gpu_timestamps.h"
 #include "fp3d_materials.h"
 #include "fp3d_monster_hit.h"
+#include "tile_variation.h"
 #include "fp3d_player_hit.h"
 #include "fp3d_horizons.h"
 #include "fp3d_gpu_textured.h"
@@ -2126,7 +2128,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         fp3d_creature_walk::tracker *creature_walk = nullptr,
         const fp3d_iris::shadow_limits *pack_shadow = nullptr, bool horizons_shadows = true,
         const fp3d_player_model::player_renderer *held_player = nullptr, bool animate_falls = false,
-        bool animate_attacks = false )
+        bool animate_attacks = false, bool animate_deaths = false, bool animate_revival = false,
+        bool peer_camera = false )
 {
     if( !width || !height || width > 4096 || height > 4096 ) {
         return std::nullopt;
@@ -5033,16 +5036,17 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const auto entry = animated_counts.find( index );
         return entry == animated_counts.end() ? 6 : entry->second;
     };
+    int growth_serial = 0;
     const auto sprite_mesh = [&]( bool bedding, fp3d_materials::sprite_quad quad,
                                   sprite_plane plane = sprite_plane::world,
                                   float sway = 0.f, int variant = 0, int step = -1,
-                                  bool mirror = false ) {
+                                  bool mirror = false, const fp3d_evolution::layer *growth = nullptr ) {
         if( bedding ) {
             quad = {};
         }
         const auto [mesh, inserted] = sprite_meshes.emplace(
                                           std::make_tuple( bedding, plane, quad.left, quad.right, quad.bottom, quad.top, sway,
-                                                  variant, step, mirror ),
+                                                  variant, growth ? -2 - growth_serial++ : step, mirror ),
                                           result.geometry.indices.size() );
         if( inserted ) {
             using namespace fp3d_geometry;
@@ -5073,7 +5077,12 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                     sprite.texcoord( u, v );
                     sprite.point( p[0], p[1], p[2] );
                 };
-                if( step >= 0 ) {
+                if( growth ) {
+                    growth->mesh( mirror, [&]( float u, float v, float x, float y ) {
+                        corner( u, v, quad.left + x * ( quad.right - quad.left ),
+                                quad.top - y * ( quad.top - quad.bottom ) );
+                    } );
+                } else if( step >= 0 ) {
                     const bool trim = variant < fp3d_creature_walk::first_ultica ||
                                       fp3d_snapshot::fitted_monster_height(
                                           fp3d_creature_walk::movement_body( variant ).id ) == 0.f;
@@ -5145,7 +5154,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     const auto hit_icon = hits.empty() && fp3d_player_hit::flashes.empty() ? std::nullopt :
                           fp3d_materials::lookup_gpu( "$status:animation_hit" );
     const auto draw_world_sprite = [&]( const fp3d_snapshot::sprite &image, bool highlighted,
-                                        bool hit_only = false ) {
+                                        bool hit_only = false, const fp3d_evolution::layer *growth = nullptr,
+                                        bool underlay = false ) {
         using sprite_kind = fp3d_snapshot::sprite_kind;
         if( image.kind == sprite_kind::field || image.kind == sprite_kind::held_item || image.height <= 0.f ) {
             return;
@@ -5273,7 +5283,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         };
         const bool player_struck = image.kind == sprite_kind::character &&
                                    fp3d_player_hit::active( image.creature_entity_id, hit_time );
-        if( ( struck || player_struck ) && hit_icon ) {
+        if( !underlay && ( struck || player_struck ) && hit_icon ) {
             // Use the body's plane, including the tilted overhead billboard. A small
             // offset along its normal keeps the hit clear of the body's depth.
             const float rise = ( height - fp3d_geometry::billboard_lift ) * .5f;
@@ -5385,13 +5395,20 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                           image.position.y() + double( motion[1] ), image.position.z(), walk_time,
                                           image.zombie_playback_rate );
         }
-        if( animate_falls && image.fall_frame >= 0 && image.kind == sprite_kind::monster &&
+        const int down = realtime::life::falling( image.fall_frame ) ? image.fall_frame :
+                         realtime::life::select( image.fall_frame, animate_revival, animate_falls );
+        if( growth ) {
+            step = realtime::evolution::first;
+            variant = 0;
+        } else if( down >= 0 && image.kind == sprite_kind::monster &&
             uv && !bedding && image.id != "unknown_monster" ) {
             variant = quad.symbol ? -1 : fp3d_materials::monster_fall_profile( image, frame_roll );
-            step = image.fall_frame;
-        } else if( animate_attacks && image.attack_frame >= 0 && uv && !bedding && !quad.symbol &&
-                   image.kind == sprite_kind::monster ) {
-            const int art = fp3d_materials::attack_variant( image, frame_roll, *uv );
+            step = down;
+        } else if( animate_attacks && image.attack_frame >= 0 && uv && !bedding &&
+                   image.kind == sprite_kind::monster && image.id != "unknown_monster" &&
+                   fp3d_materials::supports_attack_cues() ) {
+            const int art = quad.symbol ? fp3d_creature_attack::glyph :
+                            fp3d_materials::attack_variant( image, frame_roll, *uv );
             if( art ) {
                 variant = art;
                 step = image.attack_frame;
@@ -5409,7 +5426,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         } else if( !vrm_avatar ) {
             mesh = sprite_mesh( bedding, quad, creature_sprite ? sprite_plane::actor : sprite_plane::world,
                                 sway, step >= 0 ? variant : 0, step,
-                                step >= 0 && image.mirrored && !quad.symbol );
+                                step >= 0 && image.mirrored && !quad.symbol, growth );
         }
         fp3d_gpu::mesh_instance sprite;
         sprite.offset = { visual_x, base, visual_y, 1.f };
@@ -5490,6 +5507,44 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                 add_priority_actor( result.readable_actors, mesh, readable );
             }
         }
+        if( underlay ) {
+            return;
+        }
+        if( !growth && ( step >= realtime::monster_attack::special_first ||
+              ( variant == fp3d_creature_attack::glyph && step >= realtime::monster_attack::first ) ) &&
+            !vrm_avatar && !fade && !highlighted ) {
+            // One unlit, depth-tested batch per casting monster. Do not
+            // project sparks into the atlas, the shadow map or the hit mask.
+            const Uint32 start = result.geometry.indices.size();
+            fp3d_geometry::quad_mesh_sink glow( result.geometry );
+            const auto point = [&]( float x, float y ) {
+                const auto pos = fp3d_geometry::billboard_position( {}, right, up,
+                                 quad.left + x * ( quad.right - quad.left ),
+                                 quad.top - y * ( quad.top - quad.bottom ) );
+                glow.point( pos[0], pos[1], pos[2] );
+            };
+            fp3d_creature_attack::cast_fx( variant, step, image.mirrored,
+            [&]( const fp3d_creature_attack::accent &p ) {
+                glow.color( ( p.rgb >> 16 ) / 255.f, ( p.rgb >> 8 & 255 ) / 255.f, ( p.rgb & 255 ) / 255.f );
+                point( p.l, p.b );
+                point( p.r, p.b );
+                point( p.r, p.t );
+                point( p.l, p.t );
+            } );
+            if( result.geometry.indices.size() > start ) {
+                animated_counts[start] = result.geometry.indices.size() - start;
+                fp3d_gpu::mesh_instance fx;
+                fx.offset = { visual_x - .006f * right[2] * up[1],
+                              base + .006f * ( right[2] * up[0] - right[0] * up[2] ),
+                              visual_y + .006f * right[0] * up[1], 2.f };
+                fx.tint = { 1.f, 1.f, 1.f, 1.f };
+                append_sprite( start, fx, first_sprite_batch, iris_caster::unclassified,
+                               {}, -1, {}, fp3d_iris::material_class::emissive );
+                if( priority_actor ) {
+                    add_priority_actor( result.priority_actors, start, fx );
+                }
+            }
+        }
         result.sprite_count += !vrm_avatar;
         if( bedding ) {
             return; // The legacy flat bedding path returns before drawing badges.
@@ -5547,6 +5602,23 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     for( const auto &image : scene.sprites ) {
         if( const auto *support = terrain.cells.get( image.position );
             overhead && support && fp3d_snapshot::hidden_by_cutaway( scene, *support ) ) { continue; }
+        if( animate_deaths && image.kind == fp3d_snapshot::sprite_kind::item &&
+            std::any_of( scene.collapses.begin(), scene.collapses.end(), [&]( const auto &body ) {
+                return body.covers( image.position, image.id, hit_time );
+            } ) ) {
+            continue;
+        }
+        if( animate_revival && realtime::life::opening( image.fall_frame ) &&
+            image.kind == fp3d_snapshot::sprite_kind::monster ) {
+            fp3d_snapshot::sprite corpse;
+            corpse.position = image.position;
+            corpse.kind = fp3d_snapshot::sprite_kind::item;
+            corpse.id = "corpse_" + image.id;
+            corpse.height = .3f;
+            corpse.elevation = image.elevation;
+            draw_world_sprite( corpse, false );
+            continue;
+        }
         if( pickup_item && image.kind == fp3d_snapshot::sprite_kind::item &&
             image.position == pickup_item->position ) {
             pickup_item->height = image.height;
@@ -5554,7 +5626,77 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             pickup_item->elevation = image.elevation;
             continue;
         }
+        const int growth = image.evolution.frame( hit_time );
+        if( growth >= 0 && realtime::life::select( image.fall_frame, animate_revival, animate_falls ) < 0 &&
+            image.kind == fp3d_snapshot::sprite_kind::monster &&
+            fp3d_materials::native_evolution_pair( image.evolution.from, image.id ) ) {
+            namespace evo = fp3d_evolution;
+            auto old = image;
+            old.id = image.evolution.from;
+            // Peer snapshots use the default billboard height except for
+            // explicitly fitted art. Match the previous camera's actual quad.
+            if( peer_camera ) {
+                const float fitted = fp3d_snapshot::fitted_monster_height( old.id );
+                old.height = fitted > 0 ? fitted : 1.8f;
+            } else {
+                old.height = evo::original_height( old.id );
+            }
+            const auto skin = [&]( fp3d_snapshot::sprite body ) -> std::optional<evo::skin> {
+                unsigned roll = 0;
+                const auto uv = fp3d_materials::sprite_frame_uv( body, now,
+                                static_cast<unsigned>( std::hash<tripoint_abs_ms>{}( body.position ) ), &roll );
+                body.mirrored = false;
+                body.attack_frame = growth;
+                const auto q = fp3d_materials::sprite_billboard( body, uv );
+                if( !uv || q.symbol ) {
+                    return std::nullopt;
+                }
+                const int key = fp3d_materials::attack_variant( body, roll, *uv );
+                if( key >= 0 ) {
+                    return std::nullopt;
+                }
+                const auto &s = fp3d_creature_attack::thread_images().cells.at( key );
+                return evo::skin{ s, { q.left, -q.top, q.right - q.left, q.top - q.bottom } };
+            };
+            const auto a = skin( old ), b = skin( image );
+            if( a && b && &a->s != &b->s ) {
+                const auto pose = evo::draw( *a, *b, growth );
+                const bool show_new = !pose.parts[1].strips.empty();
+                if( !pose.parts[0].strips.empty() ) {
+                    draw_world_sprite( old, false, false, &pose.parts[0], show_new );
+                }
+                if( show_new ) {
+                    draw_world_sprite( image, false, false, &pose.parts[1] );
+                }
+                continue;
+            }
+        }
         draw_world_sprite( image, false );
+    }
+    // Render separately so the collapsed picture can never be targeted or clicked.
+    if( animate_deaths ) {
+        for( const auto &body : scene.collapses ) {
+            const auto *cell = terrain.cells.get( body.position );
+            const int frame = body.frame( hit_time );
+            if( frame < 0 || !cell || cell->known != fp3d_snapshot::knowledge::visible ||
+                ( overhead && fp3d_snapshot::hidden_by_cutaway( scene, *cell ) ) ) {
+                continue;
+            }
+            fp3d_snapshot::sprite image;
+            image.position = body.position;
+            image.id = body.type;
+            image.mirrored = body.left;
+            image.fall_frame = frame;
+            image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( body.entity ) );
+            const float weight = std::max( 0.f, 1.f - ( frame - realtime::life::collapse ) / 12.f );
+            image.realtime_offset = std::array<float, 2>{ body.offset_x * weight, body.offset_y * weight };
+            image.elevation = fp3d_pit::surface_height( cell->terrain );
+            const float height = fp3d_snapshot::fitted_monster_height( body.type );
+            if( height > 0.f ) {
+                image.height = height;
+            }
+            draw_world_sprite( image, false );
+        }
     }
     for( const auto &hit : hits ) {
         if( !hit.last_visible || !hit_icon ) {

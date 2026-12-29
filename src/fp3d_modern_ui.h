@@ -16,6 +16,7 @@ class window;
 }
 namespace fp3d_modern_ui
 {
+inline constexpr int held_item_page = -5;
 struct map_note_edit {
     tripoint_abs_omt position;
     std::string text;

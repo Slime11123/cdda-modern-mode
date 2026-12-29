@@ -2263,6 +2263,12 @@ units::angle map::shake_vehicle( vehicle &veh, const int velocity_before,
                     resist_penalty -= 150;
                 }
                 move_resist -= resist_penalty;
+            } else if( continuous && !veh.wheelcache.empty() && veh.get_driver( here ) == psg &&
+                       veh.has_engine_type( fuel_type_muscle, false ) &&
+                       !veh.has_engine_type_not( fuel_type_muscle, false ) ) {
+                // A seated cyclist can brace against the handlebars and pedals.
+                // Keep damage and high-speed ejection, including on a hard stop.
+                move_resist += 900;
             }
         } else {
             int pet_resist = 0;

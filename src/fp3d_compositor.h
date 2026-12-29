@@ -8,6 +8,7 @@
 #include <array>
 #include <vector>
 #include "fp3d_targeting.h"
+#include "fp3d_trace_offsets.h"
 #include "fp3d_scene.h"
 #include "fp3d_input.h"
 #include "fp3d_hud.h"
@@ -56,7 +57,7 @@ bool world_projectile_animations( bool continuous = false );
 void draw_tile_tracers();
 void clear_tile_tracers();
 void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type,
-                             bool continuous = false );
+                             bool continuous = false, const fp3d_projectile_fx::trace_offsets &offsets = {} );
 bool default_view_3d();
 bool default_modern_controls( bool three_d );
 void apply_modes( bool three_d, bool modern );

@@ -10231,6 +10231,13 @@ TEST_CASE( "World projectile visuals advance along the native path and respect d
         SDL_UnmapGPUTransferBuffer( device.get(), readback );
         return result;
     };
+    for( bool top_down : { false, true } ) {
+        const auto instant = sample( path, camera, fp3d_projectile_fx::kind::bullet, 0, top_down, true );
+        REQUIRE( instant );
+        CHECK( instant->head[0] == path.back()[0] );
+        CHECK( color_sum( *instant, 1.f ) > 1000u );
+        CHECK( color_sum( *instant, .2f ) == 0u );
+    }
     CHECK( color_sum( *npc_shot, 1.f ) > 1000u );
     CHECK( color_sum( *npc_shot, .2f ) == 0u );
     CHECK( color_sum( *overhead, 1.f ) > 1000u );

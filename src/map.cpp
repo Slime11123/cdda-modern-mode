@@ -1744,8 +1744,12 @@ bool map::displace_vehicle( vehicle &veh, const tripoint_rel_ms &dp, const bool 
         invalidate_max_populated_zlev( dst.z() );
     }
     if( need_update ) {
+        // A guest may be driving the host across a submap boundary. The
+        // guest's single-level window cannot shift the host's reality bubble.
+        // Restore the driver's window before updating the vehicle caches.
+        const swap_map host_context( primary ? *primary : get_map() );
         if( continuous_vehicle && z_change ) {
-            const int previous_z = get_abs_sub().z();
+            const int previous_z = get_map().get_abs_sub().z();
             g->vertical_shift( player_character.posz() );
             g->vertical_notes( previous_z, player_character.posz() );
         }

@@ -135,6 +135,8 @@ class tile_lookup_res
 struct ImDrawList;
 struct ImVec2;
 
+namespace fp3d_evolution { struct layer; }
+
 class texture
 {
         friend class cata_tiles;
@@ -181,7 +183,8 @@ class texture
 #if defined(ENABLE_FP3D)
         void draw_water_bed( ImDrawList &list, point origin, int width, int height, float opacity ) const;
         bool render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FRect &rect,
-                                 int variant, int frame, bool mirror ) const;
+                                 int variant, int frame, bool mirror,
+                                 const fp3d_evolution::layer *growth = nullptr ) const;
 #endif
         bool render_quad( const SDL_Renderer_Ptr &renderer,
                           const std::array<SDL_FPoint, 4> &corners, float opacity = 1.f,
@@ -550,7 +553,8 @@ class cata_tiles
                              float size, bool left, lit_level light, bool night_vision,
                              const ImVec2 *cursor = nullptr,
                              TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0,
-                             int connections = -1, int rotation_override = -1, int walk_frame = -1 ) const;
+                             int connections = -1, int rotation_override = -1, int walk_frame = -1,
+                             const std::string &evolving_from = {}, const fp3d_evolution::layer *growth = nullptr ) const;
         void draw_peer_water( ImDrawList &list, const std::string &id, point_abs_ms world,
                               point screen, int size, lit_level light, bool night_vision ) const;
         std::vector<std::string> peer_layers( const Character &who );
@@ -953,6 +957,7 @@ class cata_tiles
         };
         fp3d_creature_walk::tracker creature_steps;
         bool animate_creature_steps = false;
+        const fp3d_evolution::layer *growth_layer = nullptr;
         int zombie_step = -1;
         int zombie_profile = 0;
         fp3d_sprite_walk::tracker sprite_steps;

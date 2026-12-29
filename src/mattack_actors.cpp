@@ -60,6 +60,9 @@
 #include "fp3d_peer_impacts.h"
 #include "fp3d_projectile_fx.h"
 #endif
+#if defined(TILES) && ( defined(ENABLE_FP3D_CREATURE_ATTACK) || defined(ENABLE_FP3D) )
+#include "fp3d_spell_fx.h"
+#endif
 #include "realtime_monster_tether.h"
 #include "realtime_regions.h"
 #include "realtime_session.h"
@@ -471,6 +474,12 @@ bool mon_spellcasting_actor::call( monster &mon ) const
                             spell_instance.name(), target_name );
 
     mon.mod_moves( -cost );
+#if defined(TILES) && ( defined(ENABLE_FP3D_CREATURE_ATTACK) || defined(ENABLE_FP3D) )
+    if( spell_data.id.str() == "boomer_claymore_initial" && get_creature_tracker().continuous_projection() &&
+        !mon.is_hallucination() ) {
+        fp3d_spell_fx::detonate( mon.pos_abs(), fp3d_spell_fx::element::fire );
+    }
+#endif
 #if defined(TILES) && defined(ENABLE_FP3D)
     const bool arc = ( id == "shock_cone" || id == "shock_blast" ) &&
                      get_creature_tracker().continuous_projection() && !mon.is_hallucination() &&
@@ -479,6 +488,7 @@ bool mon_spellcasting_actor::call( monster &mon ) const
     const fp3d_projectile_fx::scoped_shot visual( &mon,
             arc ? std::make_optional( fp3d_projectile_fx::kind::surge ) : std::nullopt );
 #endif
+    realtime::creature_progress::decision::release( mon );
     spell_instance.cast_all_effects( mon, target );
 
     return true;
@@ -2303,9 +2313,14 @@ bool gun_actor::shoot( monster &z, const tripoint_bub_ms &target, const gun_mode
 #endif
     if( throwing ) {
         tmp.throw_item( target, item( ammo, calendar::turn, 1 ) );
+        realtime::creature_progress::decision::release( z );
         z.ammo[ammo_type]--;
     } else {
-        z.ammo[ammo_type] -= tmp.fire_gun( target, gun.gun_current_mode().qty );
+        const int fired = tmp.fire_gun( target, gun.gun_current_mode().qty );
+        z.ammo[ammo_type] -= fired;
+        if( fired > 0 ) {
+            realtime::creature_progress::decision::release( z );
+        }
     }
     return true;
 }

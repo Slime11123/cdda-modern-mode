@@ -6,7 +6,7 @@
 >
 > **非官方改编**　Slime11123 使用 OpenAI GPT 生成代码并辅助开发 Modern Mode 的新增功能，包括 3D 渲染、现代操作、实时玩法和多人联机。[改动与署名](docs/ATTRIBUTION.md)
 
-[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.9.0) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
+[English](README.md) · [**下载 Windows 游戏**](https://github.com/Slime11123/cdda-modern-mode/releases/tag/a0.9.1) · [提交问题反馈](https://github.com/Slime11123/cdda-modern-mode/issues) · [开发状态](docs/DEVELOPMENT_STATUS.md)
 
 <p>
   <a href="https://github.com/Slime11123"><img src="https://avatars.githubusercontent.com/u/129589841?v=4" alt="Slime11123" width="48" height="48" align="middle"></a>
@@ -16,6 +16,12 @@
 Modern Mode 是我在业余时间做着玩的个人项目。还有很多地方做得不够好，还请大家多多包容。谢谢你愿意来玩！如果遇到了问题，或是有什么好点子，也欢迎告诉我。
 
 ---
+
+## a0.9.1 · 生物特殊动作、法术特效与实时制节奏调整
+
+实时制 2D 和 3D 视角新增生物特殊技能、死亡、尸体复活和进化动画。大魔法新增法术轨迹与命中特效，并支持绑定数字快捷键。
+
+[下载 Windows x64 玩家包（内置 Iris）](https://github.com/Slime11123/cdda-modern-mode/releases/download/a0.9.1/CDDA-Modern-Mode-a0.9.1-Windows-x64-Iris.zip) · [Changes / 更新日志](docs/RELEASE_NOTES_a0.9.1.md)
 
 ## a0.9.0 · 生物攻击动画、联机交互与载具修复
 

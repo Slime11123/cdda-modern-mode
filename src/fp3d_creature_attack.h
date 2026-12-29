@@ -189,6 +189,46 @@ inline std::vector<run> draw( const silhouette &s, int frame )
     const float snap = ease( ( tick - 17 ) / 3.f ) * ( 1 - ease( ( tick - 22 ) / 12.f ) );
     const float reach = hit - .55f * load;
     const int w = s.r - s.l, h = s.b - s.t;
+    // The receiver slides on a fixed mount. No anticipation, vertical
+    // movement or interpolation through the tripod and its support rod.
+    if( style == attack::shoot ) {
+        const auto *gun = find_port( s.joints, style );
+        if( gun && gun->mount ) {
+            const int stop = s.t + ( gun->mount * h + 127 ) / 255;
+            const bool left = faces_left( gun, s.joints );
+            const int housing = ( gun->barrel * w + 127 ) / 255;
+            const int slide = left ? s.r - housing : s.l + housing;
+            const int impact = attack::impact - attack::first;
+            const float recoil = tick < impact ? 0.f : 1.f - ease( ( tick - impact - 1 ) / 11.f );
+            const int distance = std::lround( std::max( 1.f, w * .075f ) * recoil );
+            const int dx = left ? distance : -distance;
+            std::vector<run> result;
+            for( int y = s.t; y < s.b; ++y ) {
+                for( int x = s.l; x < s.r; ) {
+                    if( !s.mask[y * s.w + x] ) {
+                        ++x;
+                        continue;
+                    }
+                    const int start = x;
+                    const int end = x < slide ? slide : s.r;
+                    while( x < end && s.mask[y * s.w + x] ) {
+                        ++x;
+                    }
+                    if( y >= stop || ( left ? start >= slide : start < slide ) ) {
+                        result.push_back( { start, y, start, y, x - start } );
+                    } else {
+                        // A protruding barrel retracts behind its fixed shield.
+                        const int u = housing && !left ? std::max( start, slide - dx ) : start;
+                        const int r = housing && left ? std::min( x, slide - dx ) : x;
+                        if( u < r ) {
+                            result.push_back( { u, y, u + dx, y, r - u } );
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+    }
     const auto *rig = s.rig ? &fp3d_creature_walk::ultica_poses[
                           s.rig - fp3d_creature_walk::first_ultica] : nullptr;
     const bool upright = rig ? rig->body.motion == fp3d_creature_walk::gait::stride ||
@@ -208,8 +248,16 @@ inline std::vector<run> draw( const silhouette &s, int frame )
     const bool chibi = rig && rig->body.id == "mon_zombie" && rig->body.width == 32 &&
                        rig->body.height == 32 && style <= attack::grab;
     std::optional<strike> action;
-    if( s.joints && !chibi ) {
-        action.emplace( *s.joints, w, h, style, load, hit, snap );
+    // Also animate add-on foregrounds with no landmark entry in these four packs.
+    static constexpr landmarks generic{ 0, anatomy::core, false, 222, 102, 45, 110, 128, 113, 201, 72, 166 };
+    landmarks fitted = s.joints ? *s.joints : generic;
+    if( const auto *port = find_port( s.joints, style ) ) {
+        fitted.left = faces_left( port, s.joints );
+        fitted.x = fitted.face_x = fitted.left ? 255 - port->x : port->x;
+        fitted.y = fitted.face_y = port->y;
+    }
+    if( !chibi && ( s.joints || style >= attack::acid_spray ) ) {
+        action.emplace( fitted, w, h, style, load, hit, snap );
     }
     const float scale = chibi ? float( h ) / ( rig->body.bottom - rig->body.top ) : 1.f;
     const auto native_x = [&]( int x ) {
@@ -454,7 +502,8 @@ inline std::vector<run> draw( const silhouette &s, int frame )
         }
     }
     if( action && action->opening >= .55f && ( action->j.form == anatomy::jaw ||
-            action->j.form == anatomy::beak || action->j.form == anatomy::fang ) ) {
+            action->j.form == anatomy::beak || action->j.form == anatomy::fang ||
+            style == attack::acid_spray || style == attack::scream ) ) {
         // Open a notch from the outside only. A complete three-pixel-high
         // bridge must remain at the hinge so neither lip can come loose.
         const int sign = action->j.left ? -1 : 1;
@@ -513,6 +562,100 @@ inline std::vector<run> draw( const silhouette &s, int frame )
     return result;
 }
 
+inline const std::vector<run> &strips( const silhouette &s, int key, int frame )
+{
+    struct cached {
+        unsigned generation = 0;
+        int key = 0, frame = -1;
+        std::vector<run> strips;
+    };
+    static thread_local std::array<cached, 256> cache;
+    auto &entry = cache[( static_cast<unsigned>( key ) * 31 + frame ) % cache.size()];
+    if( entry.key != key || entry.frame != frame || entry.generation != thread_images().generation ) {
+        entry.strips = draw( s, frame );
+        entry.key = key;
+        entry.frame = frame;
+        entry.generation = thread_images().generation;
+    }
+    return entry.strips;
+}
+
+// Mouth edges and a dark source texel, relative to the visible skin.
+// The GPU slot can be trimmed or resized, but keeps the native signature.
+struct voice_mouth {
+    uint32_t signature;
+    uint8_t left, top, right, bottom, shade_x, shade_y;
+};
+
+inline const voice_mouth *mouth_for( const landmarks *joints )
+{
+    if( !joints ) {
+        return nullptr;
+    }
+    static constexpr voice_mouth mouths[] = {
+#include "fp3d_voice_mouths.inc"
+    };
+    const auto it = std::lower_bound( std::begin( mouths ), std::end( mouths ), joints->signature,
+    []( const voice_mouth &a, uint32_t signature ) {
+        return a.signature < signature;
+    } );
+    return it != std::end( mouths ) && it->signature == joints->signature ? it : nullptr;
+}
+
+template<class Rect>
+void voice_mesh( const silhouette &s, int tick, const Rect &rect )
+{
+    const auto *mouth = mouth_for( s.joints );
+    // Keep masked faces, missing artwork and the resting pose intact.
+    if( !mouth || tick <= 5 || tick >= 42 ) {
+        rect( 0, 0, 1, 1, 0, 0, 1, 1 );
+        return;
+    }
+    const int w = s.r - s.l, h = s.b - s.t;
+    const int left = s.l + ( mouth->left * w + 127 ) / 255;
+    const int right = s.l + ( mouth->right * w + 127 ) / 255;
+    const int top = s.t + ( mouth->top * h + 127 ) / 255;
+    const int bottom = s.t + ( mouth->bottom * h + 127 ) / 255;
+    const int sx = s.l + mouth->shade_x * w / 255;
+    const int sy = s.t + mouth->shade_y * h / 255;
+    const float open = std::min( { 1.f, ( tick - 5 ) / 14.f, ( 42 - tick ) / 17.f } );
+    const int width = std::lround( ( right - left ) * open );
+    if( width <= 0 || top >= bottom || sx >= s.r || sy >= s.b || !s.mask[sy * s.w + sx] ) {
+        rect( 0, 0, 1, 1, 0, 0, 1, 1 );
+        return;
+    }
+
+    // Leave the rest of the quad at its original UVs. Part the lips from
+    // the centre, using the skin's own shading and lowering its original
+    // lip pixels. Never expose the background or paint outside the mask.
+    const auto fixed = [&]( int x, int y, int r, int b ) {
+        if( x < r && y < b ) {
+            const float u = float( x ) / s.w, v = float( y ) / s.h;
+            const float end = float( r ) / s.w, base = float( b ) / s.h;
+            rect( u, v, end, base, u, v, end, base );
+        }
+    };
+    const int drop = std::max( 1, int( std::lround( ( bottom - top ) * open ) ) );
+    const int l = left + ( right - left - width ) / 2;
+    const int r = l + width, b = std::min( s.b, top + drop + 1 );
+    fixed( 0, 0, s.w, top );
+    fixed( 0, top, l, b );
+    fixed( r, top, s.w, b );
+    fixed( 0, b, s.w, s.h );
+    for( int y = top; y < b; ++y ) {
+        for( int x = l; x < r; ++x ) {
+            if( !s.mask[y * s.w + x] || !s.mask[top * s.w + x] ) {
+                fixed( x, y, x + 1, y + 1 );
+                continue;
+            }
+            const int u = y < top + drop ? sx : x;
+            const int v = y < top + drop ? sy : top;
+            rect( float( u ) / s.w, float( v ) / s.h, float( u + 1 ) / s.w, float( v + 1 ) / s.h,
+                  float( x ) / s.w, float( y ) / s.h, float( x + 1 ) / s.w, float( y + 1 ) / s.h );
+        }
+    }
+}
+
 template<class Emit>
 void mesh( int key, int frame, bool mirror, Emit emit )
 {
@@ -537,23 +680,15 @@ void mesh( int key, int frame, bool mirror, Emit emit )
         return;
     }
     const auto &s = found->second;
-    struct cached {
-        unsigned generation = 0;
-        int key = 0, frame = -1;
-        std::vector<run> strips;
-    };
-    static thread_local std::array<cached, 256> cache;
-    auto &entry = cache[( static_cast<unsigned>( key ) * 31 + frame ) % cache.size()];
-    if( entry.key != key || entry.frame != frame || entry.generation != images.generation ) {
-        entry.strips = draw( s, frame );
-        entry.key = key;
-        entry.frame = frame;
-        entry.generation = images.generation;
+    if( ( frame - realtime::monster_attack::first ) / realtime::monster_attack::span ==
+        realtime::monster_attack::zombie_voice ) {
+        voice_mesh( s, tick, rect );
+        return;
     }
     // Compute shared edges from the same integer every time. Do not
     // accumulate fractional UV or position steps between scanlines.
     const float w = s.w, h = s.h;
-    for( const run &p : entry.strips ) {
+    for( const run &p : strips( s, key, frame ) ) {
         rect( p.u / w, p.v / h, ( p.u + p.length ) / w, ( p.v + 1 ) / h,
               p.x / w, p.y / h, ( p.x + p.length ) / w, ( p.y + 1 ) / h );
     }

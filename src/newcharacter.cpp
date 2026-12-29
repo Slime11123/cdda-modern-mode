@@ -2442,17 +2442,16 @@ void set_traits( tab_manager &tabs, avatar &u, pool_type pool )
                     cLine = col_off_act;
                     if( current == i ) {
                         cLine = hi_off;
-                        if( u.has_conflicting_trait( cur_trait ) ) {
-                            cLine = c_light_gray;
-                        } else if( u.has_trait( cur_trait ) ) {
+                        if( u.has_trait( cur_trait ) ) {
                             cLine = hi_on;
+                        } else if( u.has_conflicting_trait( cur_trait ) ) {
+                            cLine = c_light_gray;
                         }
                     } else {
-                        if( u.has_conflicting_trait( cur_trait ) || get_scenario()->is_forbidden_trait( cur_trait ) ) {
-                            cLine = c_dark_gray;
-
-                        } else if( u.has_trait( cur_trait ) ) {
+                        if( u.has_trait( cur_trait ) ) {
                             cLine = col_on_act;
+                        } else if( u.has_conflicting_trait( cur_trait ) || get_scenario()->is_forbidden_trait( cur_trait ) ) {
+                            cLine = c_dark_gray;
                         }
                     }
                 } else if( u.has_trait( cur_trait ) ) {

@@ -1,6 +1,7 @@
 #include "fp3d_menu.h"
 #include "fp3d_nearby.h"
 #include "game.h"
+#include "realtime_monster_life.h"
 #include "realtime_furniture.h"
 #include "realtime_fling.h"
 #include "fp3d_save_preview.h"
@@ -14,6 +15,7 @@
 
 #if defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "realtime_notifications.h"
 #include "fp3d_curtain.h"
 #include "fp3d_interaction.h"
 #include "fp3d_regression.h"
@@ -469,10 +471,11 @@ static void achievement_attained( const achievement *a, bool achievements_enable
             message += colorize( _( "Achievement completion popups can be\nconfigured via the "
                                     "Interface options" ), c_dark_gray );
 #if defined(TILES) && defined(ENABLE_FP3D)
-            // Achievements can interrupt a simulation tick outside the normal menu loop.
-            const fp3d_compositor::scoped_native_modal_hud achievement_hud( true );
+            if( !realtime::notification_queue::defer( message ) )
 #endif
-            popup( message );
+            {
+                popup( message );
+            }
         }
     }
     get_event_bus().send<event_type::player_gets_achievement>( a->id, achievements_enabled );
@@ -6621,7 +6624,13 @@ bool game::revive_corpse( const tripoint_bub_ms &p, item &it, int radius )
         critter.times_combatted_player = it.get_var( "times_combatted", 0.0 );
     }
 
-    return place_critter_around( newmon_ptr, tripoint_bub_ms( p ), radius );
+    if( !place_critter_around( newmon_ptr, tripoint_bub_ms( p ), radius ) ) {
+        return false;
+    }
+    if( get_creature_tracker().continuous_projection() ) {
+        realtime::life::mark( newmon_ptr );
+    }
+    return true;
 }
 
 void game::assing_revive_form( item &it, tripoint_bub_ms p )
@@ -10796,11 +10805,11 @@ static void add_disassemblables( uilist &menu,
             } else {
                 uncraft_recipe = recipe_dictionary::get_uncraft( it.typeId() );
             }
-            const auto duration = uncraft_recipe.time_to_craft( get_player_character(),
-                                  recipe_time_flag::ignore_proficiencies );
+            const auto moves = uncraft_recipe.time_to_craft_moves( get_player_character(),
+                               recipe_time_flag::ignore_proficiencies );
             menu.addentry_col( menu_index++, true, hotkey, msg, realtime::show_work_time() ?
-                               realtime::work_time_text( to_moves<std::int64_t>( duration ),
-                                       get_player_character().get_speed() ) : to_string_clipped( duration ) );
+                               realtime::work_time_text( moves, get_player_character().get_speed() ) :
+                               to_string_clipped( time_duration::from_moves( moves ) ) );
             hotkey = std::nullopt;
         }
     }
@@ -10973,8 +10982,8 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
 
         if( disassembly_stacks.size() > 1 || ( disassembly_stacks.size() == 1 &&
                                                disassembly_stacks.front().second > 1 ) ) {
-            int time_to_disassemble_once = 0;
-            int time_to_disassemble_recursive = 0;
+            std::int64_t time_to_disassemble_once = 0;
+            std::int64_t time_to_disassemble_recursive = 0;
             for( const auto &stack : disassembly_stacks ) {
                 recipe uncraft_recipe;
                 if( stack.first->typeId() == itype_disassembly ) {
@@ -10983,8 +10992,8 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
                     uncraft_recipe = recipe_dictionary::get_uncraft( stack.first->typeId() );
                 }
 
-                const int time = uncraft_recipe.time_to_craft_moves(
-                                     get_player_character(), recipe_time_flag::ignore_proficiencies );
+                const auto time = uncraft_recipe.time_to_craft_moves(
+                                      get_player_character(), recipe_time_flag::ignore_proficiencies );
                 time_to_disassemble_once += time * stack.second;
                 if( stack.first->typeId() == itype_disassembly ) {
                     item test( uncraft_recipe.result(), calendar::turn, 1 );
@@ -11007,9 +11016,10 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
                                 to_string_clipped( time_duration::from_moves( time_to_disassemble_recursive ) ) );
         }
         if( salvage_iuse && salvageables.size() > 1 ) {
-            int time_to_salvage = 0;
+            std::int64_t time_to_salvage = 0;
             for( const auto &stack : salvage_stacks ) {
-                time_to_salvage += salvage_iuse->time_to_cut_up( *stack.first ) * stack.second;
+                const std::int64_t time = salvage_iuse->time_to_cut_up( *stack.first );
+                time_to_salvage += time * stack.second;
             }
 
             kmenu.addentry_col( MULTISALVAGE, true, 'z', _( "Cut up everything" ),

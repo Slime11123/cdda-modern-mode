@@ -835,6 +835,14 @@ bool reachable_aboard( const avatar &viewer, map &here, item_location loc )
     if( const auto *cursor = loc.veh_cursor() ) {
         return &cursor->veh == realtime::passenger_vehicle( here, viewer );
     }
+    if( loc.where() == item_location::type::map ) {
+        const vehicle *car = realtime::passenger_vehicle( here, viewer );
+        const auto part = here.veh_at( loc.pos_bub( here ) );
+        // Revalidate on each request. A moving car must not keep access to a
+        // stationary pile through a stale inventory snapshot.
+        return car && part && &part->vehicle() == car && realtime::vehicle_stationary_for_work( *car ) &&
+               fp3d_inventory::accessible( loc, viewer, here );
+    }
     return loc.held_by( viewer );
 }
 
@@ -1267,15 +1275,16 @@ static const iuse_transform *timed_throwable( const avatar &viewer, const item_l
 static const iuse_transform *mechanical_switch( const avatar &viewer, map &here,
         const item_location &loc )
 {
-    if( !loc || !loc->realtime_item_id || loc->active || loc->is_broken() || loc->is_armor() ||
-        !viewer.is_wielding( *loc ) || !loc->is_owned_by( viewer, true ) || !loc->empty() ) {
+    const bool garment = loc && loc->is_armor() && ( viewer.is_worn( *loc ) || viewer.is_wielding( *loc ) );
+    if( !loc || !loc->realtime_item_id || loc->active || loc->is_broken() ||
+        ( !garment && !viewer.is_wielding( *loc ) ) || !loc->is_owned_by( viewer, true ) || !loc->empty() ) {
         return nullptr;
     }
-    const auto plain = []( const itype &type ) -> const iuse_transform * {
+    const auto plain = [garment]( const itype &type ) -> const iuse_transform * {
         const auto *method = type.get_use( "transform" );
         const auto *actor = method ? method->get_actor_ptr() : nullptr;
-        if( !actor || typeid( *actor ) != typeid( iuse_transform ) || type.tool || type.gun ||
-            type.armor || type.comestible || type.count_by_charges() ) {
+        if( !actor || typeid( *actor ) != typeid( iuse_transform ) || type.gun ||
+            ( garment ? !type.armor : ( type.tool || type.armor ) ) || type.comestible || type.count_by_charges() ) {
             return nullptr;
         }
         const auto *act = static_cast<const iuse_transform *>( actor );
@@ -1284,9 +1293,24 @@ static const iuse_transform *mechanical_switch( const avatar &viewer, map &here,
                act->random_ammo_qty.empty() && act->target.is_valid() && act->target != type.id ? act : nullptr;
     };
     const auto *next = plain( *loc->type );
-    const auto *back = next ? plain( *next->target ) : nullptr;
-    return back && back->target == loc->typeId() &&
-           next->can_use( viewer, *loc, &here, loc.pos_bub( here ) ).success() ? next : nullptr;
+    if( !next || !next->can_use( viewer, *loc, &here, loc.pos_bub( here ) ).success() ) {
+        return nullptr;
+    }
+    // Garments can cycle through multiple wearing positions (loose scarf,
+    // head wrap, mouth). Check each link, without executing any intermediate use.
+    std::set<itype_id> visited;
+    auto candidate = next->target;
+    while( candidate != loc->typeId() ) {
+        if( !visited.insert( candidate ).second || ( !garment && visited.size() > 1 ) ) {
+            return nullptr;
+        }
+        const auto *step = plain( *candidate );
+        if( !step ) {
+            return nullptr;
+        }
+        candidate = step->target;
+    }
+    return next;
 }
 
 static bool crank_charger( const avatar &viewer, const item_location &loc )
@@ -3594,6 +3618,9 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             }
             op.items = { { source, amount } };
             feedback.clear();
+            if( !fp3d_inventory::can_insert( op, viewer, here, feedback ) ) {
+                continue;
+            }
             if( !fp3d_inventory::execute( op, viewer, here, &feedback ) ) {
                 continue;
             }
@@ -3618,11 +3645,18 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         return moved != 0;
     }
-    if( verb == "layer_inner" || verb == "layer_outer" || verb == "layer_sort" ||
+    if( verb == "layer_to" || verb == "layer_inner" || verb == "layer_outer" || verb == "layer_sort" ||
         verb == "layer_show" || verb == "layer_hide" || verb == "layer_side" ) {
         if( !get_creature_tracker().continuous_projection() || !viewer.is_worn( *loc ) ||
             loc->has_flag( flag_INTEGRATED ) || viewer.top_items_loc() != session.worn_layers ) {
             return false;
+        }
+        if( verb == "layer_to" ) {
+            if( target < 0 || static_cast<size_t>( target ) >= session.items.size() ) {
+                return false;
+            }
+            const auto &destination = session.items[target];
+            return destination && viewer.worn.move_layer_to( viewer, *loc, *destination );
         }
         if( verb == "layer_side" ) {
             return viewer.change_side( *loc, false );
@@ -11699,6 +11733,8 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     } else if( verb == "program" || verb == "robot" || verb == "robot_page" ||
                verb == "robot_mode" || verb == "recover" ) {
         out.member( "slot", slot );
+    } else if( verb == "layer_to" ) {
+        out.member( "target", slot );
     } else if( verb == "insert" ) {
         if( slot < 0 || static_cast<size_t>( slot ) >= details.size() || slot == static_cast<int>( index ) ||
             pocket < -1 || insert_quantity < 0 || insert_quantity > details[index].count ||

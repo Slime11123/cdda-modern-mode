@@ -22,6 +22,8 @@
 #include "realtime_vehicle.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
+#include "fp3d_spell_fx.h"
+#include "cata_scope_helpers.h"
 #endif
 
 #include <algorithm>
@@ -6416,6 +6418,17 @@ static void resolve_spell_cast( player_activity *act, Character *you, const peer
                 }
             }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+            // Commit once, after all payment/choice checks and before a dash
+            // or teleport changes the origin. Never animate a canceled cast.
+            restore_on_out_of_scope restore_visual( fp3d_spell_fx::presenting );
+            if( live && spell_being_cast.get_src().str() == "magiclysm" ) {
+                fp3d_spell_fx::presenting = you;
+                const auto tile = realtime::script_aim( sp.str() ) && !act->coord_set.empty() ?
+                                  get_map().get_bub( *act->coord_set.begin() ) : *target;
+                fp3d_spell_fx::cast( spell_being_cast, *you, tile );
+            }
+#endif
             spell_being_cast.cast_all_effects( *you, *target );
 
             if( level_override == -1 && ( !live || you->magic->knows_spell( sp ) ) ) {

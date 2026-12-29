@@ -343,7 +343,21 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
         fp3d_projectile_fx::scoped_shot::effect ) {
         visual_kind = *fp3d_projectile_fx::scoped_shot::effect;
     }
-    const bool tracer = tile_fx && fp3d_projectile_fx::uses_tracer( visual_kind, top_down );
+    const bool live_shot = creatures.continuous_projection() &&
+                           fp3d_projectile_fx::firearm_trace( visual_kind );
+    // A separately simulated ray can cross the host's view. Submit absolute
+    // coordinates for visibility clipping even in the host's eye camera.
+    const bool tracer = tile_fx && ( fp3d_projectile_fx::uses_tracer( visual_kind, top_down ) ||
+                                     ( live_shot && share_visual && !continuous_fx ) );
+    const auto shot_offset = [&]( const Creature *who, const tripoint_bub_ms &tile ) {
+        fp3d_projectile_fx::trace_offsets::offset result{};
+        if( live_shot && who && who->pos_abs() == here->get_abs( tile ) ) {
+            const auto &pos = who->realtime_tile_position();
+            result = { static_cast<float>( pos[0] - .5 ), static_cast<float>( pos[1] - .5 ) };
+        }
+        return result;
+    };
+    const auto muzzle = shot_offset( origin, source );
 #else
     constexpr bool tracer = false;
     constexpr bool use_world_fx = false;
@@ -490,6 +504,9 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
         int projectile_skip_current_frame = rng( 0, projectile_skip_calculation );
         bool has_momentum = true;
         std::vector<tripoint_abs_ms> rendered_path;
+#if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_projectile_fx::trace_offsets offsets{ muzzle, {} };
+#endif
         if( tracer || share_visual || ( do_animation && ( continuous_fx || ( use_world_fx && first ) ) ) ) {
             rendered_path.reserve( traj_len );
             rendered_path.push_back( here->get_abs( source ) );
@@ -504,6 +521,14 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
             int distance = rl_dist( source, tp );
             // no spread at point-blank, skip point-blank calculate
             if( !first && distance <= 1 ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                // The first pellet already handled point-blank collision, but
+                // removing the step from the other rays creates a two-tile
+                // gap that the peer visibility filter treats as an occlusion.
+                if( live_shot && !rendered_path.empty() ) {
+                    rendered_path.push_back( here->get_abs( tp ) );
+                }
+#endif
                 prev_point = tp;
                 proj.shot_impact.mult_damage( point_blank_rescale );
                 continue;
@@ -609,6 +634,11 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
                     origin->check_avoid_friendly_fire() ) {
                     continue;
                 }
+#if defined(TILES) && defined(ENABLE_FP3D)
+                // Damage can move or kill the target. Snapshot its position before
+                // impact but only use it if this particular pellet really connected.
+                const auto impact = shot_offset( critter, tp );
+#endif
                 critter->deal_projectile_attack( here, null_source ? nullptr : origin, attack, cur_missed_by,
                                                  print_messages, wp_attack );
 
@@ -619,6 +649,9 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
                 // Critter can still dodge the projectile
                 // In this case hit_critter won't be set
                 if( attack.last_hit_critter != nullptr ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                    offsets.end = impact;
+#endif
                     const field_type_id blood_type = critter->bloodType();
                     if( blood_type ) {
                         const size_t bt_len = blood_trail_len( attack.dealt_dam.total_damage() );
@@ -674,14 +707,20 @@ void projectile_attack( dealt_projectile_attack &attack, const projectile &proj_
         if( rendered_path.size() >= 2 ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
             if( share_visual ) {
-                fp3d_multiplayer::record_projectile( rendered_path, visual_kind );
+                fp3d_multiplayer::record_projectile( rendered_path, visual_kind, offsets );
             }
             if( tracer || use_world_fx ) {
                 fp3d_compositor::queue_world_projectile( std::move( rendered_path ), visual_kind,
-                                                        continuous_fx || share_visual );
+                                                        continuous_fx || share_visual, offsets );
             } else
 #endif
             if( do_animation && continuous_fx ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+                // A view transition may leave only the fallback glyph renderer.
+                if( live_shot ) {
+                    rendered_path = { rendered_path.back() };
+                }
+#endif
                 g->queue_realtime_projectile( std::move( rendered_path ), bullet );
             }
         }

@@ -12,6 +12,7 @@
 class Creature;
 class monster;
 class mattack_actor;
+struct mtype;
 
 namespace realtime::creature_progress
 {
@@ -27,6 +28,8 @@ class decision
         Creature *pending = nullptr;
         const std::string *candidate = nullptr;
         std::string special;
+        std::string released;
+        const mtype *released_type = nullptr;
 
     public:
         explicit decision( const Creature &who ) : actor( &who ) {
@@ -59,6 +62,17 @@ class decision
         }
         const std::string &special_id() const {
             return special;
+        }
+        static void release( const Creature &who ) {
+            if( current && current->actor == &who && current->candidate ) {
+                current->released = *current->candidate;
+            }
+        }
+        const mtype *release_source() const {
+            return released_type;
+        }
+        const std::string &released_id() const {
+            return released;
         }
         Creature *target() const {
             return pending;

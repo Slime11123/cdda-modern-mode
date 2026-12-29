@@ -17,6 +17,7 @@
 #include "fp3d_pit.h"
 #include "fp3d_snapshot.h"
 #include "mapdata.h"
+#include "options.h"
 #include "tile_variation.h"
 #include "weather_type.h"
 
@@ -446,6 +447,7 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
             scene.player_offset = *image.realtime_offset;
         }
     }
+    scene.collapses = view.collapses;
     if( std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ) {
         for( const auto &[id, pose] : view.creatures ) {
             const auto *floor = at( tile_of( pose ) );
@@ -476,6 +478,9 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                                 image.id != "unknown_monster";
                 image.fall_frame = pose.fall_frame;
                 image.attack_frame = pose.attack_frame;
+                if( !pose.evolution.from.empty() && get_option<bool>( "FP3D_MONSTER_EVOLUTION" ) ) {
+                    image.evolution = pose.evolution;
+                }
                 image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( pose.id ) );
                 if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
                     image.height = height;

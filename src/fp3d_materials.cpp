@@ -34,9 +34,32 @@
 #include "item.h"
 #include "itype.h"
 #include "mtype.h"
+#include "creature.h"
+#include "fp3d_evolution.h"
 #include "sdltiles.h"
 #include "type_id.h"
 #include "veh_type.h"
+
+namespace fp3d_evolution
+{
+float original_height( const std::string &id )
+{
+    if( const float fitted = fp3d_snapshot::fitted_monster_height( id ); fitted > 0 ) {
+        return fitted;
+    }
+    const mtype_id type( id );
+    if( type.is_valid() ) {
+        switch( type->size ) {
+            case creature_size::tiny: return .35f;
+            case creature_size::small: return .8f;
+            case creature_size::large: return 2.4f;
+            case creature_size::huge: return 3.2f;
+            default: break;
+        }
+    }
+    return 1.8f;
+}
+} // namespace fp3d_evolution
 
 namespace fp3d_materials
 {
@@ -923,6 +946,21 @@ int monster_fall_profile( const fp3d_snapshot::sprite &image, unsigned frame_rol
 
 static unsigned sprite_slot( const uv_rect &uv );
 
+bool supports_attack_cues()
+{
+    return selected && fp3d_creature_attack::supports( selected->get_tileset_id() );
+}
+
+bool native_evolution_pair( const std::string &from, const std::string &to )
+{
+    if( !supports_attack_cues() || from == to || from == "unknown_monster" || to == "unknown_monster" ) {
+        return false;
+    }
+    const auto *a = selected->find_tile_type( from );
+    const auto *b = selected->find_tile_type( to );
+    return a && b && !a->fg.empty() && !b->fg.empty();
+}
+
 int attack_variant( const fp3d_snapshot::sprite &image, unsigned frame_roll, const uv_rect &uv )
 {
     if( !selected || !fp3d_creature_attack::supports( selected->get_tileset_id() ) ||
@@ -945,6 +983,14 @@ int attack_variant( const fp3d_snapshot::sprite &image, unsigned frame_roll, con
                      choose_sprites( *tile, image.id );
     if( art.foreground < 0 ) {
         return 0;
+    }
+    if( realtime::evolution::layer( image.attack_frame ) && image.monster_sprite_roll &&
+        image.evolution.from != image.id ) {
+        const auto *from = selected->find_tile_type( image.evolution.from );
+        if( from && !from->animated &&
+            choose_sprites_at( *from, *image.monster_sprite_roll ).foreground == art.foreground ) {
+            return 0;
+        }
     }
     namespace attack = fp3d_creature_attack;
     const int native = attack::art( selected, art.foreground, attack::species_for( pack, image.id ),
@@ -2144,16 +2190,16 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
     // real tileset frame, never a per-frame texture upload or a second pass.
     // Frame lists come from the same owned cache the renderer reads.
     std::vector<std::pair<std::string, std::string>> animation_aliases;
-    for( const auto &image : scene.sprites ) {
+    const auto queue_sprite = [&]( const fp3d_snapshot::sprite &image ) {
         if( image.kind == fp3d_snapshot::sprite_kind::field ||
             ( image.kind == fp3d_snapshot::sprite_kind::item && fp3d_stone::item( image.id ).art.source ) ) {
-            continue;
+            return;
         }
         const std::string base = sprite_key( image );
         const sprite_animation &animation = animation_for( image );
         if( animation.frames.size() <= 1 ) {
             add( base, &image );
-            continue;
+            return;
         }
         std::string first;
         for( const auto &frame : animation.frames ) {
@@ -2177,6 +2223,19 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
         if( !first.empty() ) {
             animation_aliases.emplace_back( base, std::move( first ) );
         }
+    };
+    // Keep the original skin resident across atlas rebuilds and view switches.
+    // Pending uploads hold pointers until the end of this function.
+    std::vector<fp3d_snapshot::sprite> originals;
+    for( const auto &image : scene.sprites ) {
+        queue_sprite( image );
+        if( !image.evolution.from.empty() && native_evolution_pair( image.evolution.from, image.id ) ) {
+            originals.push_back( image );
+            originals.back().id = image.evolution.from;
+        }
+    }
+    for( const auto &image : originals ) {
+        queue_sprite( image );
     }
     if( resident_only || pending.empty() ) {
         return pending.empty();

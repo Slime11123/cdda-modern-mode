@@ -647,11 +647,10 @@ class disassemble_inventory_preset : public inventory_selector_preset
             }, _( "YIELD" ) );
 
             append_cell( [ this ]( const item_location & loc ) {
-                const auto duration = get_recipe( loc ).time_to_craft( get_player_character(),
-                                      recipe_time_flag::ignore_proficiencies );
-                return realtime::show_work_time() ? realtime::work_time_text(
-                           to_moves<std::int64_t>( duration ), get_player_character().get_speed() ) :
-                       to_string_clipped( duration );
+                const auto moves = get_recipe( loc ).time_to_craft_moves( this->you,
+                                   recipe_time_flag::ignore_proficiencies );
+                return realtime::show_work_time() ? realtime::work_time_text( moves, this->you.get_speed() ) :
+                       to_string_clipped( time_duration::from_moves( moves ) );
             }, _( "TIME" ) );
         }
 
@@ -3199,7 +3198,8 @@ class select_ammo_inventory_preset : public inventory_selector_preset
                 if( reload_activity_actor( std::move( opt ) ).is_ammunition_reload() ) {
                     const auto work = std::chrono::ceil<std::chrono::milliseconds>(
                                           std::chrono::duration<double>( moves / static_cast<double>( speed ) ) );
-                    return realtime::real_seconds( realtime::work_pace{}.remaining( 0, work, 1, { 10, false } ) );
+                    const auto timing = realtime::work_timing::combat();
+                    return realtime::real_seconds( realtime::work_pace{}.remaining( 0, work, 1, timing ) );
                 }
                 return realtime::work_time_text( moves, speed, false );
             }, realtime::show_work_time() ? _( "TIME" ) : _( "MOVES" ) );

@@ -1042,6 +1042,9 @@ static std::optional<host_selection> show_multiplayer_preview(
     const on_out_of_scope clear_chat( [] {
         fp3d_compositor::set_peer_session( false, false );
         fp3d_multiplayer::chat::clear();
+        if( !is_main_menu_demo_active() ) {
+            set_main_menu_demo_active( true );
+        }
     } );
     input_context input( "SAVE_BROWSER", keyboard_mode::keychar );
     input.register_action( "QUIT" );
@@ -1067,7 +1070,10 @@ static std::optional<host_selection> show_multiplayer_preview(
         fp3d_compositor::set_peer_session( !panel.join_flow.admitted.id.empty(),
                                           view.death_tick || view.menu || view.inventory ||
                                           fp3d_multiplayer::chat::typing() );
-        if( was_playing && panel.join_flow.admitted.id.empty() ) {
+        // A disconnect can also happen inside a nested guest dialog, before
+        // the lobby loop samples was_playing.
+        if( panel.join_flow.admitted.id.empty() && ( was_playing || !is_main_menu_demo_active() ) ) {
+            set_main_menu_demo_active( true );
             ui_manager::invalidate_all_ui_adaptors();
         }
         {
@@ -1978,7 +1984,6 @@ bool main_menu::opening_screen()
     start_native_menu_demo();
     on_out_of_scope restore_menu_demo( []() {
         set_main_menu_demo_active( false );
-        stop_native_menu_demo();
     } );
 #endif
 
@@ -2079,14 +2084,13 @@ bool main_menu::opening_screen()
     // Both title-screen entry points open the actual gameplay F5 dialog.
     const auto open_modern_settings = [&]() {
         if( !fp3d_compositor::requested() ) { return; }
-        const bool backdrop = is_main_menu_demo_active();
-        set_main_menu_demo_active( false );
+        const std::string previous_tileset = get_option<std::string>( "TILES" );
         on_out_of_scope restore_title( [&]() {
             fp3d_compositor::set_input_context( "MAIN_MENU" );
-            if( backdrop ) {
-                start_native_menu_demo();
+            if( get_option<std::string>( "TILES" ) != previous_tileset ) {
+                stop_native_menu_demo();
             }
-            set_main_menu_demo_active( backdrop );
+            start_native_menu_demo();
             init_strings();
             init_windows();
             ui.mark_resize();
@@ -2348,14 +2352,6 @@ bool main_menu::opening_screen()
                 on_move();
             }
         } else if( action == "CONFIRM" ) {
-#if defined(TILES) && defined(ENABLE_FP3D)
-            // Restore vanilla black backgrounds while a sub-screen is open.
-            // Short sub-screens keep the worker. Multiplayer manages its lifetime below.
-            set_main_menu_demo_active( false );
-            on_out_of_scope restore_backdrop( []() {
-                set_main_menu_demo_active( true );
-            } );
-#endif
             const main_menu_opts selected_page = static_cast<main_menu_opts>( sel1 );
             const bool modal_page = vertical_main_menu() &&
                                     ( selected_page == main_menu_opts::NEWCHAR ||
@@ -2405,9 +2401,8 @@ bool main_menu::opening_screen()
             switch( selected_page ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
                 case main_menu_opts::MULTIPLAYER: {
-                    // Guests play inside the lobby loop and never reach the normal
-                    // title-screen teardown until they leave the room.
-                    stop_native_menu_demo();
+                    // Hosts leave opening_screen on success. Guests keep the
+                    // lobby loop until the first playable world view is ready.
                     g->gamemode = nullptr;
                     fp3d_lan::set_identity_directory( PATH_INFO::config_dir_path().get_unrelative_path() );
                     fp3d_multiplayer::start();
@@ -2424,9 +2419,6 @@ bool main_menu::opening_screen()
                             break;
                         }
                         previous = std::move( choice );
-                    }
-                    if( !start ) {
-                        start_native_menu_demo();
                     }
                     break;
                 }
@@ -2974,8 +2966,8 @@ void main_menu::world_tab( const std::string &worldname )
                                     world_simulation_settings::max_day_minutes;
                 int input = value;
                 if( query_int( input, true, selected == 0 ?
-                               fp3d_ui::text( "Interaction speed (1–%d). Scales illness, healing, pain relief, withdrawal, medicine and prolonged effects. Jobs under 2s are instant, others take at least 2s.",
-                                              "互动时间缩减倍率（1–%d）。按现实秒缩短疾病、中毒、药效、戒断和长时状态，调节缓痛与伤口恢复速度。互动原本不足 2 秒即时完成，其余至少用现实 2 秒。" ) :
+                               fp3d_ui::text( "Interaction speed (1–%d). Jobs use a fixed 50-minute day, then divide by this speed. Jobs originally under 2s are instant, others take at least 2s. Health and drug effects use only the multiplier.",
+                                              "互动时间缩减倍率（1–%d）。工作按固定 50 分钟一天换算，再除以倍率。原耗时不足 2 秒即时完成，其余至少用现实 2 秒。疾病、中毒、药效、戒断、缓痛、恢复及长时状态只应用倍率。" ) :
                                fp3d_ui::text( "Real minutes per game day (1–%d)", "游戏一天对应的现实分钟数（1–%d）" ), maximum ) ) {
                     if( input >= 1 && input <= maximum ) {
                         value = input;

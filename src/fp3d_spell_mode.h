@@ -2,6 +2,7 @@
 #ifndef CATA_SRC_FP3D_SPELL_MODE_H
 #define CATA_SRC_FP3D_SPELL_MODE_H
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -37,8 +38,12 @@ struct selection : entry {
     std::string price;
     std::uint64_t locked_monster = 0;
 
+    bool instant() const {
+        return moves <= 0;
+    }
+
     bool lock_on_press( std::uint64_t entity ) {
-        if( automatic || locked_monster || !entity ) {
+        if( instant() || automatic || locked_monster || !entity ) {
             return false;
         }
         locked_monster = entity;
@@ -46,6 +51,18 @@ struct selection : entry {
     }
 };
 inline std::optional<selection> selected;
+
+// Local bindings never retain a monster from an earlier cast. Authority still
+// checks the caster, source, target and payment on every click.
+inline std::array<std::optional<selection>, 8> shortcuts;
+inline bool select_shortcut( int index ) {
+    if( index < 0 || index >= static_cast<int>( shortcuts.size() ) || !shortcuts[index] ) {
+        return false;
+    }
+    selected = shortcuts[index];
+    selected->locked_monster = 0;
+    return true;
+}
 
 // The first button owns the gesture until LMB is released. Crossing from
 // casting to a weapon mid-press would otherwise fire or raise a guard.

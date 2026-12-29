@@ -76,6 +76,63 @@ struct hidden_world_renderer {
 };
 } // namespace
 
+TEST_CASE( "realtime_player_weariness_cost_is_personal", "[fp3d][mp_weariness]" )
+{
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    const on_out_of_scope reset( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( false );
+    const auto spend = []( avatar &who, int kcal, int expected ) {
+        const int stored = who.get_stored_kcal();
+        const int sleepiness = who.get_sleepiness();
+        const int stamina = who.get_stamina();
+        REQUIRE( who.weariness() == 0 );
+        who.mod_stored_kcal( -kcal );
+        CHECK( who.weariness() == expected );
+        CHECK( who.get_stored_kcal() == stored - kcal );
+        CHECK( who.get_sleepiness() == sleepiness );
+        CHECK( who.get_stamina() == stamina );
+        who.mod_stored_kcal( -10, true );
+        CHECK( who.weariness() == expected );
+        who.mod_stored_kcal( 20 );
+        CHECK( who.weariness() == expected - 10 );
+    };
+    SECTION( "turn based" ) {
+        spend( host, 100, 100 );
+    }
+    SECTION( "realtime" ) {
+        const bool multiplayer = GENERATE( false, true );
+        CAPTURE( multiplayer );
+        avatar guest;
+        guest.set_body();
+        guest.normalize();
+        guest.setID( character_id( 81729 ) );
+        guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+        native_player_simulation sim( *g, here, host, tracker, get_weather(),
+                                      get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+        if( multiplayer ) {
+            REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+        }
+        const on_out_of_scope detach( [&] {
+            if( multiplayer ) {
+                sim.detach_guest( player_id{ 2 } );
+            }
+        } );
+        spend( host, 100, 85 );
+        if( multiplayer ) {
+            spend( guest, 200, 170 );
+            CHECK( host.weariness() == 75 );
+        }
+    }
+}
+
 TEST_CASE( "fp3d_world_clocks_survive_view_changes", "[.fp3d_clock_views]" )
 {
     using namespace std::chrono_literals;

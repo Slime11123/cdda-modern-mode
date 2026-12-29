@@ -36,6 +36,7 @@
 #include "field_type.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_peer_impacts.h"
+#include "fp3d_spell_fx.h"
 #include "fp3d_projectile_fx.h"
 #endif
 #include "fungal_effects.h"
@@ -61,6 +62,7 @@
 #include "pimpl.h"
 #include "point.h"
 #include "projectile.h"
+#include "realtime_evolution.h"
 #include "realtime_monster_scope.h"
 #include "realtime_regions.h"
 #include "realtime_spell_cast.h"
@@ -719,6 +721,11 @@ static std::set<tripoint_bub_ms> spell_effect_area( const spell &sp, const tripo
         ( realtime::peer_ground_spell( sp ) || realtime::peer_random_spell( sp ) ) ) {
         filter_peer_summon_sites( sp, target, targets );
     }
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( fp3d_spell_fx::presenting == &caster ) {
+        return targets;
+    }
+#endif
     if( !sp.has_flag( spell_flag::NO_EXPLOSION_SFX ) ) {
         // Draw the explosion
         std::map<tripoint_bub_ms, nc_color> explosion_colors;
@@ -1978,6 +1985,7 @@ void spell_effect::upgrade( const spell &sp, Creature &caster, const tripoint_bu
         monster *mon = creatures.creature_at<monster>( aoe );
         if( mon != nullptr && rng( 1, 10000 ) < sp.damage( caster ) ) {
             mon->allow_upgrade();
+            const realtime::evolution::watch growth( *mon );
             mon->try_upgrade( false );
         }
     }

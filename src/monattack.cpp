@@ -35,10 +35,14 @@
 #include "realtime_collision.h"
 #include "realtime_creature_progress.h"
 #include "realtime_monster_motion.h"
+#include "realtime_evolution.h"
 #include "realtime_monster_scope.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_peer_impacts.h"
 #include "fp3d_projectile_fx.h"
+#endif
+#if defined(TILES) && ( defined(ENABLE_FP3D_CREATURE_ATTACK) || defined(ENABLE_FP3D) )
+#include "fp3d_spell_fx.h"
 #endif
 #include "realtime_sight.h"
 #include "damage.h"
@@ -376,6 +380,7 @@ bool mattack::eat_crop( monster *z )
             add_msg_if_player_sees( *z, _( "The %1s eats the %2s." ), z->name(), here.furnname( p ) );
             here.furn_set( *target, furn_str_id( here.furn( *target )->plant->base ) );
             here.i_clear( *target );
+            realtime::creature_progress::decision::release( *z );
             return true;
         }
         map_stack items = here.i_at( p );
@@ -396,6 +401,7 @@ bool mattack::eat_crop( monster *z )
                 add_msg_if_player_sees( *z, _( "The %1s gobbles up the %2s." ), z->name(), item.display_name() );
                 here.use_amount( p, 1, item.type->get_id(), consumed );
             }
+            realtime::creature_progress::decision::release( *z );
             return true;
         }
     }
@@ -544,6 +550,7 @@ bool mattack::eat_food( monster *z )
                     add_msg_if_player_sees( *z, _( "The %1s gobbles up the %2s." ), z->name(), item.display_name() );
                     here.use_amount( p, 1, item.type->get_id(), consumed );
                 }
+                realtime::creature_progress::decision::release( *z );
                 return true;
             }
         }
@@ -570,6 +577,7 @@ bool mattack::eat_carrion( monster *z )
                     item.set_flag( flag_PULPED );
                 }
                 add_msg_if_player_sees( *z, _( "The %1s gnaws on the %2s." ), z->name(), item.display_name() );
+                realtime::creature_progress::decision::release( *z );
                 return true;
             }
         }
@@ -590,6 +598,7 @@ bool mattack::graze( monster *z )
             !here.has_flag( ter_furn_flag::TFLAG_GRAZER_INEDIBLE, p ) ) {
             here.furn_set( p, furn_str_id::NULL_ID() );
             //Calorie amount is based on the "small_plant" dummy item, as with the grazer mutation.
+            realtime::creature_progress::decision::release( *z );
             return true;
         }
         if( here.has_flag( ter_furn_flag::TFLAG_SHRUB, p ) &&
@@ -597,11 +606,13 @@ bool mattack::graze( monster *z )
             add_msg_if_player_sees( *z, _( "The %1s eats the %2s." ), z->name(), here.tername( p ) );
             here.ter_set( p, ter_t_dirt );
             //Calorie amount is based on the "underbrush" dummy item, as with the grazer mutation.
+            realtime::creature_progress::decision::release( *z );
             return true;
         }
         if( here.has_flag( ter_furn_flag::TFLAG_GRAZABLE, p ) ) {
             here.ter_set( p, here.get_ter_transforms_into( p ) );
             //Calorie amount is based on the "grass" dummy item, as with the grazer mutation.
+            realtime::creature_progress::decision::release( *z );
             return true;
         }
     }
@@ -623,6 +634,7 @@ bool mattack::browse( monster *z )
                 add_msg_if_player_sees( *z, _( "The %1s eats from the %2s." ), z->name(), here.tername( p ) );
                 here.ter_set( p, here.get_ter_transforms_into( p ) );
                 //Calorie amount is based on the "underbrush" dummy item, as with the grazer mutation.
+                realtime::creature_progress::decision::release( *z );
                 return true;
             }
         }
@@ -2049,6 +2061,7 @@ bool mattack::fungus_bristle( monster *z )
 bool mattack::fungus_growth( monster *z )
 {
     add_msg_if_player_sees( *z, m_warning, _( "The %s grows into an adult!" ), z->name() );
+    const realtime::evolution::watch growth( *z );
     z->poly( mon_fungaloid );
 
     return false;
@@ -2247,6 +2260,7 @@ bool mattack::fungal_trail( monster *z )
 {
     fungal_effects fe;
     fe.spread_fungus( z->pos_bub() );
+    realtime::creature_progress::decision::release( *z );
     return false;
 }
 
@@ -2262,6 +2276,7 @@ bool mattack::plant( monster *z )
         add_msg_if_player_sees( *z, m_warning, _( "The %s takes seed and becomes a young fungaloid!" ),
                                 z->name() );
 
+        const realtime::evolution::watch growth( *z );
         z->poly( mon_fungaloid_young );
         z->mod_moves( -to_moves<int>( 10_seconds ) ); // It takes a while
         return false;
@@ -2301,7 +2316,12 @@ static void poly_keep_speed( monster &mon, const mtype_id &id )
     // This prevents blobs regenerating speed through polymorphs
     // and thus replicating indefinitely, covering entire map
     const int old_speed = mon.get_speed_base();
-    mon.poly( id );
+    if( id == mon_blob_large || mon.type->id == mon_blob_small ) {
+        const realtime::evolution::watch growth( mon );
+        mon.poly( id );
+    } else {
+        mon.poly( id );
+    }
     mon.set_speed_base( old_speed );
 }
 
@@ -2389,6 +2409,7 @@ bool mattack::formblob( monster *z )
                     if( heal_value >= z->get_speed_base() ) {
                         z->set_speed_base( 0 );
                         z->set_hp( 0 );
+                        realtime::creature_progress::decision::release( *z );
                         return true;
                     } else {
                         didit = true;
@@ -2418,6 +2439,7 @@ bool mattack::formblob( monster *z )
                 } else if( othermon.type->id == mon_blob && othermon.get_speed_base() >= mon_blob->speed + 10 ) {
                     poly_keep_speed( othermon, mon_blob_large );
                 }
+                realtime::creature_progress::decision::release( *z );
                 return true;
             }
         } else if( ( othermon.made_of( material_flesh ) ||
@@ -2438,6 +2460,7 @@ bool mattack::formblob( monster *z )
         }
 
         z->set_moves( 0 );
+        realtime::creature_progress::decision::release( *z );
         return true;
     }
 
@@ -2620,6 +2643,7 @@ bool mattack::triffid_growth( monster *z )
 {
     add_msg_if_player_sees( *z, m_warning, _( "The %s young triffid grows into an adult!" ),
                             z->name() );
+    const realtime::evolution::watch growth( *z );
     z->poly( mon_triffid );
 
     return false;
@@ -2847,6 +2871,7 @@ bool mattack::check_money_left( monster *z )
         if( time_left < 1_minutes ) {
             if( calendar::once_every( 20_seconds ) ) {
                 const SpeechBubble &speech_time_low = get_speech( "mon_grocerybot_running_out_of_friendship" );
+                realtime::creature_progress::decision::release( *z );
                 sounds::sound( z->pos_bub(), speech_time_low.volume,
                                sounds::sound_t::electronic_speech, speech_time_low.text );
             }
@@ -2855,6 +2880,7 @@ bool mattack::check_money_left( monster *z )
     if( z->friendly == -1 && !z->has_effect( effect_paid ) ) {
         if( calendar::once_every( 3_hours ) ) {
             const SpeechBubble &speech_override_start = get_speech( "mon_grocerybot_hacked" );
+            realtime::creature_progress::decision::release( *z );
             sounds::sound( z->pos_bub(), speech_override_start.volume,
                            sounds::sound_t::electronic_speech, speech_override_start.text );
         }
@@ -3397,6 +3423,7 @@ bool mattack::upgrade( monster *z )
     viewer &player_view = get_player_view();
     const bool could_see = player_view.sees( here, *target );
     target->hasten_upgrade();
+    const realtime::evolution::watch growth( *target );
     target->try_upgrade( false );
     const bool can_see = player_view.sees( here, *target );
     if( player_view.sees( here, *z ) ) {
@@ -4203,6 +4230,7 @@ bool mattack::evolve_kill_strike( monster *z )
         const std::string old_name = z->name();
         const bool could_see_z = player_character.sees( here, *z );
         z->allow_upgrade();
+        const realtime::evolution::watch growth( *z );
         z->try_upgrade( false );
         z->setpos( target_pos );
         const std::string upgrade_name = z->name();
@@ -4244,6 +4272,7 @@ bool mattack::leech_spawner( monster *z )
                          _( "An egg pod ruptures and a %s crawls out from the remains!" ), new_mon->name() );
             }
             if( one_in( 25 ) ) {
+                const realtime::evolution::watch growth( *z );
                 z->poly( mon_leech_stalk );
                 if( u_see ) {
                     add_msg( m_warning,
@@ -4267,6 +4296,7 @@ bool mattack::mon_leech_evolution( monster *z )
     }
     if( !is_queen ) {
         if( queens.empty() ) {
+            const realtime::evolution::watch growth( *z );
             z->poly( mon_leech_blossom );
             z->set_hp( z->get_hp_max() );
             add_msg_if_player_sees( *z, m_warning, _( "The %s blooms into flowers!" ), z->name() );
@@ -4727,6 +4757,13 @@ bool mattack::suicide( monster *z )
     if( realtime::creature_progress::decision::prepare_special( *z, target, 100 ) ) {
         return true;
     }
+#if defined(TILES) && ( defined(ENABLE_FP3D_CREATURE_ATTACK) || defined(ENABLE_FP3D) )
+    if( get_creature_tracker().continuous_projection() && !z->is_hallucination() &&
+        z->type->id.str() != "mon_spider_cellar_leg" ) {
+        const bool gas = z->type->id.str().find( "gasbag" ) != std::string::npos;
+        fp3d_spell_fx::detonate( z->pos_abs(), gas ? fp3d_spell_fx::element::acid : fp3d_spell_fx::element::fire );
+    }
+#endif
     z->die( &here, z );
 
     return false;
@@ -4776,6 +4813,14 @@ bool mattack::kamikaze( monster *z )
     // HACK: HORRIBLE HACK ALERT! Remove the following code completely once we have working monster inventory processing
     if( z->has_effect( effect_countdown ) ) {
         if( z->get_effect( effect_countdown ).get_duration() == 1_turns ) {
+#if defined(TILES) && ( defined(ENABLE_FP3D_CREATURE_ATTACK) || defined(ENABLE_FP3D) )
+            if( get_creature_tracker().continuous_projection() && !z->is_hallucination() ) {
+                using fp3d_spell_fx::element;
+                const auto &id = z->type->id.str();
+                fp3d_spell_fx::detonate( z->pos_abs(), id == "mon_EMP_hack" ? element::electric :
+                                         id == "mon_gasbomb_hack" ? element::acid : element::fire );
+            }
+#endif
             z->die( &here, nullptr );
             // Timer is out, detonate
             item i_explodes( act_bomb_type, calendar::turn );

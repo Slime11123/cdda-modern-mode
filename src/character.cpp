@@ -4732,7 +4732,13 @@ void Character::mod_stored_calories( int ncal, const bool ignore_weariness )
     }
 
     if( !ignore_weariness ) {
-        activity_history.calorie_adjust( ncal );
+        // Scale only the exertion recorded for realtime players. Food intake,
+        // actual energy use and the native recovery rate stay unchanged.
+        constexpr double realtime_weariness_rate = 0.85;
+        const bool reduced_cost = ncal < 0 && is_avatar() && g &&
+                                  get_creature_tracker().continuous_projection();
+        activity_history.calorie_adjust( reduced_cost ?
+                                         static_cast<int>( std::lround( ncal * realtime_weariness_rate ) ) : ncal );
     }
     if( ncal < 0 || std::numeric_limits<int>::max() - ncal > stored_calories ) {
         set_stored_calories( stored_calories + ncal );

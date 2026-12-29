@@ -4000,16 +4000,24 @@ int64_t vehicle::fuel_left( map &here, const itype_id &ftype,
     //muscle engines have infinite fuel
     if( ftype == fuel_type_muscle ) {
         Character *driver = get_driver( here );
-        if( !driver ) {
-            // FIXME: Should return fl, not arbitrarily assume player
-            driver = &get_player_character();
+        int station = -1;
+        if( get_creature_tracker().continuous_projection() ) {
+            // A rotated hull can project the bow and the paddler onto the
+            // same tile. Only the occupied driving mount supplies muscle power.
+            if( !driver || !driver->in_vehicle ) {
+                return fl;
+            }
+            station = realtime::passenger_seat( *this, *driver );
+        } else {
+            if( !driver ) {
+                driver = &get_player_character();
+            }
+            if( const auto vp = here.veh_at( driver->pos_bub( here ) ); vp && &vp->vehicle() == this ) {
+                station = vp->part_index();
+            }
         }
-        const optional_vpart_position vp = here.veh_at( driver->pos_bub( here ) );
-
-        //if the engine in the tile is a muscle engine, and someone is ready to control this vehicle
-        // TODO: Allow NPCs to power those
-        if( vp && &vp->vehicle() == this && driver ) {
-            const int p = avail_part_with_feature( vp->part_index(), VPFLAG_ENGINE );
+        if( station >= 0 ) {
+            const int p = avail_part_with_feature( station, VPFLAG_ENGINE );
             if( p >= 0 ) {
                 const vehicle_part &vp = parts[p];
                 const vpart_info &vpi = vp.info();

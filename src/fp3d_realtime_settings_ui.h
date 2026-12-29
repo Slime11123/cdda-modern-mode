@@ -27,8 +27,8 @@ inline result draw( world_simulation_settings &draft )
                                 "##rate", ImGuiKey_I, draft.interaction_rate,
                                 world_simulation_settings::max_interaction_rate );
     ImGui::TextWrapped( "%s", text(
-        "Scales illness, healing, pain relief, withdrawal, medicine and prolonged effects. Jobs under 2s are instant, others take at least 2s.",
-        "按现实秒缩短疾病、中毒、药效、戒断和长时状态，调节缓痛与伤口恢复速度。互动原本不足 2 秒即时完成，其余至少用现实 2 秒。" ) );
+        "Jobs use a fixed 50-minute day, then divide by this speed. Jobs originally under 2s are instant, others take at least 2s. Health and drug effects use only the multiplier.",
+        "工作按固定 50 分钟一天换算，再除以倍率。原耗时不足 2 秒即时完成，其余至少用现实 2 秒。疾病、中毒、药效、戒断、缓痛、恢复及长时状态只应用倍率。" ) );
     ImGui::Spacing();
     const bool day_ok = number( text( "[T] Real minutes per game day", "[T] 游戏一天对应的现实分钟数" ),
                                "##day", ImGuiKey_T, draft.day_minutes, world_simulation_settings::max_day_minutes );

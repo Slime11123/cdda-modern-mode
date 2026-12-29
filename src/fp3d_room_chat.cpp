@@ -379,7 +379,8 @@ static std::string command_verb( const std::string &text )
         return {};
     }
     const auto verb = text.substr( first, text.find( ' ', first ) - first );
-    return verb == "/tp" || verb == "/kick" || verb == "/setspawn" ? verb : std::string();
+    return verb == "/tp" || verb == "/kick" || verb == "/kill" || verb == "/setspawn" ?
+           verb : std::string();
 }
 
 std::optional<host_command> parse_command( const std::string &text, const fp3d_eos::lobby_view &room )
@@ -388,8 +389,8 @@ std::optional<host_command> parse_command( const std::string &text, const fp3d_e
     if( verb.empty() ) {
         return std::nullopt;
     }
+    using action = host_command::action;
     host_command result;
-    result.kick = verb == "/kick";
     if( !room.host || room.members.empty() || !room.members.front().host ||
         !room.members.front().self ) {
         result.error = fp3d_ui::text( "Only the host can use this command.", "仅房主可使用此指令。" );
@@ -400,14 +401,24 @@ std::optional<host_command> parse_command( const std::string &text, const fp3d_e
         if( args.find_first_not_of( ' ' ) != std::string::npos ) {
             result.error = fp3d_ui::text( "Usage: /setspawn", "用法：/setspawn" );
         } else {
-            result.set_spawn = true;
+            result.kind = action::set_spawn;
             result.source = room.members.front().connection_id;
         }
         return result;
     }
+    if( verb == "/kick" ) {
+        result.kind = action::kick;
+    } else if( verb == "/kill" ) {
+        result.kind = action::kill;
+    }
     if( args.find_first_not_of( ' ' ) == std::string::npos ) {
-        result.error = result.kick ? fp3d_ui::text( "Usage: /kick name", "用法：/kick 玩家名" ) :
-                       fp3d_ui::text( "Usage: /tp [from] to", "用法：/tp 玩家名 或 /tp 玩家名A 玩家名B" );
+        if( result.kind == action::kill ) {
+            result.error = fp3d_ui::text( "Usage: /kill name", "用法：/kill 玩家名" );
+        } else if( result.kind == action::kick ) {
+            result.error = fp3d_ui::text( "Usage: /kick name", "用法：/kick 玩家名" );
+        } else {
+            result.error = fp3d_ui::text( "Usage: /tp [from] to", "用法：/tp 玩家名 或 /tp 玩家名A 玩家名B" );
+        }
         return result;
     }
     // Try whole nicknames before assuming a space separates two players.
@@ -427,7 +438,7 @@ std::optional<host_command> parse_command( const std::string &text, const fp3d_e
             choices.emplace_back( &room.members.front(), &to );
         }
     }
-    if( !result.kick ) {
+    if( result.kind == action::teleport ) {
         for( size_t i = 1; i < args.size(); ++i ) {
             if( args[i] != ' ' || args[i - 1] == ' ' ) {
                 continue;
@@ -450,9 +461,9 @@ std::optional<host_command> parse_command( const std::string &text, const fp3d_e
                                       "昵称有歧义。含空格的名字请加英文双引号，重名请先改名。" );
     } else {
         const auto [from, to] = choices.front();
-        if( result.kick && ( to->host || to->self ) ) {
+        if( result.kind == action::kick && ( to->host || to->self ) ) {
             result.error = fp3d_ui::text( "You cannot kick the host.", "不能踢出房主。" );
-        } else if( from == to ) {
+        } else if( result.kind == action::teleport && from == to ) {
             result.error = fp3d_ui::text( "Choose two different players.", "不能传送到自己身边。" );
         } else if( from->connection_id.empty() || to->connection_id.empty() ) {
             result.error = fp3d_ui::text( "Player is not connected.", "玩家尚未连接。" );
@@ -585,6 +596,7 @@ bool input( const SDL_Event &event, pointer_target hit )
                 append( "", "", text( "/tp A B  Move A near B", "/tp A B  把 A 传送到 B 身边" ) );
                 append( "", "", text( "/kick name  Remove player", "/kick 玩家  踢出房间" ) );
                 append( "", "", text( "/setspawn  Set world spawn here", "/setspawn  设此处为世界重生点" ) );
+                append( "", "", text( "/kill name  Kill player immediately", "/kill 玩家名  立即杀死玩家" ) );
                 state.editing = false;
                 state.draft.clear();
                 latest();

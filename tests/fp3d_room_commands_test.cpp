@@ -23,6 +23,7 @@
 #include "creature_tracker.h"
 #include "current_map.h"
 #include "fp3d_admission.h"
+#include "fp3d_respawn.h"
 #include "fp3d_spawn.h"
 #include "fp3d_window_status.h"
 #include "fp3d_peer_inventory.h"
@@ -42,6 +43,7 @@
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_spell_mode.h"
+#include "fp3d_spell_fx.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_hud_layout.h"
 #include "catacharset.h"
@@ -94,11 +96,12 @@ TEST_CASE( "room_help_is_local_and_history_controls_are_scoped", "[mp_chat][mp_h
     enter_room_chat( "/help" );
     CHECK_FALSE( chat::take_command() );
     const auto all = chat::lines( 100, 20 );
-    REQUIRE( all.size() == 5 );
+    REQUIRE( all.size() == 6 );
     CHECK( all[1].text.find( "/tp " ) != std::string::npos );
     CHECK( all[2].text.find( "/tp A B" ) != std::string::npos );
     CHECK( all[3].text.find( "/kick " ) != std::string::npos );
     CHECK( all[4].text.find( "/setspawn" ) != std::string::npos );
+    CHECK( all[5].text.find( "/kill " ) != std::string::npos );
     REQUIRE( chat::lines( 100, 2 ).size() == 2 );
     SDL_Event wheel{};
     wheel.type = SDL_EVENT_MOUSE_WHEEL;
@@ -107,7 +110,7 @@ TEST_CASE( "room_help_is_local_and_history_controls_are_scoped", "[mp_chat][mp_h
     CHECK_FALSE( chat::reading_history() );
     REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
     CHECK( chat::reading_history() );
-    CHECK( chat::lines( 100, 2 ).back().text == all[3].text );
+    CHECK( chat::lines( 100, 2 ).back().text == all[4].text );
     wheel.wheel.y = -1;
     REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
     CHECK_FALSE( chat::reading_history() );
@@ -115,7 +118,7 @@ TEST_CASE( "room_help_is_local_and_history_controls_are_scoped", "[mp_chat][mp_h
     REQUIRE( chat::input( wheel, chat::pointer_target::history ) );
     CHECK( chat::reading_history() );
     chat::notice( "new arrival" );
-    CHECK( chat::lines( 100, 2 ).back().text == all[3].text );
+    CHECK( chat::lines( 100, 2 ).back().text == all[4].text );
     SDL_Event click{};
     click.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
     click.button.button = SDL_BUTTON_LEFT;
@@ -129,7 +132,7 @@ TEST_CASE( "room_help_is_local_and_history_controls_are_scoped", "[mp_chat][mp_h
 TEST_CASE( "new_world_rate_and_legacy_settings_are_independent", "[mp_help][simulation_mode]" )
 {
     WORLD world( "test-new-room" );
-    CHECK( world.simulation_settings().interaction_rate == 20 );
+    CHECK( world.simulation_settings().interaction_rate == 5 );
     world.load_options( json_loader::from_string( R"([
         {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
         {"name":"REALTIME_INTERACTION_RATE","value":"13"}
@@ -150,7 +153,8 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     CHECK_FALSE( chat::parse_command( "/tps hello", room ) );
     auto cmd = chat::parse_command( "/tp 小明", room );
     REQUIRE( cmd );
-    CHECK_FALSE( cmd->kick );
+    using action = chat::host_command::action;
+    CHECK( cmd->kind == action::teleport );
     CHECK( cmd->source == "host" );
     CHECK( cmd->destination == "one" );
     cmd = chat::parse_command( "/tp   Blue Fox   小明 ", room );
@@ -163,7 +167,7 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     CHECK( cmd->destination == "host" );
     cmd = chat::parse_command( "/kick Blue Fox", room );
     REQUIRE( cmd );
-    CHECK( cmd->kick );
+    CHECK( cmd->kind == action::kick );
     CHECK( cmd->destination == "two" );
     const auto denied = [&]( const std::string &input ) {
         CAPTURE( input );
@@ -174,11 +178,26 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     };
     cmd = chat::parse_command( "  /setspawn  ", room );
     REQUIRE( cmd );
-    CHECK( cmd->set_spawn );
+    CHECK( cmd->kind == action::set_spawn );
     CHECK( cmd->source == "host" );
     CHECK( cmd->error.empty() );
     denied( "/setspawn 小明" );
     CHECK_FALSE( chat::parse_command( "/setspawnx", room ) );
+    CHECK_FALSE( chat::parse_command( "/killx 小明", room ) );
+    cmd = chat::parse_command( "  /kill 小明  ", room );
+    REQUIRE( cmd );
+    CHECK( cmd->kind == action::kill );
+    CHECK( cmd->source == "host" );
+    CHECK( cmd->destination == "one" );
+    cmd = chat::parse_command( R"(/kill "Blue Fox")", room );
+    REQUIRE( cmd );
+    CHECK( cmd->destination == "two" );
+    cmd = chat::parse_command( "/kill 房主", room );
+    REQUIRE( cmd );
+    CHECK( cmd->destination == "host" );
+    denied( "/kill " );
+    denied( "/kill nobody" );
+    denied( "/kill 房主 小明" );
     denied( "/kick 房主" );
     denied( "/tp 房主" );
     denied( "/tp 小明 小明" );
@@ -191,9 +210,11 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     REQUIRE( cmd );
     CHECK( cmd->destination == "one" );
     room.members.push_back( { "小明", false, false, "e", "four" } );
+    denied( "/kill 小明" );
     denied( "/kick 小明" );
     denied( "/tp 小明" );
     room.host = false;
+    denied( "/kill 房主" );
     denied( "/setspawn" );
     denied( "/kick Blue Fox" );
     denied( "/tp Blue Fox" );
@@ -204,6 +225,7 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     CHECK_FALSE( chat::lines( 100 ).empty() );
     chat::begin( {} );
     chat::add( "one", 12 );
+    chat::accept( "one", "/kill 房主" );
     chat::accept( "one", "/tp 房主 小明" );
     CHECK_FALSE( chat::take_command() );
     CHECK( chat::lines( 100 ).empty() );
@@ -688,6 +710,14 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                     REQUIRE( remote );
                     REQUIRE( remote->get_wielded_item() );
                     REQUIRE( remote->get_wielded_item()->only_item().charges == 2 );
+                    // Both directions share a creature delta, independently of
+                    // the held-item update and each player's private preview.
+                    const spell missile( spell_id( "magic_missile" ) );
+                    fp3d_spell_fx::reset();
+                    fp3d_spell_fx::cast( missile, host, remote->pos_bub() );
+                    fp3d_spell_fx::cast( missile, *remote, host.pos_bub() );
+                    REQUIRE( fp3d_spell_fx::local.size() == 2 );
+                    CHECK( fp3d_spell_fx::local.back().to == host.pos_abs() );
                     remote->set_wielded_item( apple );
                     switched = true;
                 }
@@ -702,7 +732,9 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                     REQUIRE( remote );
                     sim.set_room_work_clock( true );
                     host.assign_activity( activity_id( "ACT_WAIT" ), to_moves<int>( 2_minutes ), 0 );
-                    remote->assign_activity( activity_id( "ACT_WAIT" ), to_moves<int>( 5_minutes ), 0 );
+                    // Run a calendar wait beside a ten-second job on the legacy 10x room.
+                    remote->assign_activity( activity_id( "ACT_DATA_HANDLING" ), to_moves<int>( 48_minutes ) );
+                    CHECK( sim.remaining_for( *remote ) == 10s );
                     timed_work = true;
                 }
                 if( line.text.find( "verified-room-menu" ) != std::string::npos ) {
@@ -733,6 +765,37 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK( car->boarded_parts().size() == 2 );
         CHECK_FALSE( host.get_wielded_item() );
         CHECK_FALSE( host.maybe_get_value( "fp3d_auto_stairs" ) );
+
+        // The room nickname is Guest, the character name is Reader. Exercise
+        // the real command queue, passenger cleanup and guest respawn request.
+        auto *remote = realtime::guest_at( guest.pos_abs() );
+        REQUIRE( remote );
+        REQUIRE_FALSE( host.is_dead_state() );
+        REQUIRE_FALSE( chat::take_command() );
+        enter_room_chat( "/kill Guest" );
+        server.checkpoint_changes( false );
+        REQUIRE( remote->is_dead_state() );
+        CHECK( awaiting_respawn( *remote ) );
+        CHECK_FALSE( remote->in_vehicle );
+        CHECK_FALSE( remote->activity );
+        CHECK_FALSE( host.is_dead_state() );
+        CHECK( host.in_vehicle );
+        CHECK( server.living_players().size() == 1 );
+        REQUIRE( wait_for( [&] {
+            server.service();
+            server.checkpoint_changes( false );
+            for( const auto &line : chat::lines( 120 ) ) {
+                if( line.text.find( "verified-room-kill" ) != std::string::npos ) {
+                    return true;
+                }
+            }
+            return false;
+        }, 10s ) );
+        REQUIRE( view().members.size() == 2 );
+        CHECK( server.living_players().size() == 2 );
+        CHECK_FALSE( host.is_dead_state() );
+        CHECK( host.in_vehicle );
+        std::cout << "loopback host killed Guest and kept both players connected" << std::endl;
         return;
     }
 
@@ -959,6 +1022,15 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         receive( [&] { return screen.hud.held_item_icon.id == "apple"; } );
         CHECK_FALSE( selected );
         CHECK_FALSE( screen.visible_spell_overlay() );
+        receive( [&] { return screen.spell_effects.size() >= 2; } );
+        REQUIRE( screen.spell_effects.size() == 2 );
+        const auto &first = screen.spell_effects.front();
+        const auto &second = screen.spell_effects.back();
+        CHECK( first.color == fp3d_spell_fx::element::arcane );
+        CHECK( first.from == second.to );
+        CHECK( first.to == second.from );
+        CHECK( first.from != first.to );
+        std::cout << "loopback guest received both visible spell effects once" << std::endl;
         std::cout << "loopback guest cleared the flask after a held-item update" << std::endl;
     }
     // Exercise the real admission queue and the resulting host acknowledgement
@@ -1236,9 +1308,33 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     receive( [&] { return screen.work && screen.work->accelerated; } );
     receive( [&] { return screen.work && !screen.work->speed_offer; } );
     CHECK_FALSE( screen.work->accelerated );
-    CHECK( screen.work_id == "ACT_WAIT" );
+    CHECK( screen.work_id == "ACT_DATA_HANDLING" );
     std::cout << "loopback guest started acceleration and returned to normal mid-job" << std::endl;
+    enter_room_chat( "/kill Host" );
+    CHECK_FALSE( chat::take_command() );
+    REQUIRE( send_message( key, fp3d_net::kind::chat, "/kill Host" ) );
     REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-room-menu" ) );
+    const auto guest_status = []( chat::presence status ) {
+        const auto &rows = chat::players();
+        return rows.size() == 2 && rows.front().host && !rows.front().self &&
+               rows.front().status == chat::presence::online && rows.back().self &&
+               rows.back().status == status;
+    };
+    receive( [&] { return screen.death_tick && guest_status( chat::presence::respawn ); } );
+    REQUIRE( screen.respawning );
+    REQUIRE( screen.living.size() == 1 );
+    CHECK( screen.living.front().first == 1 );
+    CHECK_FALSE( screen.work );
+    REQUIRE( send_message( key, fp3d_net::kind::interact,
+                           R"(respawn:{"death":)" + std::to_string( screen.death_tick ) +
+                           R"(,"near":1})" ) );
+    receive( [&] { return !screen.death_tick && guest_status( chat::presence::online ); } );
+    CHECK_FALSE( screen.respawning );
+    CHECK_FALSE( screen.respawn_failed );
+    CHECK( view().members.size() == 2 );
+    std::this_thread::sleep_for( 510ms );
+    REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-room-kill" ) );
+    std::cout << "loopback guest saw death and respawned near Host" << std::endl;
     REQUIRE( wait_for( [] { return view().error == issue::closed; }, 10s ) );
 }
 
@@ -1339,6 +1435,29 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         CHECK( ( notices.back().text.find( "已更改世界重生点" ) != std::string::npos ||
                  notices.back().text.find( "World spawn updated" ) != std::string::npos ) );
         // Chat throttles consecutive submissions, including host commands.
+        const auto issue_command = [&]( const char *command ) {
+            std::this_thread::sleep_for( 510ms );
+            enter_room_chat( command );
+            server.checkpoint_changes( host.is_dead_state() );
+        };
+        issue_command( "/kill removed" ); // In the lobby, no character admitted.
+        REQUIRE_FALSE( host.is_dead_state() );
+        REQUIRE( view().members.size() == 3 );
+        issue_command( "/kill Host" );
+        REQUIRE( host.is_dead_state() );
+        server.checkpoint_changes( true );
+        REQUIRE( awaiting_respawn( host ) );
+        issue_command( "/kill Host" );
+        REQUIRE( awaiting_respawn( host ) );
+        const auto repeated = chat::lines( 100 );
+        REQUIRE_FALSE( repeated.empty() );
+        CHECK( repeated.back().text.find( fp3d_ui::text( " is already dead.", " 已经死亡。" ) ) !=
+               std::string::npos );
+        REQUIRE( server.try_respawn( 1, 0 ) );
+        CHECK_FALSE( host.is_dead_state() );
+        CHECK_FALSE( awaiting_respawn( host ) );
+        REQUIRE( view().members.size() == 3 );
+        std::cout << "loopback host killed self and respawned without closing room" << std::endl;
         std::this_thread::sleep_for( 510ms );
         enter_room_chat( "/kick removed" );
         server.checkpoint_changes( false );

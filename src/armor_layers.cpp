@@ -631,6 +631,33 @@ bool outfit::shift_layer( Character &guy, const item &piece, bool outward )
     return true;
 }
 
+bool outfit::move_layer_to( Character &guy, const item &piece, const item &target )
+{
+    if( &guy.worn != this || &piece == &target ) {
+        return false;
+    }
+    auto from = worn.end();
+    auto to = worn.end();
+    for( auto it = worn.begin(); it != worn.end(); ++it ) {
+        if( &*it == &piece ) {
+            from = it;
+        } else if( &*it == &target ) {
+            to = it;
+        }
+        if( from == worn.end() && to == worn.end() ) {
+            continue;
+        }
+        if( it->has_flag( flag_INTEGRATED ) ) {
+            return false;
+        }
+        if( from != worn.end() && to != worn.end() ) {
+            shift_worn( guy, worn, it == to ? std::next( to ) : to, from );
+            return true;
+        }
+    }
+    return false;
+}
+
 void outfit::sort_by_layer( Character &guy )
 {
     worn.sort( []( const item &l, const item &r ) {

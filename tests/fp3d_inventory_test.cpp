@@ -4,8 +4,11 @@
 #include "fp3d_drink.h"
 #include "realtime_creature_progress.h"
 #include "realtime_attack_style.h"
+#include "realtime_attack_actor.h"
+#include "monstergenerator.h"
 #include "fp3d_attack_bar.h"
 #include "fp3d_creature_motion.h"
+#include "fp3d_evolution.h"
 #include "fp3d_placement.h"
 #include "fp3d_hotbar.h"
 #include "fp3d_peer_inventory.h"
@@ -18,10 +21,13 @@
 #include "filesystem.h"
 #include "fp3d_ui_language.h"
 #include "realtime_item_work.h"
+#include "realtime_work_display.h"
 #include "fp3d_hud.h"
 #include "fp3d_realtime_approach.h"
 #include "activity_actor_definitions.h"
 #include "recipe_dictionary.h"
+#include "recipe.h"
+#include "worldfactory.h"
 #include "fp3d_crafting.h"
 #include "fp3d_construction.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -250,6 +256,282 @@ TEST_CASE( "realtime_creature_progress_reaches_the_observer", "[creature_bar]" )
         previous = frame;
     }
     FAIL( "No two active simulation steps were observed" );
+}
+
+TEST_CASE( "live_evolution_requires_a_witness_and_a_changed_appearance", "[monster_evolution]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    const int mode = GENERATE( 0, 1, 2, 3 );
+    CAPTURE( mode );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87402 ) );
+    guest.name = "Observer";
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    guest.setpos( here, tripoint_bub_ms( 65, 63, 0 ) );
+    const override_option evo( "EVOLUTION_INVERSE_MULTIPLIER", "1.0" );
+    const override_option no_attack( "FP3D_CREATURE_ATTACK_ANIMATION", "false" );
+    const override_option no_fall( "FP3D_MONSTER_FALL", "false" );
+    const override_option enabled( "FP3D_MONSTER_EVOLUTION", mode == 2 ? "false" : "true" );
+    auto &z = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 69, 65, 0 ) );
+    auto &master = spawn_test_monster( "mon_zombie_master", tripoint_bub_ms( 70, 65, 0 ) );
+    master.set_special( "UPGRADE", 1000 );
+    z.allow_upgrade();
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope cleanup( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    peer_view client;
+    creature_frame prev;
+    const auto &viewer = mode ? guest : host;
+    for( int tick = 1; tick <= 180; ++tick ) {
+        if( tick == 21 && mode != 3 ) {
+            master.set_special( "UPGRADE", 0 );
+        }
+        sim.step( 25ms, {} );
+        const auto id = z.realtime_entity_id();
+        REQUIRE( id );
+        const auto snap = creature_frame::capture( viewer, tick );
+        const override_option receiving( "FP3D_MONSTER_EVOLUTION", mode == 1 ? "false" : "true" );
+        REQUIRE( client.apply_creatures( snap.encode( prev ) ) );
+        REQUIRE( client.creatures.count( id ) );
+        const auto &actor = client.creatures.at( id );
+        const std::string name = actor.layers.front();
+        REQUIRE( host.sees( here, z ) );
+        REQUIRE( name == z.type->id.str() );
+        const auto *local = evolution::lookup( id, name, true );
+        if( name == "mon_zombie" ) {
+            REQUIRE_FALSE( local );
+            REQUIRE_FALSE( actor.evolving );
+            prev = snap;
+            continue;
+        }
+        REQUIRE( tick > 20 );
+        REQUIRE( mode != 3 );
+        CHECK_FALSE( master.special_available( "UPGRADE" ) );
+        CAPTURE( snap.rows.at( id ), local != nullptr, evolution::lookup( id, name, false ) != nullptr );
+        REQUIRE( actor.evolving );
+        CHECK( actor.evolution.from == ( mode == 1 ? "" : "mon_zombie" ) );
+        CHECK( ( local != nullptr ) == ( mode != 2 ) );
+        if( local ) {
+            CHECK( local->from == "mon_zombie" );
+            CHECK( local->frame( local->start ) == evolution::first );
+            CHECK( local->frame( local->start + evolution::duration ) == -1 );
+        }
+        // A new viewer receiving exactly the same state never learns the old form.
+        peer_view late;
+        REQUIRE( late.apply_creatures( snap.encode( {} ) ) );
+        CHECK( late.creatures.at( id ).evolution.from.empty() );
+        const auto start = actor.evolution.start;
+        const auto repeated = creature_frame::capture( viewer, tick + 1 );
+        REQUIRE( client.apply_creatures( repeated.encode( snap ) ) );
+        CHECK( client.creatures.at( id ).evolution.start == start );
+        evolution::clear();
+        CHECK_FALSE( evolution::lookup( id, name, false ) );
+        return;
+    }
+    CHECK( mode == 3 );
+}
+
+TEST_CASE( "evolution_mesh_keeps_both_native_endpoints", "[monster_evolution]" )
+{
+    namespace e = fp3d_evolution;
+    const auto a = fp3d_creature_attack::trace( 32, 32, 0, []( int x, int y ) {
+        return x > 11 && x < 23 && y >= 4;
+    } );
+    const auto b = fp3d_creature_attack::trace( 64, 80, 0, []( int x, int y ) {
+        return x > 12 && x < 56 && y >= 17;
+    } );
+    const bool left = GENERATE( false, true );
+    bool mixed = false;
+    for( int t = 0; t < realtime::evolution::steps; ++t ) {
+        const auto pose = e::draw( { a, { 0, 0, 32, 32 } }, { b, { -16, -48, 64, 80 } },
+                                   realtime::evolution::first + t );
+        const auto &src = pose.parts[0], &dst = pose.parts[1];
+        CHECK_FALSE( ( src.strips.empty() && dst.strips.empty() ) );
+        mixed |= !src.strips.empty() && !dst.strips.empty();
+        if( t == 0 || t == realtime::evolution::steps - 1 ) {
+            REQUIRE( pose.parts[t == 0].strips.empty() );
+            REQUIRE( pose.parts[t != 0].strips.size() == 1 );
+            pose.parts[t != 0].mesh( left, []( float u, float v, float x, float y ) {
+                CHECK( u == x );
+                CHECK( v == y );
+            } );
+        }
+    }
+    CHECK( mixed );
+}
+
+TEST_CASE( "monster_death_uses_witnessed_authority_and_local_settings", "[monster_life]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    const int mode = GENERATE( 0, 1, 2 );
+    CAPTURE( mode );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87632 ) );
+    guest.name = "Observer";
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    guest.setpos( here, tripoint_bub_ms( 65, 66, 0 ) );
+    auto &body = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 68, 65, 0 ) );
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope cleanup( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    const override_option enabled( "FP3D_MONSTER_DEATH", mode == 2 ? "false" : "true" );
+    sim.step( 50ms, {} );
+    const avatar &viewer = mode ? guest : host;
+    const auto id = body.realtime_entity_id();
+    REQUIRE( id != 0 );
+    const auto before = creature_frame::capture( viewer, 1 );
+    peer_view client;
+    REQUIRE( client.apply_creatures( before.encode( {} ) ) );
+    REQUIRE( client.creatures.count( id ) );
+    const auto where = body.pos_abs();
+    body.set_hp( 0 );
+    body.die( &here, &host );
+    const auto after = creature_frame::capture( viewer, 2 );
+    const auto delta = after.encode( before );
+    CHECK( life::local.size() == ( mode == 2 ? 0U : 1U ) );
+    REQUIRE_FALSE( after.rows.count( id ) );
+    const override_option receiving( "FP3D_MONSTER_DEATH", mode == 2 ? "true" : "false" );
+    REQUIRE( client.apply_creatures( delta ) );
+    CHECK_FALSE( client.creatures.count( id ) );
+    CHECK( client.collapses.size() == ( mode == 2 ? 1U : 0U ) );
+    const auto &active = mode == 2 ? client.collapses : life::local;
+    REQUIRE( active.size() == 1 );
+    const auto &picture = active.front();
+    CHECK( picture.position == where );
+    CHECK( picture.entity == id );
+    CHECK( picture.frame( picture.start ) == life::collapse );
+    CHECK( picture.covers( where, "corpse_mon_zombie", picture.start + 350ms ) );
+    CHECK_FALSE( picture.covers( where, "corpse_mon_dog", picture.start + 350ms ) );
+    CHECK( picture.frame( picture.start + life::duration ) < 0 );
+    peer_view late;
+    REQUIRE( late.apply_creatures( after.encode( {} ) ) );
+    CHECK( late.collapses.empty() );
+}
+
+TEST_CASE( "successful_corpse_revival_only_replaces_the_initial_knockdown", "[monster_life]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    avatar &host = get_avatar();
+    map &here = get_map();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const tripoint_bub_ms at( 67, 65, 0 );
+    host.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const bool new_game = g->new_game;
+    on_out_of_scope restore_game( [new_game] { g->new_game = new_game; } );
+    g->new_game = false;
+    item corpse = item::make_corpse( mtype_id( "mon_zombie" ), calendar::turn );
+    REQUIRE_FALSE( g->revive_corpse( host.pos_bub( here ), corpse, 0 ) );
+    CHECK( life::revived.empty() );
+    REQUIRE( g->revive_corpse( at, corpse, 0 ) );
+    auto *zombie = get_creature_tracker().creature_at<monster>( at );
+    REQUIRE( zombie );
+    CHECK( life::revived.count( zombie ) );
+    const efftype_id down( "downed" );
+    REQUIRE( zombie->has_effect( down ) );
+    const int release = GENERATE( 0, 1, 2 );
+    CAPTURE( release );
+    const bool immediate = release == 1;
+    const override_option revival( "FP3D_CORPSE_REVIVAL", "true" );
+    if( immediate ) {
+        zombie->remove_effect( down );
+    } else if( release == 2 ) {
+        // Simulate a delayed successful stand after a permanent hold.
+        zombie->realtime_next_decision = 5s;
+    } else {
+        zombie->get_effect( down ).unpause_effect();
+        zombie->set_value( "modern_down_ms", 2000.0 );
+    }
+    peer_view client;
+    creature_frame previous;
+    bool rising = false, hold = false, stood = false;
+    for( int tick = 1; tick <= 150; ++tick ) {
+        if( release == 2 && tick == 25 ) {
+            REQUIRE( zombie->has_effect( down ) );
+            zombie->remove_effect( down );
+        }
+        sim.step( 50ms, {} );
+        const auto id = zombie->realtime_entity_id();
+        REQUIRE( id != 0 );
+        const auto frame = creature_frame::capture( host, tick );
+        REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
+        REQUIRE( client.creatures.count( id ) );
+        const int phase = client.creatures.at( id ).fall_frame;
+        if( immediate ) {
+            CHECK_FALSE( zombie->has_effect( down ) );
+        }
+        if( !zombie->has_effect( down ) && phase == -1 ) {
+            CHECK_FALSE( life::revived.count( zombie ) );
+            stood = true;
+            break;
+        }
+        REQUIRE( phase == life::pose( zombie, id ) );
+        REQUIRE( life::rising( phase ) );
+        CHECK( life::select( phase, false, false ) == -1 );
+        CHECK( life::select( phase, false, true ) == monster_fall::pose( id ) );
+        CHECK( life::select( phase, true, false ) == phase );
+        hold |= phase >= life::rise + 9 && phase <= life::rise + 11;
+        rising |= phase >= life::rise + 23;
+        previous = frame;
+    }
+    CHECK( hold );
+    CHECK( rising );
+    CHECK( stood );
+    CHECK_FALSE( life::revived.count( zombie ) );
+    zombie->add_effect( down, 2_turns );
+    sim.step( 50ms, {} );
+    CHECK_FALSE( life::rising( life::pose( zombie, zombie->realtime_entity_id() ) ) );
 }
 
 TEST_CASE( "monster_falls_use_the_local_tileset_and_skin", "[zombie_fall]" )
@@ -582,13 +864,17 @@ TEST_CASE( "udp_nonhuman_attack_poses_survive_deltas_and_late_join", "[zombie_at
     REQUIRE( a != 0 );
     REQUIRE( b != 0 );
     override_option hide_locally( "FP3D_CREATURE_ATTACK_ANIMATION", "false" );
-    creature_progress::actions[a] = { 0ms, 400ms, .7f, true, monster_attack::bite };
+    const int style = GENERATE( int( monster_attack::bite ), int( monster_attack::acid_spray ),
+                                int( monster_attack::scream ), int( monster_attack::discharge ),
+                                int( monster_attack::detonate ), int( monster_attack::shoot ),
+                                int( monster_attack::cast_spell ), int( monster_attack::zombie_voice ) );
+    creature_progress::actions[a] = { 0ms, 400ms, .7f, true, style };
     creature_progress::actions[b] = { 0ms, 400ms, .7f, true, monster_attack::rake };
     peer_view viewer;
     creature_frame previous;
     for( int tick = 1; tick <= 4; ++tick ) {
         if( tick == 2 ) {
-            creature_progress::cooldown( a, 400ms, 1000ms, monster_attack::bite );
+            creature_progress::cooldown( a, 400ms, 1000ms, style );
             creature_progress::actions.erase( b );
         } else if( tick > 2 ) {
             creature_progress::begin_step( tick == 3 ? 700ms : 1000ms );
@@ -613,6 +899,305 @@ TEST_CASE( "udp_nonhuman_attack_poses_survive_deltas_and_late_join", "[zombie_at
     }
 }
 
+TEST_CASE( "resolved_creature_skills_have_poses_in_every_supported_pack", "[special_cast][skill_catalog]" )
+{
+    namespace a = realtime::monster_attack;
+    namespace p = fp3d_creature_attack;
+    for( const char *pack : { "UNDEAD_PEOPLE_BASE", "UltimateCataclysm", "Alternative Ultica", "Chibi_Ultica" } ) {
+        REQUIRE( p::supports( pack ) );
+    }
+    CHECK_FALSE( p::supports( "RetroDays" ) );
+    int checked = 0;
+    std::set<int> seen;
+    for( const auto &type : MonsterGenerator::generator().get_all_mtypes() ) {
+        for( const auto &entry : type.special_attacks ) {
+            CAPTURE( type.id.str(), entry.first );
+            const int action = realtime::attack_animation( type, entry.first );
+            REQUIRE( action >= 0 );
+            REQUIRE( action < a::count );
+            ++checked;
+            seen.insert( action );
+        }
+    }
+    CHECK( checked > 1000 );
+    for( int action : seen ) {
+        CAPTURE( action );
+        const int base = a::first + action * a::span;
+        for( int tick : { 0, 20, 50 } ) {
+            int marks = 0;
+            p::cast_fx( p::glyph, base + tick, false, [&]( p::accent ) { ++marks; } );
+            CHECK( ( marks > 0 ) == ( tick == 20 && action != a::zombie_voice ) );
+            int corners = 0;
+            p::mesh( p::glyph, base + tick, false, [&]( float u, float v, float x, float y ) {
+                CHECK( u == x );
+                CHECK( v == y );
+                ++corners;
+            } );
+            CHECK( corners == 4 );
+        }
+    }
+    CHECK( a::named_special( "RESURRECT" ) == a::revive );
+    CHECK( a::named_special( "UPGRADE" ) == a::empower );
+    CHECK( a::named_special( "SPLIT" ) == a::divide_body );
+    CHECK( a::named_special( "GROWPLANTS" ) == a::roots );
+    CHECK( a::named_special( "FUNGAL_TRAIL" ) == a::spore_burst );
+    CHECK( a::named_special( "feral_weapon_heavy_flashlight" ) == a::smash );
+    CHECK( a::spell_animation( "phase_shrike_teleport" ) == a::teleport );
+    CHECK( a::gun_animation( "feral_human_thrown_rock", true ) == a::throw_arc );
+    CHECK( a::gun_animation( "hk_mp5", false ) == a::shoot );
+}
+
+TEST_CASE( "zombie_calls_only_part_the_lips", "[special_cast][zombie_voice]" )
+{
+    namespace a = realtime::monster_attack;
+    namespace p = fp3d_creature_attack;
+    const auto &zombie = mtype_id( "mon_zombie" ).obj();
+    CHECK( realtime::attack_animation( zombie, "PARROT" ) == a::zombie_voice );
+    CHECK( realtime::attack_animation( zombie, "PARROT_AT_DANGER" ) == a::zombie_voice );
+    for( const char *key : { "SHRIEK", "SHRIEK_ALERT", "SHRIEK_STUN" } ) {
+        const auto &type = mtype_id( std::string( key ) == "SHRIEK" ? "mon_zombie_shrieker" :
+                                    "mon_zombie_screecher" ).obj();
+        const int style = realtime::attack_animation( type, key );
+        REQUIRE( style == a::scream );
+        int waves = 0;
+        p::cast_fx( p::glyph, a::impact + style * a::span, false, [&]( p::accent ) { ++waves; } );
+        CHECK( waves > 0 );
+    }
+    CHECK( realtime::attack_animation( mtype_id( "mon_dog" ).obj(), "PARROT" ) == a::mimic );
+    CHECK( a::spell_animation( "create_noise" ) == a::mimic );
+
+    p::reset();
+    on_out_of_scope cleanup( [] { p::reset(); } );
+    const int base = a::first + a::zombie_voice * a::span;
+    for( int key : { -2, p::atlas_key( 5 ) } ) {
+        const int scale = key == -2 ? 1 : 2;
+        const int size = 32 * scale;
+        auto &cell = p::thread_images().cells[key];
+        cell = p::trace( size, size, 0, []( int, int ) { return true; } );
+        cell.joints = p::find_joints( 0x18ba26f7u );
+        REQUIRE( cell.joints );
+        for( bool mirror : { false, true } ) {
+            int opening = 0;
+            for( int tick : { 0, 13, 20, 34, 50 } ) {
+                CAPTURE( key, mirror, tick );
+                int changes = 0;
+                p::cast_fx( key, base + tick, mirror, []( p::accent ) {
+                    FAIL( "A vocalization emitted a particle" );
+                } );
+                fp3d_creature_walk::movement_mesh( key, base + tick, mirror, key != -2,
+                [&]( float u, float v, float x, float y ) {
+                    if( u != x || v != y ) {
+                        ++changes;
+                        const float col = mirror ? 1 - x : x;
+                        CHECK( col >= 14.f / 32 );
+                        CHECK( col <= 19.f / 32 );
+                        CHECK( y >= 11.f / 32 );
+                        CHECK( y <= 14.f / 32 );
+                    }
+                } );
+                CHECK( ( changes > 0 ) == ( tick != 0 && tick != 50 ) );
+                if( tick == 13 ) {
+                    opening = changes;
+                } else if( tick == 20 ) {
+                    CHECK( changes > opening );
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE( "ambient_skill_animation_requires_an_actual_event", "[special_cast][skill_catalog]" )
+{
+    using namespace std::chrono_literals;
+    namespace a = realtime::monster_attack;
+    using realtime::creature_progress::decision;
+    clear_map();
+    clear_avatar();
+    auto &source = spawn_test_monster( "mon_zombie_necro", tripoint_bub_ms( 68, 65, 0 ) );
+    const std::string key = "RESURRECT";
+    const auto &action = *source.type->special_attacks.at( key );
+    decision observed( source );
+    CHECK_FALSE( decision::invoke( source, key, action ) );
+    CHECK_FALSE( observed.release_source() );
+    a::flashes().clear();
+    on_out_of_scope cleanup( [] { a::flashes().clear(); } );
+    a::play_instant( 42, a::spore_burst, 100ms );
+    CHECK( a::pose( 42 ) == a::first + a::spore_burst * a::span );
+    a::advance_flashes( 400ms );
+    a::play_instant( 42, a::spore_burst, 400ms );
+    CHECK( a::pose( 42 ) == a::impact + a::spore_burst * a::span );
+    a::advance_flashes( 850ms );
+    CHECK( a::pose( 42 ) == -1 );
+}
+
+TEST_CASE( "instant_and_removed_creatures_reach_each_realtime_viewer", "[special_cast][skill_catalog]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    namespace a = realtime::monster_attack;
+    namespace fx = fp3d_spell_fx;
+    const int mode = GENERATE( 0, 1, 2 );
+    const int style = GENERATE( int( a::spore_burst ), int( a::disappear ), int( a::dynamo ) );
+    const char *kind = style == a::spore_burst ? "mon_fungaloid" :
+                       style == a::disappear ? "mon_spore" : "mon_generator";
+    CAPTURE( mode, kind );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87402 ) );
+    guest.name = "Witness";
+    host.setpos( here, tripoint_bub_ms( mode == 2 ? 61 : 65, 65, 0 ) );
+    guest.setpos( here, tripoint_bub_ms( mode == 2 ? 65 : 61, 65, 0 ) );
+    auto &source = spawn_test_monster( kind, tripoint_bub_ms( 69, 65, 0 ) );
+    const auto spot = source.pos_abs();
+    source.set_special( source.type->special_attacks.begin()->first, 0 );
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const override_option playback( "FP3D_CREATURE_ATTACK_ANIMATION", mode == 2 ? "false" : "true" );
+    const override_option pack( "TILES", "Chibi_Ultica" );
+    const override_option no_spells( "FP3D_SPELL_EFFECTS", "false" );
+    fx::reset();
+    on_out_of_scope cleanup( [&] {
+        fx::reset();
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    peer_view client;
+    auto previous = creature_frame::capture( guest, 1 );
+    if( mode ) {
+        REQUIRE( client.apply_creatures( previous.encode( {} ) ) );
+    }
+    for( int tick = 2; tick < 100; ++tick ) {
+        sim.step( 25ms, {} );
+        if( mode ) {
+            auto update = creature_frame::capture( guest, tick );
+            const auto wire = update.encode( previous );
+            const override_option receiving( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+            REQUIRE( client.apply_creatures( wire ) );
+            previous = update;
+        }
+        if( style == a::disappear ) {
+            const auto &events = mode ? client.spell_effects : fx::local;
+            if( events.empty() ) {
+                continue;
+            }
+            REQUIRE( events.size() == 1 );
+            CHECK( events.front().shape == fx::form::departure );
+            CHECK( events.front().to == spot );
+            CHECK( fx::local.empty() == ( mode == 2 ) );
+            CHECK( previous.encode( {} ).find( "spell_fx" ) == std::string::npos );
+            return;
+        }
+        const auto id = source.realtime_entity_id();
+        const int frame = a::pose( id );
+        if( frame < a::impact + style * a::span ) {
+            continue;
+        }
+        REQUIRE( frame <= a::last + style * a::span );
+        if( mode ) {
+            REQUIRE( client.creatures.count( id ) );
+            CHECK( client.creatures.at( id ).attack_frame == frame );
+        }
+        return;
+    }
+    FAIL( "Expected instant ability or departure" );
+}
+
+TEST_CASE( "turret_recoil_leaves_the_post_and_tripod_fixed", "[zombie_attack][special_cast]" )
+{
+    namespace a = realtime::monster_attack;
+    namespace p = fp3d_creature_attack;
+    for( uint32_t key : { 0x6e25353bu, 0x4c134d57u, 0xab1e5f6cu, 0xc641ebd9u } ) {
+        const auto *joints = p::find_joints( key );
+        const auto *port = p::find_port( joints, a::shoot );
+        REQUIRE( port );
+        REQUIRE( port->mount );
+        for( int scale : { 1, 2 } ) {
+            const int height = 25 * scale;
+            const int support = 3 + ( height * port->mount + 127 ) / 255;
+            auto sprite = p::trace( 64, 64, 0, [&]( int x, int y ) {
+                return y >= 3 && y < 3 + height && x >= 6 && x < 6 + height &&
+                       ( y < support || y >= height || x == 6 + height / 2 );
+            } );
+            sprite.joints = joints;
+            for( int tick = 0; tick < a::span; ++tick ) {
+                CAPTURE( key, tick, scale );
+                const auto strips = p::draw( sprite, a::first + a::shoot * a::span + tick );
+                REQUIRE_FALSE( strips.empty() );
+                const int dx = strips.front().x - strips.front().u;
+                if( tick == a::impact - a::first ) {
+                    CHECK( ( port->x < 100 ? dx : -dx ) > 0 );
+                } else if( tick < a::impact - a::first || tick == a::span - 1 ) {
+                    CHECK( dx == 0 );
+                }
+                CHECK( std::all_of( strips.begin(), strips.end(), [&]( const p::run &r ) {
+                    return r.v == r.y && r.x == r.u + ( r.v < support ? dx : 0 );
+                } ) );
+            }
+        }
+    }
+}
+
+TEST_CASE( "special_casts_use_the_selected_silhouette_and_expire", "[zombie_attack][special_cast]" )
+{
+    using namespace std::chrono_literals;
+    namespace a = realtime::monster_attack;
+    namespace p = fp3d_creature_attack;
+    CHECK( a::classify( "", "", "SHRIEK_STUN" ) == a::scream );
+    CHECK( a::classify( "", "", "ACID_BARF" ) == a::acid_spray );
+    CHECK( a::classify( "", "", "TAZER" ) == a::discharge );
+    CHECK( a::classify( "", "", "shock_cone" ) == a::discharge );
+    CHECK( a::classify( "", "", "SUICIDE" ) == a::detonate );
+    CHECK( a::classify( "", "", "KAMIKAZE" ) == a::detonate );
+    p::reset();
+    on_out_of_scope cleanup( [] {
+        p::reset();
+        a::flashes().clear();
+    } );
+    const int key = p::atlas_key( 2 );
+    p::thread_images().cells[key] = p::trace( 64, 64, 0, []( int x, int y ) {
+        return x >= 16 && x < 56 && y >= 12 && y < 58;
+    } );
+    for( int style = a::acid_spray; style < a::count; ++style ) {
+        CAPTURE( style );
+        for( int tick : { 0, 14, 20, 50 } ) {
+            const int frame = a::first + style * a::span + tick;
+            std::vector<p::accent> direct, mirrored;
+            p::cast_fx( key, frame, false, [&]( p::accent c ) { direct.push_back( c ); } );
+            p::cast_fx( key, frame, true, [&]( p::accent c ) { mirrored.push_back( c ); } );
+            REQUIRE( direct.size() == mirrored.size() );
+            CHECK( direct.empty() == ( style == a::zombie_voice || tick == 0 || tick == 50 ||
+                                       ( tick == 14 && style == a::shoot ) ) );
+            for( size_t i = 0; i < direct.size(); ++i ) {
+                CHECK( direct[i].l < direct[i].r );
+                CHECK( direct[i].t < direct[i].b );
+                CHECK( direct[i].l == 1.f - mirrored[i].r );
+                CHECK( direct[i].rgb == mirrored[i].rgb );
+            }
+        }
+    }
+    a::flashes()[77] = { 100ms, a::cast_spell, a::impact };
+    a::advance_flashes( 250ms );
+    CHECK( a::pose( 77 ) == a::cast_spell * a::span + a::impact + 10 );
+    a::advance_flashes( 550ms );
+    CHECK( a::flashes().empty() );
+}
+
 TEST_CASE( "udp_melee_styles_follow_the_action_and_recover", "[zombie_attack]" )
 {
     namespace attack = realtime::monster_attack;
@@ -624,7 +1209,7 @@ TEST_CASE( "udp_melee_styles_follow_the_action_and_recover", "[zombie_attack]" )
     CHECK( attack::classify( "mon_deer", "horse", "mutant_antler" ) == attack::ram );
     CHECK( attack::classify( "mon_ant", "insect", "" ) == attack::clamp );
     CHECK( attack::classify( "mon_blob", "blob", "" ) == attack::surge );
-    CHECK( attack::classify( "mon_zombie_spitter", "human", "ACID" ) == -1 );
+    CHECK( attack::classify( "mon_zombie_spitter", "human", "ACID" ) == attack::acid_spray );
     namespace progress = realtime::creature_progress;
     on_out_of_scope clear( [] { progress::actions.clear(); } );
     progress::cooldown( 1, 0ms, 100ms );
@@ -653,7 +1238,29 @@ TEST_CASE( "udp_melee_styles_follow_the_action_and_recover", "[zombie_attack]" )
                     ++vertices;
                 } );
                 REQUIRE( vertices > 0 );
-                CHECK( moved == ( phase == attack::impact ) );
+                if( style == attack::searchlight ) {
+                    // The emitter is fixed. Its beam must sweep in both orientations.
+                    CHECK_FALSE( moved );
+                    const auto beam_rows = [&]( int frame ) {
+                        std::set<float> rows;
+                        pixels::cast_fx( -2, base + frame, mirror, [&]( pixels::accent light ) {
+                            rows.insert( light.t );
+                        } );
+                        return rows;
+                    };
+                    const auto rows = beam_rows( phase );
+                    if( phase == attack::impact ) {
+                        REQUIRE_FALSE( rows.empty() );
+                        const auto earlier = beam_rows( attack::first + 10 );
+                        REQUIRE_FALSE( earlier.empty() );
+                        CHECK( earlier != rows );
+                    } else {
+                        CHECK( rows.empty() );
+                    }
+                } else {
+                    // A featureless test rectangle has no mouth to move.
+                    CHECK( moved == ( phase == attack::impact && style != attack::zombie_voice ) );
+                }
             }
         }
     }
@@ -972,16 +1579,14 @@ TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creat
         const auto id = zombie.realtime_entity_id();
         const bool winding = creature_progress::winding_up( id );
         const int pose = monster_attack::pose( id );
-        const int style = skill == "grab" ? monster_attack::grab :
+        const int style = ranged ? monster_attack::acid_spray : skill == "grab" ? monster_attack::grab :
                           skill == "scratch_humanoid" ? monster_attack::rake : monster_attack::smash;
         const int base = style * monster_attack::span;
-        if( ranged ) {
-            CHECK( pose == -1 );
-        } else if( winding ) {
+        if( winding ) {
             CHECK( pose >= base + monster_attack::first );
             CHECK( pose < base + monster_attack::impact );
         } else if( started ) {
-            CHECK( pose == ( outcome == 2 ? -1 : base + monster_attack::impact ) );
+            CHECK( pose == ( outcome == 2 || ( ranged && outcome == 1 ) ? -1 : base + monster_attack::impact ) );
         }
         if( !started && !winding ) {
             continue;
@@ -991,7 +1596,7 @@ TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creat
             REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
             REQUIRE( client.creatures.count( id ) );
             CHECK( client.creatures.at( id ).melee_windup == winding );
-            CHECK( client.creatures.at( id ).attack_frame == ( ranged ? -1 : pose ) );
+            CHECK( client.creatures.at( id ).attack_frame == pose );
             const auto &remote = client.creatures.at( id );
             REQUIRE( remote.action_progress.has_value() == creature_progress::get( id ).has_value() );
             if( remote.action_progress ) {
@@ -1030,6 +1635,129 @@ TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creat
         }
     }
     FAIL( "Expected windup followed by recovery" );
+}
+
+TEST_CASE( "monster_specials_start_from_native_actions_and_reach_each_viewer",
+           "[zombie_attack][special_cast]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    namespace a = realtime::monster_attack;
+    namespace fx = fp3d_spell_fx;
+    const int mode = GENERATE( 0, 1, 2 );
+    const int style = GENERATE( int( a::acid_spray ), int( a::scream ), int( a::discharge ),
+                                int( a::detonate ), int( a::shoot ), int( a::cast_spell ) );
+    const char *kind = style == a::acid_spray ? "mon_zombie_spitter" : style == a::scream ?
+                       "mon_zombie_shrieker" : style == a::discharge ? "mon_skitterbot" :
+                       style == a::detonate ? "mon_zombie_gasbag" :
+                       style == a::shoot ? "mon_turret" : "mon_flaming_eye";
+    CAPTURE( mode, kind );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87401 ) );
+    guest.name = "Observer";
+    host.setpos( here, tripoint_bub_ms( mode == 2 ? 61 : 65, 65, 0 ) );
+    guest.setpos( here, tripoint_bub_ms( mode == 2 ? 65 : 61, 65, 0 ) );
+    const int range = style == a::discharge || style == a::detonate ? 1 : 3;
+    auto &source = spawn_test_monster( kind, tripoint_bub_ms( 65 + range, 65, 0 ) );
+    const auto spot = source.pos_abs();
+    if( style == a::shoot ) {
+        source.ammo = source.type->starting_ammo;
+        REQUIRE_FALSE( source.ammo.empty() );
+    }
+    for( const auto &entry : source.type->special_attacks ) {
+        if( ( style == a::scream && entry.first != "SHRIEK" ) ||
+            ( style == a::detonate && entry.first != "SUICIDE" ) ||
+            ( style == a::acid_spray && entry.first != "ACID" ) ) {
+            source.disable_special( entry.first );
+        } else {
+            source.set_special( entry.first, 0 );
+        }
+    }
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    fx::reset();
+    on_out_of_scope cleanup( [&] {
+        fx::reset();
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    override_option no_spells( "FP3D_SPELL_EFFECTS", "false" );
+    override_option pack( "TILES", "UltimateCataclysm" );
+    override_option playback( "FP3D_CREATURE_ATTACK_ANIMATION", mode == 2 ? "false" : "true" );
+    peer_view client;
+    creature_frame previous;
+    std::uint64_t id = 0;
+    bool started = false;
+    for( int tick = 1; tick <= 300; ++tick ) {
+        sim.step( 25ms, {} );
+        if( !id ) {
+            id = source.realtime_entity_id();
+        }
+        const int frame = a::pose( id );
+        const bool winding = creature_progress::winding_up( id );
+        if( !started && !winding ) {
+            continue;
+        }
+        if( mode ) {
+            const auto update = creature_frame::capture( guest, tick );
+            const auto wire = update.encode( previous );
+            const override_option guest_playback( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+            REQUIRE( client.apply_creatures( wire ) );
+            if( winding || style != a::detonate ) {
+                REQUIRE( client.creatures.count( id ) );
+                CHECK( client.creatures.at( id ).attack_frame == frame );
+            } else {
+                CHECK( fx::local.empty() == ( mode == 2 ) );
+                REQUIRE( client.spell_effects.size() == 1 );
+                CHECK( client.spell_effects.front().shape == fx::form::detonation );
+                CHECK( client.spell_effects.front().to == spot );
+                CHECK_FALSE( client.apply_creatures( wire ) );
+                CHECK( update.encode( {} ).find( "spell_fx" ) == std::string::npos );
+            }
+            previous = update;
+        }
+        if( winding ) {
+            REQUIRE( frame >= a::first + style * a::span );
+            REQUIRE( frame < a::impact + style * a::span );
+            started = true;
+        } else {
+            if( style != a::detonate ) {
+                CHECK( frame == a::impact + style * a::span );
+                if( style == a::shoot ) {
+                    const auto &supply = *source.type->starting_ammo.begin();
+                    CHECK( source.ammo.at( supply.first ) < supply.second );
+                }
+            } else if( !mode ) {
+                REQUIRE( fx::local.size() == 1 );
+                CHECK( fx::local.front().to == spot );
+                std::vector<SDL_Vertex> mesh;
+                fx::paint( mesh, fx::local.front(), 80.f, {}, {}, 32.f );
+                CHECK_FALSE( mesh.empty() );
+                mesh.clear();
+                fx::paint( mesh, fx::local.front(), 800.f, {}, {}, 32.f );
+                CHECK( mesh.empty() );
+            }
+            return;
+        }
+    }
+    FAIL( "Expected native special windup and release" );
 }
 
 TEST_CASE( "creature_action_bar_tracks_elapsed_cost_and_blue_pixels", "[creature_bar]" )
@@ -1267,7 +1995,8 @@ TEST_CASE( "Vehicle mounts share both edge vertices through a turn", "[vehicle_s
     }
 }
 
-TEST_CASE( "Survival inventory acts on one chosen vessel or garment", "[mp_purify][mp_clothing]" )
+TEST_CASE( "Survival inventory acts on one chosen vessel or garment",
+           "[mp_purify][mp_clothing][disassembly_native]" )
 {
     using namespace realtime;
     using namespace fp3d_multiplayer;
@@ -1369,6 +2098,103 @@ TEST_CASE( "Survival inventory acts on one chosen vessel or garment", "[mp_purif
             CHECK( who.crafting_inventory().count_item( itype_id( "pur_tablets" ) ) == 0 );
         }
     }
+    SECTION( "leather apron uses its full recipe time before world speed and assistance" ) {
+        WORLD world( "apron work" );
+        world.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+            {"name":"REALTIME_INTERACTION_RATE","value":"100"}
+        ])" ).get_array() );
+        restore_on_out_of_scope restore_world( world_generator->active_world );
+        world_generator->active_world = &world;
+        REQUIRE( interaction_rate() == 100 );
+        REQUIRE( who.i_add( item( itype_id( "scissors" ) ) ) );
+        REQUIRE( who.i_add( item( itype_id( "utility_knife_folding" ) ) ) );
+        // Let both avatars recalculate their equipment and speed before
+        // measuring a constant-speed run, just as after entering the world.
+        for( int step = 0; step < 20; ++step ) {
+            sim.step( 50ms, {} );
+        }
+        const itype_id apron( "apron_leather" );
+        auto target = here.add_item_or_charges_ret_loc( who.pos_bub( here ), item( apron ) );
+        REQUIRE( target );
+        target->realtime_item_id = 87606;
+        if( mode == 2 ) {
+            REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+            panel.request( row( target ), "disassemble" );
+            server.next_request = {};
+            inventory_snapshot reply;
+            REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+            INFO( reply.feedback );
+            REQUIRE( guest.activity );
+        } else {
+            fp3d_inventory::operation op;
+            op.kind = fp3d_inventory::operation_kind::disassemble;
+            op.items.emplace_back( target, 1 );
+            REQUIRE( fp3d_inventory::execute( op, who, here ) );
+        }
+        const auto *job = dynamic_cast<const disassemble_activity_actor *>( who.activity.get_actor() );
+        REQUIRE( job );
+        item_location work = job->target;
+        REQUIRE( work );
+        const auto original = recipe_dictionary::get_uncraft( apron ).time_to_craft_moves(
+                                  who, recipe_time_flag::ignore_proficiencies );
+        REQUIRE( original == to_moves<int>( 7_hours ) );
+        CHECK( realtime::work_time_text( original ) == realtime::real_seconds( 8750ms ) );
+        const auto location = work.pos_bub( here );
+        const float bench = who.workbench_crafting_speed_multiplier( *work, location );
+        const float speed = who.crafting_speed_multiplier( *work, location, true, bench );
+        const int moves = who.get_speed() * who.exertion_adjusted_move_multiplier( job->exertion_level() );
+        const int increment = std::round( moves * speed * 10000000.0 / original );
+        REQUIRE( increment > 0 );
+        const int turns = ( 10000000 + increment - 1 ) / increment;
+        // Each 50 ms tick at 100x advances 144 native seconds for one worker.
+        constexpr int single = 144;
+        const auto solo = 50ms * ( ( turns + single - 1 ) / single );
+        REQUIRE( sim.remaining_for( who ) == solo );
+        // The authority assigns a work ID on the first step. The helper
+        // joins only after the owner has paid the first tick.
+        sim.step( 50ms, {} );
+        REQUIRE( work );
+        CHECK( work->item_counter == increment * single );
+        avatar &helper = mode == 2 ? host : guest;
+        if( mode ) {
+            REQUIRE( sim.assist( helper, { who.realtime_entity_id(), sim.work_for( who ).work } ) );
+        }
+        const int per_tick = single * ( mode ? 2 : 1 );
+        const auto expected = 50ms * ( ( turns - single + per_tick - 1 ) / per_tick );
+        const auto hud = fp3d_hud::room_activity_status( sim, who, here );
+        REQUIRE( hud );
+        CHECK( hud->remaining == fp3d_hud::format_remaining( expected ) );
+        if( mode ) {
+            const auto other = fp3d_hud::room_activity_status( sim, helper, here );
+            REQUIRE( other );
+            CHECK( other->remaining == hud->remaining );
+        }
+        sim.step( 50ms, {} );
+        REQUIRE( work );
+        CHECK( work->item_counter == increment * ( single + per_tick ) );
+        CHECK( sim.remaining_for( who ) == expected - 50ms );
+        who.cancel_activity();
+
+        // Resume a near-finished piece without help. Cancellation must not
+        // change the recipe cost or retain the old crew.
+        REQUIRE( work );
+        work->item_counter = 10000000 - increment * single * 50;
+        REQUIRE( fp3d_inventory::start_disassembly( who, here, work, 0, 1 ) );
+        REQUIRE( sim.remaining_for( who ) == 2500ms );
+        for( int step = 0; step < 49; ++step ) {
+            const int before = work->item_counter;
+            sim.step( 50ms, {} );
+            REQUIRE( work );
+            CAPTURE( step, moves, speed, who.get_speed(), work->item_counter - before );
+            REQUIRE( work->item_counter - before == increment * single );
+        }
+        REQUIRE( who.activity );
+        CHECK( sim.remaining_for( who ) == 50ms );
+        sim.step( 50ms, {} );
+        CHECK_FALSE( who.activity );
+        CHECK_FALSE( work );
+    }
     SECTION( "clothing" ) {
         const itype_id type( GENERATE( "gloves_leather", "pants_faux_fur" ) );
         CAPTURE( type.str() );
@@ -1401,6 +2227,12 @@ TEST_CASE( "Survival inventory acts on one chosen vessel or garment", "[mp_purif
             REQUIRE( fp3d_inventory::execute( op, who, here ) );
         }
         REQUIRE( who.activity.id() == activity_id( "ACT_LONGSALVAGE" ) );
+        const auto *use = scissors->get_use( "salvage" );
+        REQUIRE( use );
+        const auto *method = dynamic_cast<const salvage_actor *>( use->get_actor_ptr() );
+        REQUIRE( method );
+        const int native = method->time_to_cut_up( *target );
+        CHECK( who.activity.moves_total == std::max( 1, native ) );
         const bool cancel = GENERATE( false, true );
         if( cancel ) {
             scissors.remove_item();

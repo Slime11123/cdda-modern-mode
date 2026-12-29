@@ -813,7 +813,7 @@ float spell::dps( const Character &caster, const Creature & ) const
     if( type->effect_name != "attack" ) {
         return 0.0f;
     }
-    const float time_modifier = 100.0f / casting_time( caster );
+    const float time_modifier = 100.0f / std::max( 1, casting_time( caster ) );
     const float failure_modifier = 1.0f - spell_fail( caster );
     const float raw_dps = damage( caster ) + damage_dot( caster ) * duration_turns( caster ) / 1_turns;
     // TODO: calculate true dps with armor and resistances and any caster bonuses
@@ -1357,6 +1357,13 @@ int spell::casting_time( const Character &guy, bool ignore_encumb ) const
     casting_time = guy.enchantment_cache->modify_value( enchant_vals::mod::CASTING_TIME_MULTIPLIER,
                    casting_time );
 
+    // Heavy clothing must not turn an instant Magiclysm spell into a hold.
+    // Quicken leaves 5% (with float rounding) and excludes rune spells.
+    if( get_creature_tracker().continuous_projection() &&
+        ( temp_cast_time_multiplyer <= 0.050001f ||
+          ( casting_time <= 0 && type->src_mod.str() == "magiclysm" ) ) ) {
+        return 0;
+    }
     if( !ignore_encumb && temp_somatic_difficulty_multiplyer > 0 ) {
         if( !has_flag( spell_flag::NO_LEGS ) ) {
             // the first 20 points of encumbrance combined is ignored

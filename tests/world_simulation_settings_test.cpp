@@ -2013,7 +2013,7 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
     REQUIRE( realtime::show_work_time() );
     CHECK( realtime::work_time_text( 199 ) == realtime::real_seconds( 0ms ) );
     CHECK( realtime::work_time_text( 200 ) == realtime::real_seconds( 2s ) );
-    CHECK( realtime::work_time_text( 90000 ).find( "90" ) != std::string::npos );
+    CHECK( realtime::work_time_text( 90000 ) == realtime::real_seconds( 3125ms ) );
     const auto check_work = [&]( time_duration original, std::chrono::seconds expected ) {
         CAPTURE( minutes, expected.count() );
         const int cost = to_moves<int>( original );
@@ -2040,8 +2040,8 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
     }
     check_work( 2_seconds, 2s );
     check_work( 10_seconds, 2s );
-    check_work( 1_minutes, 6s );
-    check_work( 10_minutes, 60s );
+    check_work( 1_minutes, 2s );
+    check_work( 2_hours, 25s );
     WORLD custom( "work speed" );
     custom.load_options( json_loader::from_string( R"([
         {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
@@ -2049,8 +2049,8 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
     ])" ).get_array() );
     restore_on_out_of_scope restore_world( world_generator->active_world );
     world_generator->active_world = &custom;
-    check_work( 10_minutes, 24s );
-    CHECK( realtime::work_time_text( 6000 ).find( "2.4" ) != std::string::npos );
+    check_work( 1_hours, 5s );
+    CHECK( realtime::work_time_text( 172800 ).find( "2.4" ) != std::string::npos );
     const auto before = you.get_moves();
     you.mod_moves( -you.get_speed() );
     authority.settle_interaction_moves( before );
@@ -2062,7 +2062,7 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
     REQUIRE_FALSE( authority.can_start_interaction() );
     authority.step( 50ms, {} );
     REQUIRE( authority.can_start_interaction() );
-    you.mod_moves( -60 * you.get_speed() );
+    you.mod_moves( -1728 * you.get_speed() );
     authority.settle_interaction_moves( before );
     for( int i = 0; i < 48; ++i ) {
         REQUIRE_FALSE( authority.can_start_interaction() );
@@ -2074,7 +2074,7 @@ TEST_CASE( "realtime_solo_work_uses_real_seconds_without_a_room",
     REQUIRE_FALSE( you.activity );
     CHECK( you.get_value( "activitiy_incrementer" ) == 1 );
     you.assign_activity( activity_id( "ACT_ADD_VARIABLE_DURING" ), 6000 );
-    for( int i = 0; i < 48; ++i ) {
+    for( int i = 0; i < 40; ++i ) {
         REQUIRE( you.activity );
         authority.step( 50ms, {} );
     }
@@ -4023,7 +4023,7 @@ TEST_CASE( "realtime_scanning_commits_only_completed_books", "[realtime_native][
     CHECK( game_menus::inv::work_duration( you, you.activity.id(), total ) ==
            time_duration::from_seconds( std::chrono::ceil<std::chrono::seconds>( *eta ).count() ) );
     const int charge = to_moves<int>( 600_seconds );
-    you.activity.moves_left = total - charge + 1000;
+    you.activity.moves_left = total - charge + 2000;
     authority.step( 50ms, {} );
     REQUIRE( you.activity );
     CHECK( device->ammo_remaining() == 50 );

@@ -23,6 +23,9 @@
 #endif
 #include "fp3d_camera.h"
 #include "fp3d_compositor.h"
+#include "fp3d_modern_ui.h"
+#include "fp3d_peer_view.h"
+#include "worldfactory.h"
 #include "fp3d_hud.h"
 #include "fp3d_hud_layout.h"
 #include "fp3d_iris_pack.h"
@@ -2178,8 +2181,9 @@ class mode_settings : public cataimgui::window
             const auto &background = get_options().get_option( fp3d_menu::background_option );
             if( draw_option_checkbox( background.getMenuText().c_str(), fp3d_menu::background_option ) ) {
                 get_options().save();
-                if( !get_option<bool>( fp3d_menu::background_option ) ) {
-                    stop_native_menu_demo();
+                if( is_main_menu_demo_active() ) {
+                    // Apply both directions immediately, only on the title screen.
+                    start_native_menu_demo();
                 }
             }
             ImGui::TextWrapped( "%s", background.getTooltip().c_str() );
@@ -2197,6 +2201,17 @@ class mode_settings : public cataimgui::window
             }
             ImGui::Separator();
             fp3d_simple_ui::accent_text( fp3d_ui::text( "Other Game Settings", "其他游戏设置" ) );
+            const auto *room = fp3d_multiplayer::peer_view::presented;
+            if( room ? std::any_of( room->room_mods.begin(), room->room_mods.end(),
+            []( const mod_id &id ) { return id.str() == "magiclysm"; } ) :
+                !world_generator || !world_generator->active_world || fp3d_modern_ui::magiclysm_enabled() ) {
+                const auto &spell_fx = get_options().get_option( "FP3D_SPELL_EFFECTS" );
+                if( draw_option_checkbox( spell_fx.getMenuText().c_str(), "FP3D_SPELL_EFFECTS" ) ) {
+                    get_options().save();
+                }
+                ImGui::TextWrapped( "%s", spell_fx.getTooltip().c_str() );
+                ImGui::Separator();
+            }
             constexpr const char *vision_option = "REALTIME_DIRECTIONAL_VISION";
             bool directional_vision = get_option<bool>( vision_option );
             if( ImGui::Checkbox( fp3d_ui::text( "Realtime Directional Vision", "实时模式方向性视野" ),
@@ -2239,8 +2254,8 @@ class mode_settings : public cataimgui::window
                 get_options().save();
             }
             ImGui::TextWrapped( fp3d_ui::text(
-                                    "Animate monster attacks in sync with realtime melee warnings for UndeadPeople, UltiCa, AltiCa and ChibiUltica in 2D and 3D. Independent of walking animations.",
-                                    "实时制 2D 和 3D 下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物贴图随近战预警条播放挥击、扑咬、冲撞等动作。可独立于行走动画开启。字符替代保持静止。" ) );
+                                    "Animate melee attacks and special abilities in realtime for UndeadPeople, UltiCa, AltiCa and ChibiUltica in 2D and 3D. Missing sprites keep their symbols and show skill effects. Independent of walking animations.",
+                                    "实时制 2D 和 3D 下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物会随攻击进度播放近战和特殊技能动画。缺图时保留原字符并显示技能特效。可独立于行走动画开启。" ) );
             ImGui::Separator();
 
             constexpr const char *fall_option = "FP3D_MONSTER_FALL";
@@ -2253,6 +2268,26 @@ class mode_settings : public cataimgui::window
                                     "UndeadPeople, UltiCa, ChibiUltica and AltiCa in realtime 2D and 3D. Follows knockdown duration independently of walking animations.",
                                     "实时制 2D 和 3D 使用 UDP、UltiCa、ChibiUltica 或 AltiCa 贴图时，按倒地时间播放摔倒、伏地和挣扎起身。可单独开启。" ) );
             ImGui::Separator();
+
+            const auto life_option = []( const char *id, const char *label, const char *hint ) {
+                bool enabled = get_option<bool>( id );
+                if( ImGui::Checkbox( label, &enabled ) ) {
+                    get_options().get_option( id ).setValue( std::string( enabled ? "true" : "false" ) );
+                    get_options().save();
+                }
+                ImGui::TextWrapped( "%s", hint );
+                ImGui::Separator();
+            };
+            life_option( "FP3D_MONSTER_DEATH", fp3d_ui::text( "Creature Death Animation", "生物死亡动画" ),
+                         fp3d_ui::text( "Show creatures collapsing on death in realtime. Excludes players and NPCs.",
+                                        "实时制下，生物死亡时倒下并衔接尸体或残骸。玩家和 NPC 不受影响。" ) );
+            life_option( "FP3D_CORPSE_REVIVAL", fp3d_ui::text( "Corpse Revival Animation", "尸体复活动画" ),
+                         fp3d_ui::text( "Play the rise independently of knockdown animations. Both options support UDP, UltiCa, ChibiUltica and AltiCa.",
+                                        "按复活后的倒地时间播放抽动、撑地与起身。两个选项均支持 UDP、UltiCa、ChibiUltica、AltiCa，可独立开启。" ) );
+
+            life_option( "FP3D_MONSTER_EVOLUTION", fp3d_ui::text( "Creature Evolution Animation", "生物进化动画" ),
+                         fp3d_ui::text( "Animate witnessed evolution when both sprites exist in UDP, UltiCa, ChibiUltica or AltiCa.",
+                                        "仅播放眼前发生的进化。支持 UDP、UltiCa、ChibiUltica、AltiCa，缺少任一原贴图时直接切换。" ) );
 
             constexpr const char *option = "FP3D_THIRD_PERSON_AVATAR_FADE";
             bool avatar_fade = get_option<bool>( option );

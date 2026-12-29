@@ -1,4 +1,6 @@
 #pragma once
+#include "realtime_monster_life.h"
+#include "realtime_evolution.h"
 #ifndef CATA_SRC_FP3D_SNAPSHOT_H
 #define CATA_SRC_FP3D_SNAPSHOT_H
 
@@ -251,6 +253,7 @@ struct sprite {
     std::uint64_t passenger_vehicle_id = 0;
     int fall_frame = -1;
     int attack_frame = -1;
+    realtime::evolution::transition evolution{};
 };
 
 // Copied from native *active* emitters while capturing the visible world.
@@ -335,6 +338,7 @@ struct scene_snapshot {
     // storeys are sampled separately so edits cannot leave stale heights.
     std::vector<oter_id> landscape_sources;
     std::vector<sprite> sprites;
+    realtime::life::queue collapses;
     // Only native-visible, active/powered sources; never remembered lamp IDs.
     std::vector<emitted_light> lights;
     // P0-V: one owned, native-perception-filtered copy per loaded vehicle.

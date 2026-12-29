@@ -926,9 +926,20 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
         } else {
             image.id = mon->type->id.str();
             if( realtime && active_effects.count( "downed" ) ) {
-                image.fall_frame = realtime::monster_fall::pose( image.creature_entity_id );
+                image.fall_frame = realtime::life::pose( mon, image.creature_entity_id );
+            } else if( realtime && !realtime::life::revived.empty() &&
+                       realtime::life::rising( realtime::life::pose( mon, image.creature_entity_id ) ) &&
+                       get_option<bool>( "FP3D_CORPSE_REVIVAL" ) ) {
+                image.fall_frame = realtime::life::pose( mon, image.creature_entity_id );
             } else if( realtime ) {
                 image.attack_frame = realtime::monster_attack::pose( image.creature_entity_id );
+            }
+            if( realtime ) {
+                if( const auto *change = realtime::evolution::lookup( image.creature_entity_id, image.id, true ) ) {
+                    if( get_option<bool>( "FP3D_MONSTER_EVOLUTION" ) ) {
+                        image.evolution = *change;
+                    }
+                }
             }
             image.zombie_playback_rate = fp3d_creature_walk::playback_rate( *mon );
             if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
@@ -3601,6 +3612,9 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     }
     const auto detail_finished = std::chrono::steady_clock::now();
     if( !blind ) {
+        if( realtime && !realtime::life::local.empty() ) {
+            result.collapses = realtime::life::local;
+        }
         // P5: the avatar's own tile sprite for the overhead camera. Same tileset
         // body and clothing overlays the 2D renderer uses, on the avatar's real
         // tile and storey. It is never a creature target and the first-person

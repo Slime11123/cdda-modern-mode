@@ -47,8 +47,8 @@ struct line {
 // Resolved at submission against the host's own lobby. A later occupant of
 // the same nickname must never inherit an outstanding command.
 struct host_command {
-    bool kick = false;
-    bool set_spawn = false;
+    enum class action { teleport, kick, kill, set_spawn };
+    action kind = action::teleport;
     std::string source;
     std::string destination;
     std::string error;

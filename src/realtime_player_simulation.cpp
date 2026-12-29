@@ -15,9 +15,11 @@
 #include "realtime_furniture.h"
 #include "realtime_attack_progress.h"
 #include "realtime_creature_progress.h"
-#include "realtime_attack_style.h"
+#include "realtime_attack_actor.h"
 #include "mattack_actors.h"
 #include "realtime_monster_fall.h"
+#include "realtime_evolution.h"
+#include "realtime_monster_life.h"
 #include "realtime_grab.h"
 #include "realtime_approach.h"
 #include "realtime_device_work.h"
@@ -32,6 +34,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_ui_language.h"
 #include "fp3d_hit_marker.h"
+#include "fp3d_spell_fx.h"
 #endif
 #include "realtime_weather.h"
 #include "current_map.h"
@@ -141,30 +144,80 @@ namespace realtime
 {
 thread_local std::unordered_map<std::uint64_t, creature_progress::sample> creature_progress::actions;
 thread_local std::unordered_map<std::uint64_t, monster_fall::track> monster_fall::active;
+thread_local std::unordered_map<const monster *, weak_ptr_fast<monster>> life::revived;
+thread_local life::queue life::local;
+thread_local std::uint64_t life::drawing = 0;
 
-static int attack_animation( const mtype &type, const std::string &key )
+namespace evolution
 {
-    const auto it = type.special_attacks.find( key );
-    if( it != type.special_attacks.end() ) {
-        const auto *actor = it->second.get();
-        if( dynamic_cast<const gun_actor *>( actor ) || dynamic_cast<const mon_spellcasting_actor *>( actor ) ) {
-            return -1;
-        }
-        if( dynamic_cast<const bite_actor *>( actor ) ) {
-            return monster_attack::bite;
-        }
-        if( dynamic_cast<const leap_actor *>( actor ) ) {
-            return monster_attack::pounce;
-        }
-        if( const auto *melee = dynamic_cast<const melee_actor *>( actor ) ) {
-            if( melee->is_grab && key.find( "bite" ) == std::string::npos &&
-                key.find( "scratch" ) == std::string::npos && key.find( "tentacle" ) == std::string::npos ) {
-                return monster_attack::grab;
-            }
+struct change {
+    transition animation;
+    std::string to;
+    bool witnessed;
+};
+static thread_local std::unordered_map<std::uint64_t, change> changes;
+
+static bool identifiable( const monster &mon )
+{
+    return !mon.is_dead_state() && !mon.is_hallucination() &&
+           !mon.has_flag( mon_flag_COPY_AVATAR_LOOK ) && !mon.has_flag( mon_flag_COPY_SUMMONER_LOOK );
+}
+
+watch::watch( const monster &subject ) : who( subject )
+{
+    if( g && who.realtime_entity_id() && get_creature_tracker().continuous_projection() &&
+        identifiable( who ) ) {
+        id = who.realtime_entity_id();
+        before = who.type->id.str();
+        static const efftype_id downed( "downed" );
+        seen = get_option<bool>( "FP3D_MONSTER_EVOLUTION" ) && get_avatar().sees( get_map(), who ) &&
+               ( !who.has_effect( downed ) || !get_option<bool>( "FP3D_MONSTER_FALL" ) );
+    }
+}
+
+watch::~watch()
+{
+    if( !id || before == who.type->id.str() || id != who.realtime_entity_id() ) {
+        return;
+    }
+    changes.erase( id );
+    if( identifiable( who ) ) {
+        changes.emplace( id, change{ { before, clock::now() }, who.type->id.str(),
+                         seen && get_avatar().sees( get_map(), who ) } );
+    }
+}
+
+const transition *lookup( std::uint64_t id, const std::string &current, bool local )
+{
+    const auto it = changes.find( id );
+    if( it == changes.end() || it->second.to != current ||
+        ( local && !it->second.witnessed ) || it->second.animation.frame( clock::now() ) < 0 ) {
+        return nullptr;
+    }
+    return &it->second.animation;
+}
+
+bool advance()
+{
+    const bool redraw = !changes.empty();
+    const auto now = clock::now();
+    for( auto it = changes.begin(); it != changes.end(); ) {
+        if( it->second.animation.frame( now ) < 0 ) {
+            it = changes.erase( it );
+        } else {
+            ++it;
         }
     }
-    return monster_attack::classify( type.id.str(), type.bodytype, key );
+    return redraw;
 }
+
+void clear()
+{
+    changes.clear();
+}
+} // namespace evolution
+
+
 
 bool guest_survey::knows( const tripoint_abs_omt &p ) const
 {
@@ -1555,7 +1608,11 @@ native_player_simulation::~native_player_simulation()
 {
     weapon_mode::clear_guards();
     creature_progress::actions.clear();
+    monster_attack::flashes().clear();
     monster_fall::active.clear();
+    life::revived.clear();
+    life::local.clear();
+    evolution::clear();
     reconcile_windows( owner, {} );
     for( const auto &entry : guests ) {
         forget_body( entry.second.body );
@@ -2150,12 +2207,57 @@ std::vector<game_event> native_player_simulation::step_once( std::chrono::millis
     }
     mark();
     const auto monster_time = core.time().action_time;
+    if( !life::local.empty() ) {
+        life::expire( life::local, life::clock::now() );
+        actor_pose_changed = true;
+    }
     static const efftype_id fall_effect( "downed" );
     const auto sample_fall = [&]( const monster &who ) {
         using namespace std::chrono_literals;
         const auto id = who.realtime_entity_id();
+        static const efftype_id countdown( "countdown" );
+        if( who.has_effect( countdown ) && who.has_special( "KAMIKAZE" ) && !who.is_dead() ) {
+            // Native bomb processing owns the actual blast.
+            const auto left = who.realtime_next_status - monster_time + 1000ms *
+                              std::max( 0, to_turns<int>( who.get_effect( countdown ).get_duration() ) - 2 );
+            const int tick = left >= 1s ? 6 + static_cast<int>( monster_time.count() / 90 % 6 ) :
+                             std::clamp( 19 - static_cast<int>( left.count() / 90 ), 8, 19 );
+            monster_attack::flashes()[id] = { monster_time, monster_attack::detonate, monster_attack::first + tick };
+        }
+        static const efftype_id raising( "raising" );
+        if( who.has_effect( raising ) && !who.is_dead() ) {
+            // The necromancer spends several decisions charging before a
+            // corpse is ready. Never show the release on a failed search.
+            const int phase = static_cast<int>( monster_time.count() / 85 % 16 );
+            monster_attack::flashes()[id] = { monster_time, monster_attack::revive,
+                                              monster_attack::first + 8 + std::abs( phase - 8 ) };
+        }
         auto &tracks = monster_fall::active;
         if( !who.has_effect( fall_effect ) || who.is_dead() ) {
+            // Native monsters sometimes stand on their very first move. Finish
+            // the visual push without adding downed turns or consuming moves.
+            if( !life::revived.empty() && !who.is_dead() && life::rising( life::pose( &who, id ) ) &&
+                monster_attack::pose( id ) < 0 ) {
+                auto &track = tracks.try_emplace( id, monster_fall::track{ monster_time, monster_time } ).first->second;
+                // A native revived monster can be down until a successful
+                // strength roll. With no expiry to anticipate, start the push
+                // from the held pose once the game actually clears downed.
+                if( monster_time - track.started >= 750ms && track.frame <=
+                    monster_fall::first + monster_fall::prone ) {
+                    track.started = monster_time - 275ms;
+                }
+                const auto elapsed_ms = ( monster_time - track.started ).count();
+                if( elapsed_ms >= 0 && elapsed_ms < 750 ) {
+                    const int tick = static_cast<int>( elapsed_ms / 25 );
+                    track.frame = std::max( track.frame, monster_fall::first + tick );
+                    track.sampled = monster_time;
+                    actor_pose_changed = true;
+                    return;
+                }
+            }
+            if( !life::revived.empty() ) {
+                life::revived.erase( &who );
+            }
             if( !tracks.empty() && tracks.erase( id ) ) {
                 actor_pose_changed = true;
             }
@@ -2181,6 +2283,9 @@ std::vector<game_event> native_player_simulation::step_once( std::chrono::millis
         actor_pose_changed |= created || old != frame;
     };
     creature_progress::begin_step( monster_time );
+    actor_pose_changed |= !monster_attack::flashes().empty();
+    monster_attack::advance_flashes( monster_time );
+    actor_pose_changed |= evolution::advance();
     for( auto &entry : monsters ) {
         monster_motion &motion = entry.second;
         monster &who = *motion.actor;
@@ -6120,7 +6225,7 @@ static work_timing timing_for( const player_activity &job )
                          dynamic_cast<const reload_activity_actor *>( job.get_actor() ) : nullptr;
     if( ( reload && reload->is_ammunition_reload() ) || job.id() == casting_activity ||
         job.id() == pull_activity ) {
-        return { 10, false };
+        return work_timing::combat();
     }
     return {};
 }
@@ -9560,7 +9665,9 @@ void native_player_simulation::update_monster( monster_motion &motion,
         // Both a dodge and a hit spend the same recovery time.
         who.realtime_next_decision = now + swing.recovery;
         const int style = attack_animation( *who.type, swing.special );
-        creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision, style );
+        // A lost target still spends recovery, but must not emit a phantom shot.
+        const bool ranged = style >= monster_attack::acid_spray;
+        creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision, ranged ? -1 : style );
         const auto position = core.position_of( entity_id{ swing.target } );
         if( !position ) {
             return;
@@ -9596,6 +9703,11 @@ void native_player_simulation::update_monster( monster_motion &motion,
             // Never substitute a new occupant or force ranged attacks into melee reach.
             const tripoint_abs_ms start_tile = who.pos_abs();
             const bool used = creature_progress::decision::resolve_special( who, *victim, swing.special );
+#if defined(TILES) && defined(ENABLE_FP3D)
+            if( ( who.is_dead() || who.get_hp() <= 0 ) && style == monster_attack::disappear ) {
+                fp3d_spell_fx::departure( start_tile, fp3d_spell_fx::element::shadow );
+            }
+#endif
             if( used && who.has_special( swing.special ) ) {
                 who.reset_special( swing.special );
             }
@@ -9604,7 +9716,10 @@ void native_player_simulation::update_monster( monster_motion &motion,
             const int extra = speed - who.get_moves() - swing.cost;
             if( extra > 0 ) {
                 who.realtime_next_decision += std::chrono::milliseconds( ( 1000LL * extra + speed - 1 ) / speed );
-                creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision, style );
+            }
+            if( extra > 0 || ( ranged && used ) ) {
+                creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision,
+                                             ranged && !used ? -1 : style );
             }
             if( who.pos_abs() != start_tile && !who.is_dead() ) {
                 core.set_position( motion.id, saved_position( who ) );
@@ -9725,7 +9840,27 @@ void native_player_simulation::update_monster( monster_motion &motion,
             return true;
         }, idle_step );
         const int spent = std::max( 0, speed - who.get_moves() );
+        if( observed.release_source() && !observed.target() ) {
+            // A transformation can replace the entire special map inside call().
+            const int style = attack_animation( *observed.release_source(), observed.released_id() );
+            if( !who.is_dead() && who.get_hp() > 0 ) {
+                monster_attack::play_instant( motion.id.value, style, now );
+            }
+#if defined(TILES) && defined(ENABLE_FP3D)
+            // The old position is independently visibility-filtered per viewer.
+            // Never transmit a hidden destination or a despawned monster ID.
+            if( style == monster_attack::teleport && who.pos_abs() != start_tile ) {
+                fp3d_spell_fx::departure( start_tile, fp3d_spell_fx::element::arcane );
+            } else if( ( who.is_dead() || who.get_hp() <= 0 ) && style != monster_attack::detonate ) {
+                using fp3d_spell_fx::element;
+                fp3d_spell_fx::departure( start_tile, style == monster_attack::takeoff ? element::wind :
+                                          style == monster_attack::fuse ? element::acid :
+                                          style == monster_attack::spore_burst ? element::nature : element::shadow );
+            }
+#endif
+        }
         if( Creature *target = observed.target() ) {
+            monster_attack::flashes().erase( motion.id.value );
             const auto origin = saved_position( who );
             const auto aim = saved_position( *target );
             const auto total = std::chrono::milliseconds( std::max<long long>( 2,

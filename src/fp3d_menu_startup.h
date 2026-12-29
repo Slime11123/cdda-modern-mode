@@ -20,6 +20,9 @@ namespace fp3d_menu
 //! Override the tileset search path before initializing the isolated worker's options.
 void set_worker_user_gfx( const std::string &path );
 
+//! Enable the animation showcase in the isolated worker's in-memory options.
+void enable_worker_animations();
+
 // Both the idle wakeup and the texture upload must ignore a writer's odd
 // sequence, the initial empty mapping, and a frame already on screen.
 constexpr bool new_shared_frame( long seq, long displayed )

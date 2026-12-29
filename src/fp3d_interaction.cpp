@@ -432,6 +432,11 @@ bool prefer_pickup_on_interact( const map &here, const fp3d_targeting::target &t
         !here.maptile_at( tile ).get_item_count() ) {
         return false;
     }
+    // A fitted spile is part of the tap, even when it is the only map item.
+    if( get_creature_tracker().continuous_projection() &&
+        here.ter( tile )->has_examine( iexamine::tree_maple_tapped ) ) {
+        return false;
+    }
     // A single loose item is the direct E target in the realtime world. Bags,
     // corpses and stacks still use their existing browse rules below.
     const auto &top = here.maptile_at( tile ).get_uppermost_item();
@@ -448,8 +453,7 @@ bool prefer_pickup_on_interact( const map &here, const fp3d_targeting::target &t
     }
     // Sealed processors have CONTAINER too. The wheel retains explicit pickup
     // wherever the map permits it. A finished kiln opens directly on its output.
-    if( !here.accessible_items( tile ) || here.ter( tile )->has_examine( iexamine::tree_maple_tapped ) ||
-        here.furn( tile )->has_examine( iexamine::stook_empty ) ) {
+    if( !here.accessible_items( tile ) || here.furn( tile )->has_examine( iexamine::stook_empty ) ) {
         return false;
     }
     if( here.furn( tile )->has_examine( iexamine::kiln_empty ) ) {

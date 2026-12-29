@@ -49,6 +49,8 @@
 #include "realtime_creature_progress.h"
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
+#include "fp3d_spell_fx.h"
+#include "realtime_sight.h"
 #include "fp3d_realtime_scene_motion.h"
 #include "fp3d_aim_reticle_sdl.h"
 #include "fp3d_reach.h"
@@ -125,6 +127,8 @@ struct visible_projectile {
     std::vector<tripoint_abs_ms> path;
     fp3d_projectile_fx::kind type;
     std::optional<Uint64> animation_start;
+    bool realtime;
+    fp3d_projectile_fx::trace_offsets offsets;
 };
 std::vector<visible_projectile> world_projectiles;
 struct activity_pose {
@@ -1737,7 +1741,7 @@ bool world_projectile_animations( bool continuous )
 }
 
 void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_fx::kind type,
-                             bool continuous )
+                             bool continuous, const fp3d_projectile_fx::trace_offsets &offsets )
 {
     const bool tracer = fp3d_projectile_fx::uses_tracer( type, !view_3d() || overhead() );
     if( path.size() < 2 || ( !tracer && !world_projectile_animations( continuous ) ) ) {
@@ -1746,16 +1750,21 @@ void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_
     // A busy simulation step must not use up the title tracer's lifetime
     // before it can be captured. Begin that clock on its first draw.
     const bool demo = is_native_menu_demo_worker();
-    const auto start = continuous && !demo ? std::optional<Uint64>( SDL_GetTicks() ) : std::nullopt;
-    const auto enqueue = [&]( std::vector<tripoint_abs_ms> run ) {
+    const bool live = continuous && !demo;
+    // Low frame rates must still show the resolved ray at least once.
+    const auto start = live && !fp3d_projectile_fx::firearm_trace( type ) ?
+                       std::optional<Uint64>( SDL_GetTicks() ) : std::nullopt;
+    const auto enqueue = [&]( std::vector<tripoint_abs_ms> run,
+                              const fp3d_projectile_fx::trace_offsets &ends ) {
         if( world_projectiles.size() == fp3d_projectile_fx::limit ) {
             world_projectiles.erase( world_projectiles.begin() );
         }
-        world_projectiles.push_back( { std::move( run ), type, start } );
+        world_projectiles.push_back( { std::move( run ), type, start, live, ends } );
     };
-    if( ( !tracer && !fp3d_projectile_fx::monster_trace( type ) ) || peer_session ) {
+    const bool gunshot = live && fp3d_projectile_fx::firearm_trace( type );
+    if( ( !tracer && !gunshot && !fp3d_projectile_fx::monster_trace( type ) ) || peer_session ) {
         // The server already split guest paths according to the guest's vision.
-        enqueue( std::move( path ) );
+        enqueue( std::move( path ), offsets );
         return;
     }
     if( !g || test_mode || ( !demo && ( !in_world || get_avatar().is_blind() ) ) ) {
@@ -1763,11 +1772,13 @@ void queue_world_projectile( std::vector<tripoint_abs_ms> path, fp3d_projectile_
     }
     map &here = reality_bubble();
     const auto &viewer = get_avatar();
+    const bool perspective_shot = gunshot && view_3d() && !overhead();
     fp3d_projectile_fx::visible_runs( path, [&]( const tripoint_abs_ms &p ) {
-        return p.z() == viewer.pos_abs().z() && here.inbounds( p ) &&
+        return ( perspective_shot || p.z() == viewer.pos_abs().z() ) && here.inbounds( p ) &&
                ( demo || viewer.sees( here, here.get_bub( p ) ) );
     }, [&]( size_t first, size_t last ) {
-        enqueue( { path.begin() + first, path.begin() + last + 1 } );
+        enqueue( { path.begin() + first, path.begin() + last + 1 },
+                 offsets.clipped( first == 0, last + 1 == path.size() ) );
     } );
 }
 
@@ -2456,7 +2467,10 @@ bool needs_separate_ui_overlay()
     // Mouse-only ImGui redraws can move a tooltip without redrawing the native
     // world. Keep every in-game ImGui window out of that retained buffer,
     // including the Escape menu, whose context is not a dedicated FP3D panel.
-    return ( in_world && ui_adaptor::has_imgui() ) || turn_based() || panel_input ||
+    // A title popup must also stay separate: the backdrop can advance many
+    // times while a modal waits for its next input event.
+    return ( ( in_world || is_main_menu_demo_active() ) && ui_adaptor::has_imgui() ) ||
+           turn_based() || panel_input ||
            aiming::active() || context_dropdown_open() || quick_wheel_input;
 }
 
@@ -3609,7 +3623,8 @@ static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
             it->animation_start = now;
         }
         const auto elapsed = now - *it->animation_start;
-        if( elapsed >= fp3d_projectile_fx::duration( it->type, it->path.size() - 1, world.overhead ) ) {
+        if( elapsed >= fp3d_projectile_fx::duration( it->type, it->path.size() - 1, world.overhead,
+                      it->realtime ) ) {
             it = world_projectiles.erase( it );
             continue;
         }
@@ -3620,6 +3635,10 @@ static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
             points.push_back( { static_cast<float>( d.x() ), d.z() * fp3d_camera::floor_height + 1.05f,
                                 static_cast<float>( d.y() ) } );
         }
+        points.front()[0] += it->offsets.start[0];
+        points.front()[2] += it->offsets.start[1];
+        points.back()[0] += it->offsets.end[0];
+        points.back()[2] += it->offsets.end[1];
         const auto d = it->path[1] - it->path[0];
         const auto span = std::hypot( static_cast<float>( d.x() ), static_cast<float>( d.y() ) );
         // Start just to the right of the player's eye line so point-blank
@@ -3639,7 +3658,7 @@ static void prepare_world_projectiles( fp3d_gpu_world_qa::prepared_world &world,
             points.front()[1] += .17f;
         }
         if( const auto visual = fp3d_projectile_fx::sample( points, world.camera, it->type, elapsed,
-                                world.overhead ) ) {
+                                world.overhead, it->realtime ) ) {
             world.projectiles.segments[world.projectile_count++] = *visual;
         }
         ++it;
@@ -4139,7 +4158,11 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                            replace_avatar ? &gpu_live_world->avatar_renderer() : nullptr,
                            frame_tick && in_world && get_option<bool>( "FP3D_MONSTER_FALL" ) &&
                            fp3d_materials::supports_monster_falls(),
-                           frame_tick && in_world && get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ) );
+                           frame_tick && in_world && get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ),
+                           frame_tick && in_world && get_option<bool>( "FP3D_MONSTER_DEATH" ) &&
+                           fp3d_materials::supports_monster_falls(),
+                           frame_tick && in_world && get_option<bool>( "FP3D_CORPSE_REVIVAL" ) &&
+                           fp3d_materials::supports_monster_falls(), peer_session );
     if( gpu_world_qa_pending ) {
         // Geometry, material slots and simple native lighting are prepared
         // together. Do not switch to a newly published pack during submission.
@@ -6633,11 +6656,37 @@ void draw_tile_tracers()
     const auto links = in_world && get_creature_tracker().continuous_projection() ?
                        realtime::seen_monster_tethers( get_avatar(), here ) :
                        std::vector<realtime::monster_tether_line>{};
+    if( world_projectiles.empty() && links.empty() && fp3d_spell_fx::local.empty() ) {
+        return;
+    }
+    int width = 0, height = 0;
+    GetLogicalRenderSize( target, &width, &height );
+    if( width <= 0 || height <= 0 ) {
+        SDL_GetCurrentRenderOutputSize( target, &width, &height );
+    }
+    const SDL_Rect clip{ static_cast<int>( viewport_x * width ), static_cast<int>( viewport_y * height ),
+                         static_cast<int>( viewport_width * width ), static_cast<int>( viewport_height * height ) };
+    if( !fp3d_spell_fx::local.empty() ) {
+        fp3d_spell_fx::draw( fp3d_spell_fx::local, target, nullptr, clip, g->ter_view_p.z(),
+        [&]( const tripoint_abs_ms &p, float ) {
+            const auto pt = center( p );
+            return SDL_FPoint{ static_cast<float>( pt.x ), static_cast<float>( pt.y ) };
+        }, [&]( const tripoint_abs_ms &p ) {
+            return realtime::sees_tile( get_avatar(), here, here.get_bub( p ) );
+        }, w );
+    }
     if( world_projectiles.empty() && links.empty() ) {
         return;
     }
     std::vector<SDL_Vertex> vertices;
     std::vector<int> indices;
+    const auto endpoint = [&]( const tripoint_abs_ms &tile, double dx, double dy ) {
+        const point c = center( tile );
+        const point u = center( tile + point::east ) - c;
+        const point v = center( tile + point::south ) - c;
+        return SDL_FPoint{ static_cast<float>( c.x + dx * u.x + dy * v.x ),
+                           static_cast<float>( c.y + dx * u.y + dy * v.y ) };
+    };
     vertices.reserve( world_projectiles.size() * 20 + links.size() * 4 );
     indices.reserve( world_projectiles.size() * 30 );
     const auto tracer_strip = [&]( const auto &a, const auto &b, const auto &c, const auto &d,
@@ -6656,13 +6705,14 @@ void draw_tile_tracers()
             it->animation_start = now;
         }
         const auto elapsed = now - *it->animation_start;
-        if( elapsed >= fp3d_projectile_fx::tracer_ms || !fp3d_projectile_fx::uses_tracer( it->type, true ) ||
+        if( elapsed >= fp3d_projectile_fx::duration( it->type, it->path.size() - 1, true, it->realtime ) ||
+            !fp3d_projectile_fx::uses_tracer( it->type, true ) ||
             it->path.front().z() != g->ter_view_p.z() ) {
             it = world_projectiles.erase( it );
             continue;
         }
-        const point from = center( it->path.front() );
-        const point to = center( it->path.back() );
+        const auto from = endpoint( it->path.front(), it->offsets.start[0], it->offsets.start[1] );
+        const auto to = endpoint( it->path.back(), it->offsets.end[0], it->offsets.end[1] );
         if( elapsed == 0 && it->type == fp3d_projectile_fx::kind::npc_bullet &&
             is_native_menu_demo_worker() && env_enabled( "CDDA_FP3D_QA_MENU_TRACERS" ) ) {
             std::cerr << "[menu] NPC tracer " << from.x << " " << from.y << " "
@@ -6674,7 +6724,7 @@ void draw_tile_tracers()
             tracer_strip( a, b, c, d, green, blue, alpha, red );
         };
         fp3d_projectile_fx::tracer_strips( from.x, from.y, to.x, to.y, w,
-                                         fp3d_projectile_fx::tracer_at( elapsed, it->type ), strip, it->type );
+                                         fp3d_projectile_fx::tracer_at( elapsed, it->type, it->realtime ), strip, it->type );
         ++it;
     }
     for( const auto &link : links ) {
@@ -6685,11 +6735,7 @@ void draw_tile_tracers()
             const auto ix = static_cast<int>( std::floor( x ) );
             const auto iy = static_cast<int>( std::floor( y ) );
             const tripoint_abs_ms tile( ix, iy, link.z );
-            const point c = center( tile );
-            const point u = center( tile + point::east ) - c;
-            const point v = center( tile + point::south ) - c;
-            return SDL_FPoint{ static_cast<float>( c.x + ( x - ix - .5 ) * u.x + ( y - iy - .5 ) * v.x ),
-                               static_cast<float>( c.y + ( x - ix - .5 ) * u.y + ( y - iy - .5 ) * v.y ) };
+            return endpoint( tile, x - ix - .5, y - iy - .5 );
         };
         const auto a = project( link.from_x, link.from_y );
         const auto b = project( link.to_x, link.to_y );
@@ -6712,13 +6758,6 @@ void draw_tile_tracers()
     if( indices.empty() ) {
         return;
     }
-    int width = 0, height = 0;
-    GetLogicalRenderSize( target, &width, &height );
-    if( width <= 0 || height <= 0 ) {
-        SDL_GetCurrentRenderOutputSize( target, &width, &height );
-    }
-    const SDL_Rect clip{ static_cast<int>( viewport_x * width ), static_cast<int>( viewport_y * height ),
-                         static_cast<int>( viewport_width * width ), static_cast<int>( viewport_height * height ) };
     SDL_Rect previous;
     const bool clipped = SDL_RenderClipEnabled( target );
     SDL_GetRenderClipRect( target, &previous );
@@ -6928,6 +6967,15 @@ void compose()
             if( frame && !player_motion.death && realtime_player_position && spell_area ) {
                 fp3d_realtime_range::draw_spell_3d( renderer, view_clip, frame->origin, frame->camera,
                                                    frame->aspect, spell_area );
+            }
+            if( frame && !player_motion.death && realtime_player_position && ( !peer_session || spell_view ) ) {
+                auto &events = spell_view ? spell_view->spell_effects : fp3d_spell_fx::local;
+                if( !events.empty() ) {
+                    fp3d_spell_fx::draw_world( events, renderer, view_clip, frame->origin, frame->camera,
+                                               frame->aspect, [&]( const tripoint_abs_ms &p ) {
+                        return p == frame->origin || presented_tile_visible( p );
+                    } );
+                }
             }
             if( frame && !frame->overhead && !player_motion.death && modern_throw::preview_range > 0 ) {
                 draw_throw_preview( *frame );

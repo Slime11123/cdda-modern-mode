@@ -205,6 +205,7 @@ class outfit
         void sort_armor( Character &guy );
         void sort_by_layer( Character &guy );
         bool shift_layer( Character &guy, const item &piece, bool outward );
+        bool move_layer_to( Character &guy, const item &piece, const item &target );
         /*
          * when you break out of a grab you have a chance to lose some things from your pockets
          * that are hanging off your character

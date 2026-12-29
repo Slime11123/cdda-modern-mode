@@ -36,6 +36,7 @@
 #include "map_scale_constants.h"
 #include "mapdata.h"
 #include "mattack_common.h"
+#include "mattack_actors.h"
 #include "messages.h"
 #include "monfaction.h"
 #include "mongroup.h"
@@ -2035,7 +2036,21 @@ bool realtime::creature_progress::decision::invoke( monster &who, const std::str
     }
     // The map key is authoritative even for composite or renamed attacks.
     current->candidate = &key;
+    const mtype *const source = who.type;
+    const int moves_before = who.get_moves();
     const bool used = attack.call( who );
+    // Foraging returns true even on an empty search. Guns can consume an
+    // action without discharging. These actors mark the actual event in call().
+    const bool explicit_only = key == "GRAZE" || key == "BROWSE" || key == "EAT_FOOD" ||
+                               key == "EAT_CARRION" || key == "EAT_CROP" || key == "FORMBLOB" ||
+                               key == "KAMIKAZE" || dynamic_cast<const gun_actor *>( &attack );
+    if( !current->pending && ( ( used && !explicit_only ) || source != who.type ||
+                               ( key == "PARROT" && who.get_moves() < moves_before ) ) ) {
+        release( who );
+    }
+    if( current->released == key && !key.empty() ) {
+        current->released_type = source;
+    }
     current->candidate = nullptr;
     return used;
 }

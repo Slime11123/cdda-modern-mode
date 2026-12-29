@@ -58,6 +58,7 @@
 #include "fp3d_modern_ui.h"
 #include "fp3d_spell_mode.h"
 #include "fp3d_spell_preview.h"
+#include "fp3d_spell_fx.h"
 #include "magic_spell_effect_helpers.h"
 #include "scoped_rng.h"
 #include "magic.h"
@@ -91,6 +92,7 @@
 #include "npc.h"
 #include "output.h"
 #include "realtime_modal_input.h"
+#include "realtime_notifications.h"
 #include "realtime_regions.h"
 #include "realtime_spell_study.h"
 #include "realtime_spell_cast.h"
@@ -111,6 +113,7 @@
 #include "ret_val.h"
 #include "sdltiles.h"
 #include "talker.h"
+#include "talker_topic.h"
 #include "translations.h"
 #include "ui_manager.h"
 #include "uilist.h"
@@ -971,12 +974,15 @@ bool game::run_realtime_world( int day_minutes )
     fp3d_realtime_sct::clock combat_text_clock;
     SCT.vSCT.clear();
     fp3d_spell_mode::selected.reset();
+    fp3d_spell_mode::shortcuts = {};
+    fp3d_spell_fx::reset();
     std::string held_spell;
     wall_clock::time_point next_spell_stats{};
     on_out_of_scope clear_presentation( [] {
         fp3d_spell_mode::selected.reset();
         fp3d_spell_mode::buttons = {};
         fp3d_spell_mode::overlay.reset();
+        fp3d_spell_fx::reset();
         SCT.vSCT.clear();
         fp3d_compositor::clear_realtime_player_position();
         modern_throw::preview_range = 0;
@@ -1125,7 +1131,11 @@ bool game::run_realtime_world( int day_minutes )
     fp3d_performance::idle_snapshot_gate idle_snapshots;
     bool pending_action = false;
     realtime::autosave_schedule save_schedule;
+    realtime::notification_queue notifications;
+    bool advancing_world = false;
     const auto advance_world = [&]( std::chrono::nanoseconds elapsed, bool live_menu ) {
+        restore_on_out_of_scope restore_advancing( advancing_world );
+        advancing_world = true;
         if( combat_text_clock.advance( SCT, elapsed ) ) {
             invalidate_main_ui_adaptor();
         }
@@ -1350,6 +1360,11 @@ bool game::run_realtime_world( int day_minutes )
             movement_ready = !motion.x && !motion.y;
         };
         menu.idle = [&] {
+            // A native prompt raised from inside a tick can itself poll input.
+            // Don't enter the scheduler or dereference the outer menu target twice.
+            if( advancing_world ) {
+                return true;
+            }
             const auto valid = [&] {
                 return !realtime_interaction_interrupted && uquit == QUIT_NO &&
                        !u.is_dead_state() && still_reachable();
@@ -1582,6 +1597,24 @@ bool game::run_realtime_world( int day_minutes )
         if( !hosting && session_finished() ) {
             break;
         }
+        if( !notifications.empty() && input.focused && !panel && !tile_menu && !respawn.panel &&
+            !u.is_dead_state() && !u.in_sleep_state() && !u.activity ) {
+            const auto motion = menu_movement();
+            if( !motion.x && !motion.y && !motion.brake && !ImGui::GetIO().WantTextInput &&
+                !ImGui::IsMouseDown( ImGuiMouseButton_Left ) && !ImGui::IsMouseDown( ImGuiMouseButton_Right ) ) {
+                const auto notice = notifications.pop();
+                const fp3d_compositor::scoped_native_modal_hud notice_hud( true );
+                run_live_menu( [&] {
+                    if( notice.dialogue ) {
+                        u.talk_to( get_talker_for( std::vector<std::string> { notice.text } ), false, false, true );
+                    } else {
+                        popup( notice.text );
+                    }
+                }, no_target, false );
+                previous_frame = wall_clock::now();
+                continue;
+            }
+        }
         const auto elapsed = frame_start - previous_frame;
         previous_frame = frame_start;
         const bool previously_focused = input.focused;
@@ -1591,6 +1624,11 @@ bool game::run_realtime_world( int day_minutes )
                                    modern_reach::range( u, u.get_wielded_item() ) );
         const auto throwable = u.get_wielded_item();
         const bool can_throw = modern_reach::throw_on_aim( u, throwable );
+        if( input.hotbar_slot && !panel && !tile_menu && !u.activity && input.focused &&
+            !fp3d_multiplayer::chat::typing() && fp3d_spell_mode::select_shortcut( *input.hotbar_slot ) ) {
+            input.hotbar_slot.reset();
+            next_spell_stats = {};
+        }
         auto &chosen_spell = fp3d_spell_mode::selected;
         if( chosen_spell && !chosen_spell->wand.empty() ) {
             const auto source = realtime::equipped_cast_source( u, chosen_spell->wand );
@@ -1609,6 +1647,9 @@ bool game::run_realtime_world( int day_minutes )
                                       sp.has_flag( spell_flag::RANDOM_TARGET );
             chosen_spell->failure = static_cast<int>( std::round( 100 * sp.spell_fail( u ) ) );
             chosen_spell->moves = sp.casting_time( u );
+            if( chosen_spell->instant() ) {
+                chosen_spell->locked_monster = 0;
+            }
             chosen_spell->cost = sp.energy_cost( u );
             chosen_spell->price = std::to_string( chosen_spell->cost ) + " " + sp.energy_string();
             next_spell_stats = frame_start + std::chrono::milliseconds( 250 );
@@ -2260,11 +2301,14 @@ bool game::run_realtime_world( int day_minutes )
                             }
                         }
                     }
-                    if( !acquired && input.primary_held && ( chosen_spell->wand.empty() ?
+                    if( !acquired && ( chosen_spell->instant() || input.primary_held ) &&
+                        ( chosen_spell->wand.empty() ?
                         fp3d_spell_mode::begin_pointer_spell( u, chosen_spell->id, tile ) :
                         tile && realtime::start_wand_cast( u, chosen_spell->wand, chosen_spell->id, *tile ) ) &&
                         ( !chosen_spell->locked_monster || realtime::bind_spell_monster( u, chosen_spell->locked_monster ) ) ) {
-                        held_spell = chosen_spell->id;
+                        if( u.activity.moves_left > 0 ) {
+                            held_spell = chosen_spell->id;
+                        }
                     }
                 }
             } else if( chosen_spell && spell_buttons.weapon && input.aim_held ) {
@@ -2951,7 +2995,14 @@ bool game::run_realtime_world( int day_minutes )
                     add_msg( m_info, fp3d_ui::text( "The target is no longer available.", "目标已失效或超出范围。" ) );
                 }
             } else if( realtime::spell_cast_ready( u.activity ) ) {
+                const bool keep_aim = input.aim_held && fp3d_spell_mode::selected;
                 run_live_menu( [&] { realtime::finish_spell_cast( u ); }, no_target, false );
+                // A completed spell resets menu input. Restore only the original
+                // right-button hold, never a click that belonged to the menu.
+                if( keep_aim && fp3d_spell_mode::selected && SDL_GetKeyboardFocus() &&
+                    ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_RMASK ) ) {
+                    input.aim_held = true;
+                }
             } else {
                 const auto menu = u.activity.id();
                 const int before = u.get_moves();
@@ -3086,6 +3137,9 @@ bool game::run_realtime_world( int day_minutes )
             authority.cancel_local_travel();
             publish_presentation( false );
             auto entries = fp3d_quick_menu::entries( false );
+            entries.push_back( { fp3d_ui::text( "Held item", "手上物品" ),
+                                fp3d_ui::text( "Drop or stow the wielded item.", "放下手上物品或放入随身容器。" ),
+                                ACTION_NULL, "FP3D_HELD_ITEM" } );
             if( fp3d_modern_ui::magiclysm_enabled() ) {
                 entries.push_back( { fp3d_ui::text( "Magiclysm", "大魔法" ),
                                      fp3d_ui::text( "Open the shared Magiclysm spell page.",
@@ -3102,6 +3156,8 @@ bool game::run_realtime_world( int day_minutes )
             if( choice && !realtime_interaction_interrupted && !u.is_dead_state() ) {
                 if( tile_command( *choice ) == "FP3D_PICKUP_LONG" || choice->action == ACTION_PICKUP ) {
                     request_pickup();
+                } else if( tile_command( *choice ) == "FP3D_HELD_ITEM" ) {
+                    open_panel( fp3d_modern_ui::held_item_page );
                 } else if( tile_command( *choice ) == "FP3D_PANEL" ) {
                     if( fp3d_compositor::uses_hud() ) {
                         open_panel( -1 );

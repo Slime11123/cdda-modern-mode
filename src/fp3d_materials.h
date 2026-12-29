@@ -62,6 +62,8 @@ std::vector<field_frame> sprite_animation_gpu( const fp3d_snapshot::sprite &imag
 // 3D view never runs faster or slower with the frame rate. phase desynchronises
 // equal creatures standing on different tiles. Null when nothing is resident.
 // Resolve the attack against the exact visible atlas frame.
+bool supports_attack_cues();
+bool native_evolution_pair( const std::string &from, const std::string &to );
 int attack_variant( const fp3d_snapshot::sprite &image, unsigned frame_roll, const uv_rect &uv );
 int zombie_walk_variant( const fp3d_snapshot::sprite &image );
 float sprite_aspect( const std::optional<uv_rect> &uv );

@@ -4,7 +4,10 @@
 #include <chrono>
 #include <deque>
 #include "fp3d_fast.h"
+#include "realtime_monster_life.h"
+#include "realtime_evolution.h"
 #include "fp3d_spell_preview.h"
+#include "fp3d_spell_fx.h"
 #include "reach_feedback.h"
 #include "modern_2d_camera.h"
 #include "type_id.h"
@@ -312,6 +315,8 @@ struct creature_pose : peer_pose {
     bool melee_windup = false;
     int fall_frame = -1;
     int attack_frame = -1;
+    realtime::evolution::transition evolution{};
+    bool evolving = false;
     std::string stance;
     std::vector<std::string> effects;
     std::string attitude;
@@ -343,12 +348,15 @@ struct creature_impact {
     int hp;
     int maximum;
     bool died;
+    bool collapse = false;
 };
 struct projectile_visual {
     std::uint64_t serial;
     fp3d_projectile_fx::kind type;
     std::vector<tripoint_abs_ms> path;
     std::chrono::steady_clock::time_point created;
+    fp3d_projectile_fx::trace_offsets offsets{};
+    bool presented = false;
 };
 struct combat_caption {
     std::uint64_t serial;
@@ -364,6 +372,7 @@ struct combat_caption {
 struct creature_frame {
     std::vector<combat_caption> captions;
     std::vector<projectile_visual> projectiles;
+    std::vector<fp3d_spell_fx::effect> spell_effects;
     std::uint64_t last_impact = 0;
     std::vector<creature_impact> impacts;
     std::uint64_t tick = 0;
@@ -425,6 +434,7 @@ struct peer_view {
     fp3d_sprite_walk::tracker steps;
     fp3d_creature_walk::tracker creature_steps;
     std::map<std::uint64_t, creature_pose> creatures;
+    realtime::life::queue collapses;
     std::uint64_t creature_tick = 0;
     int creature_level = 0;
     std::chrono::steady_clock::time_point creature_time{};
@@ -456,6 +466,7 @@ struct peer_view {
     };
     std::vector<caption_line> caption_lines;
     std::deque<projectile_visual> projectiles;
+    mutable fp3d_spell_fx::queue spell_effects;
     std::optional<float> attack_progress;
     std::optional<std::pair<int, int>> attack_anchor;
     float attack_scale = 0;

@@ -16,6 +16,7 @@
 #include "path_info.h"
 #include <set>
 #include "avatar.h"
+#include "bodypart.h"
 #include "gun_mode.h"
 #include "item.h"
 #include "item_location.h"
@@ -606,6 +607,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
               ( !frame.captions.empty() && frame.captions.back().serial > base.last_impact ) ||
               ( !frame.impacts.empty() && frame.impacts.back().serial > base.last_impact ) ||
               ( !frame.projectiles.empty() && frame.projectiles.back().serial > base.last_impact ) ||
+              ( !frame.spell_effects.empty() && frame.spell_effects.back().serial > base.last_impact ) ||
               now >= viewer.actor_keepalive ) &&
             send_message( key, kind::creatures, frame.encode( base ) ) ) {
             viewer.resend_creatures = false;
@@ -1039,6 +1041,7 @@ void admission_server::run_host_commands()
     }
     // Run at a frame boundary, outside SDL input, network iteration and
     // nested menus. All targets are bound to the original connection nonce.
+    using action = chat::host_command::action;
     while( const auto command = chat::take_command() ) {
         const auto &room = view();
         const auto member_for = [&]( const std::string &key ) {
@@ -1047,7 +1050,7 @@ void admission_server::run_host_commands()
             } );
         };
         const auto from = member_for( command->source );
-        if( command->set_spawn ) {
+        if( command->kind == action::set_spawn ) {
             if( from == room.members.end() || !from->host || !from->self ||
                 !world_generator->active_world || get_avatar().is_dead_state() ) {
                 chat::notice( fp3d_ui::text( "Cannot set world spawn now.", "当前无法设置世界重生点。" ) );
@@ -1064,13 +1067,14 @@ void admission_server::run_host_commands()
             continue;
         }
         const auto to = member_for( command->destination );
-        if( !room.host || from == room.members.end() || to == room.members.end() || from == to ) {
+        if( !room.host || from == room.members.end() || to == room.members.end() ||
+            ( from == to && command->kind != action::kill ) ) {
             chat::notice( fp3d_ui::text( "Player disconnected.", "玩家已离线。" ) );
             continue;
         }
         const auto &key = command->destination;
         const std::string name = to->name;
-        if( command->kick ) {
+        if( command->kind == action::kick ) {
             // The transport may immediately invalidate both roster iterators.
             if( !from->host || !from->self || to->host || to->self ||
                 !( is_direct() ? fp3d_lan::kick( key ) : fp3d_eos::kick( key ) ) ) {
@@ -1104,6 +1108,39 @@ void admission_server::run_host_commands()
         const auto destination = endpoint( *to );
         if( !source.value || !destination.value ) {
             chat::notice( fp3d_ui::text( "Both players must be in the game.", "双方都需要已进入游戏。" ) );
+            continue;
+        }
+        if( command->kind == action::kill ) {
+            if( !from->host || !from->self ) {
+                chat::notice( fp3d_ui::text( "Only the host can use this command.", "仅房主可使用此指令。" ) );
+                continue;
+            }
+            avatar &target = to->host && to->self ? get_avatar() : *guests.at( key )->player;
+            if( target.is_dead_state() || awaiting_respawn( target ) ) {
+                chat::notice( name + fp3d_ui::text( " is already dead.", " 已经死亡。" ) );
+                continue;
+            }
+            // Use the character's own anatomy. Normal death processing handles
+            // the host's watch mode and each guest's map, hotbar and inventory.
+            for( const bodypart_id &part : target.get_all_body_parts( get_body_part_flags::only_main ) ) {
+                if( part->is_vital ) {
+                    target.clear_killer();
+                    target.set_part_hp_cur( part, 0 );
+                    break;
+                }
+            }
+            if( !target.is_dead_state() ) {
+                chat::notice( fp3d_ui::text( "Cannot kill ", "无法杀死 " ) + name );
+                continue;
+            }
+            next_roster = {};
+            for( auto &[connection, guest] : guests ) {
+                guest->next_poses = {};
+                guest->next_reliable = {};
+                if( guest->endpoint == destination ) {
+                    guest->next_hud = {};
+                }
+            }
             continue;
         }
         if( !authority.teleport_player( source, destination ) ) {
@@ -2155,6 +2192,7 @@ void admission_client::cancel_reconnect()
 void admission_client::lost_transport()
 {
     fp3d_spell_mode::selected.reset();
+    fp3d_spell_mode::shortcuts = {};
     fp3d_spell_mode::buttons = {};
     fp3d_spell_mode::overlay.reset();
     const auto &room = view();
@@ -2485,6 +2523,7 @@ join_check admission_client::configure( WORLD &world, const std::function<bool()
     accepted_rules.clear();
     world_view.room_mods.clear();
     fp3d_spell_mode::selected.reset();
+    fp3d_spell_mode::shortcuts = {};
     fp3d_spell_mode::buttons = {};
     fp3d_spell_mode::overlay.reset();
     if( !choosing || settings.empty() ) {

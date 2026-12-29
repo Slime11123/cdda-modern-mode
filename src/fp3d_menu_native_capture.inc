@@ -18,7 +18,6 @@ void set_native_menu_canvas( int width, int height );
 namespace {
 // Store full-detail, aspect-preserving map frames as PNG.  The original
 // 720x405 BMP path shrank tiles before enlarging them again.
-constexpr Uint32 menu_frame_interval = 25;
 // Hard ceiling for one streamed frame. Beyond this the PNG cost outweighs
 // any visible gain on a title screen backdrop.
 constexpr int menu_canvas_max_width = 1920;
@@ -624,7 +623,7 @@ void menu_load_next_frame()
         return;
     }
 #endif
-    if( now - menu_last_play < menu_frame_interval && menu_play_texture ) {
+    if( now - menu_last_play < fp3d_menu::frame_interval_ms && menu_play_texture ) {
         return;
     }
     const std::filesystem::path candidate = menu_frame_path( menu_play_index );

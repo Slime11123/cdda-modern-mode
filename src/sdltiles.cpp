@@ -346,9 +346,13 @@ bool is_native_menu_demo_worker()
 }
 void set_main_menu_demo_active( bool active )
 {
-    // Only controls the UI backdrop. The sandbox worker owns world state.
+    // This flag tracks the title session, including its nested dialogs. The
+    // option controls whether the session actually has a running producer.
     main_menu_demo_active = active;
-    if( !active ) {
+    if( active ) {
+        start_native_menu_demo();
+    } else {
+        stop_native_menu_demo();
         title_link_pressed = false;
         title_link_bounds = {};
     }
@@ -5813,6 +5817,12 @@ static void CheckMessages( bool defer_panel_present = false
     }
     static Uint32 last_edge_frame = SDL_GetTicks();
     const Uint32 edge_now = SDL_GetTicks();
+    // Recompose without returning a fake key/timeout to a modal or running
+    // its UI callbacks. This also polls for the first frame and the PNG fallback.
+    if( fp3d_menu::popup_frame_due( main_menu_demo_active, title_link_input,
+                                    menu_worker_started, edge_now - lastupdate ) ) {
+        needupdate = true;
+    }
     if( edge_now - last_edge_frame >= 16 ) {
         point mouse;
         MousePositionPixels( &mouse.x, &mouse.y );

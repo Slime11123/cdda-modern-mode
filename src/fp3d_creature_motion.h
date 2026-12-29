@@ -3,12 +3,61 @@
 #include "fp3d_ultica_walk.h"
 #include "fp3d_zombie_run.h"
 #include "fp3d_zombie_fall.h"
+#include "realtime_monster_life.h"
 #include "fp3d_zombie_attack.h"
 #include "fp3d_creature_attack.h"
+#include "fp3d_cast_fx.h"
 #include "fp3d_hulk_attack.h"
 
 namespace fp3d_creature_walk
 {
+static_assert( realtime::monster_attack::maximum < realtime::life::collapse );
+
+// Death takes the weight off the wrists after impact. A revived body starts
+// prone and flexes twice before the native stand attempt, never falls again.
+inline fp3d_zombie_fall::pose life_pose( int frame )
+{
+    using namespace fp3d_zombie_fall;
+    if( realtime::life::falling( frame ) ) {
+        const int t = frame - realtime::life::collapse;
+        constexpr int keys[] = { 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10, 10, 10 };
+        fp3d_zombie_fall::pose p = poses[keys[t]];
+        if( t == 1 || t == 2 ) {
+            const float pull = t == 1 ? 2.f : 3.f;
+            p.skull.x -= pull;
+            p.chest.x -= pull * .6f;
+            p.palm.x -= pull;
+            p.palm.y += pull;
+            p.elbow.y += pull * .6f;
+            p.nod = -6;
+            p.reach = -2;
+        } else if( t >= 3 && t <= 7 ) {
+            p.palm.y = std::min( 30.f, p.palm.y + 4.f );
+            p.elbow.y += 2;
+            p.nod += 7;
+        } else if( t >= 12 ) {
+            p.skull.y += t >= 14 ? 2 : 1;
+            p.nod = t >= 14 ? 79 : 71;
+            p.palm.x -= t >= 15 ? 2 : 1;
+            p.elbow.y += 1;
+            p.reach = t >= 14 ? 8 : 9;
+        }
+        return p;
+    }
+    if( realtime::life::rising( frame ) ) {
+        const int t = frame - realtime::life::rise;
+        constexpr int twitch[] = { 10, 10, 10, 10, 10, 11, 12, 11, 10, 11, 10 };
+        fp3d_zombie_fall::pose p = poses[t <= 10 ? twitch[t] : t];
+        if( t == 5 || t == 6 || t == 9 ) {
+            p.palm.x -= 2;
+            p.elbow.y -= 1;
+            p.reach -= 2;
+        }
+        return p;
+    }
+    return poses[frame - first];
+}
+
 // Profile -1 uses the full canvas for glyphs and unclassified art.
 template<typename Emit>
 void fall_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit, bool trim )
@@ -42,9 +91,10 @@ void fall_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit, bool
     if( slot.profile != profile || slot.step != frame ) {
         slot.profile = profile;
         slot.step = frame;
-        const auto &k = poses[frame - first];
+        const auto k = life_pose( frame );
         painter out{ w, h, air ? h : bottom, {} };
-        if( frame == fp3d_zombie_fall::first || frame == fp3d_zombie_fall::last ) {
+        if( frame == fp3d_zombie_fall::first || frame == fp3d_zombie_fall::last ||
+            frame == realtime::life::collapse || frame == realtime::life::final_rise ) {
             for( int y = top; y < bottom; ++y ) {
                 out.runs.push_back( { l, y, r, {l, y} } );
             }
@@ -87,8 +137,17 @@ template<typename Emit>
 void movement_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit,
                     bool trim_monster = true )
 {
+    // Use the complete selected texture at the live endpoints. Some weighted
+    // skins have pixels (hair, gear or shadows) outside the rig bounds.
+    if( frame == realtime::life::collapse || frame == realtime::life::final_rise ) {
+        emit( 0.f, 1.f, 0.f, 1.f );
+        emit( 1.f, 1.f, 1.f, 1.f );
+        emit( 1.f, 0.f, 1.f, 0.f );
+        emit( 0.f, 0.f, 0.f, 0.f );
+        return;
+    }
     if( frame >= realtime::monster_attack::first && frame <= realtime::monster_attack::maximum &&
-        ( variant <= -2 || variant >= first_ultica ) ) {
+        ( variant <= fp3d_creature_attack::glyph || variant >= first_ultica ) ) {
         if( variant >= first_ultica && frame <= realtime::monster_attack::zombie_last &&
             movement_body( variant ).id == "mon_zombie_hulk" ) {
             fp3d_hulk_attack::mesh( variant, frame - realtime::monster_attack::first, mirror, atlas,
@@ -104,7 +163,7 @@ void movement_mesh( int variant, int frame, bool mirror, bool atlas, Emit emit,
         return;
     }
     if( frame >= fp3d_zombie_fall::first ) {
-        if( frame <= fp3d_zombie_fall::last ) {
+        if( frame <= fp3d_zombie_fall::last || realtime::life::special( frame ) ) {
             fall_mesh( variant, frame, mirror, atlas, emit, trim_monster );
             return;
         }
