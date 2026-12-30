@@ -6,6 +6,7 @@
 #include "fp3d_horizons.h"
 #include "fp3d_stone.h"
 #include "fp3d_model_profile.h"
+#include "fp3d_vehicle_interior.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -1983,6 +1984,8 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
             using fp3d_vehicle::role;
             if( part.kind == role::roof || part.kind == role::door || part.kind == role::body ||
                 part.kind == role::frame || part.kind == role::cargo || part.kind == role::armor ||
+                part.kind == role::seat ||
+                fp3d_vehicle::interior::identify( part.id ) != fp3d_vehicle::interior::fitting::none ||
                 part.id.find( "rotor" ) != std::string::npos ||
                 part.id.find( "engine_turbine_" ) == 0 ||
                 part.id == "crane_medium_internal" || part.id == "turret_mount" ||

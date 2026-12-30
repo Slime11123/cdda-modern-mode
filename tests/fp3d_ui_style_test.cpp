@@ -260,6 +260,8 @@ TEST_CASE( "survival_map_wheel_only_changes_the_hovered_canvas", "[survival_map_
     io.Fonts->GetTexDataAsRGBA32( &pixels, &width, &height );
     io.ConfigInputTrickleEventQueue = false;
     int radius = 32;
+    fp3d_map::free_view camera;
+    tripoint_abs_omt center( -100, 23, 1 );
     const auto frame = [&]( float x, float wheel ) {
         io.AddMousePosEvent( x, 80.f );
         io.AddMouseWheelEvent( 0.f, wheel );
@@ -269,7 +271,9 @@ TEST_CASE( "survival_map_wheel_only_changes_the_hovered_canvas", "[survival_map_
         ImGui::Begin( "Map", nullptr, ImGuiWindowFlags_NoTitleBar );
         ImGui::SetCursorScreenPos( { 100.f, 40.f } );
         ImGui::InvisibleButton( "##map_cells", { 200.f, 200.f } );
-        const bool changed = fp3d_map::zoom_canvas( radius );
+        const bool changed = camera.enabled ?
+                             fp3d_map::drag_canvas( camera, center, radius, { 200, 200 }, 4 ) :
+                             fp3d_map::zoom_canvas( radius );
         ImGui::End();
         ImGui::EndFrame();
         return changed;
@@ -290,6 +294,32 @@ TEST_CASE( "survival_map_wheel_only_changes_the_hovered_canvas", "[survival_map_
     io.AddMouseButtonEvent( ImGuiMouseButton_Left, true );
     CHECK_FALSE( frame( 150, 1 ) );
     CHECK( radius == 32 );
+    io.AddMouseButtonEvent( ImGuiMouseButton_Left, false );
+    camera.enabled = true;
+    camera.tile = 20;
+    REQUIRE( frame( 150, 0 ) );
+    io.AddMouseButtonEvent( ImGuiMouseButton_Left, true );
+    frame( 150, 0 );
+    CHECK_FALSE( frame( 157, 0 ) );
+    CHECK( camera.x == Approx( -.35 ) );
+    io.AddMouseButtonEvent( ImGuiMouseButton_Left, false );
+    frame( 157, 0 );
+    const double anchor = center.x() + camera.x - 43. / camera.tile;
+    frame( 157, 1 );
+    CHECK( camera.tile > 20 );
+    CHECK( center.x() + camera.x - 43. / camera.tile == Approx( anchor ) );
+    const double start = center.x() + camera.x;
+    for( int i = 0; i < 16; ++i ) {
+        io.AddMouseButtonEvent( ImGuiMouseButton_Left, true );
+        frame( 280, 0 );
+        frame( 120, 0 );
+        io.AddMouseButtonEvent( ImGuiMouseButton_Left, false );
+        frame( 120, 0 );
+    }
+    CHECK( center.x() > 0 );
+    CHECK( center.x() + camera.x == Approx( start + 16 * 160. / camera.tile ) );
+    CHECK( center.z() == 1 );
+    CHECK( radius <= 32 );
 }
 
 TEST_CASE( "survival_map_uses_native_overmap_tiles_without_changing_renderer_or_world",

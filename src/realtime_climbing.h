@@ -28,6 +28,9 @@ inline int climbing_moves( int difficulty )
     return difficulty > 5 ? 0 : 50 + difficulty * 100;
 }
 
+// A down staircase without a return stair on the storey below it.
+bool broken_stair_landing( const map &area, const tripoint_bub_ms &p );
+
 // Negative cost denotes a slip. Charge the magnitude even on failure.
 int obstacle_cost( const avatar &who, const tripoint_bub_ms &target );
 bool offers_glide( const Character &who );

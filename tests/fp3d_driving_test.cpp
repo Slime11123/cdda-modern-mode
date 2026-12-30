@@ -4,6 +4,9 @@
 #include "fp3d_hud.h"
 #include "fp3d_menu_demo.h"
 #include "fp3d_peer_vehicle.h"
+#include "fp3d_quick_menu.h"
+#include "fp3d_ui_language.h"
+#include "veh_utils.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_map.h"
@@ -690,6 +693,162 @@ TEST_CASE( "tandem_saddles_with_side_baskets", "[tandem_entry]" )
     }
 }
 
+TEST_CASE( "angled_cycle_saddle_behind_the_front_wheel", "[bike_overlap]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    using fp3d_interaction::driving_action;
+    const int role = GENERATE( 0, 1, 2, 3 );
+    const bool same_cell = GENERATE( false, true );
+    const bool rear = same_cell && GENERATE( false, true );
+    CAPTURE( role, same_cell, rear );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &primary = get_map();
+    avatar &host = get_avatar();
+    host.setpos( primary, tripoint_bub_ms( 60, 69, 0 ) );
+    const auto host_start = host.pos_abs();
+    const auto origin = host_start + point( role == 3 ? 2947 : 7, 0 );
+    auto region = region_for( primary, origin );
+    REQUIRE( static_cast<bool>( region ) == ( role == 3 ) );
+    map &area = region ? *region : primary;
+    if( region ) {
+        clear_vehicles( &area );
+    }
+    const auto tile = area.get_bub( origin );
+    for( const auto &p : area.points_in_radius( tile, 9, 0 ) ) {
+        area.ter_set( p, ter_id( "t_pavement" ) );
+        area.furn_set( p, furn_id( "f_null" ) );
+        area.clear_fields( p );
+    }
+    auto *car = area.add_vehicle( vproto_id( "tandem" ), tile, 245_degrees, 0, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] { area.destroy_vehicle( car ); } );
+    car->is_locked = false;
+    const int basket = car->install_part( area, point_rel_ms( 1, 0 ), vpart_id( "basketlg" ) );
+    REQUIRE( basket >= 0 );
+    REQUIRE( car->install_part( area, point_rel_ms( 0, 1 ), vpart_id( "basketsm_external" ) ) >= 0 );
+    REQUIRE( car->install_part( area, point_rel_ms( -1, 1 ), vpart_id( "basketlg_external" ) ) >= 0 );
+    const int driver = car->part_with_feature( point_rel_ms::zero, VPFLAG_BOARDABLE, true );
+    REQUIRE( driver >= 0 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 82990 ) );
+    guest.setpos( primary, tripoint_bub_ms( 62, 64, 0 ) );
+    avatar &rider = role >= 2 ? guest : host;
+    const player_id endpoint{ role >= 2 ? 2u : 1u };
+    // Either the front basket or the second saddle rounds onto the driver tile.
+    car->realtime_pose = ground_vehicle_pose( *car );
+    car->realtime_pose->heading = -114.68919267;
+    car->realtime_pose->x += same_cell ? -.4 : .3686993;
+    car->realtime_pose->y += same_cell ? -.46 : .4772847;
+    const int target = rear ?
+                       car->part_with_feature( point_rel_ms( -1, 0 ), VPFLAG_BOARDABLE, true ) : driver;
+    REQUIRE( target >= 0 );
+    const auto center = mount_position( *car, target );
+    const double x = center.x - 2.45;
+    const double y = center.y - .04;
+    const tripoint_abs_ms start( static_cast<int>( std::floor( x ) ), static_cast<int>( std::floor( y ) ), 0 );
+    rider.setpos( area, area.get_bub( start ) );
+    rider.set_realtime_tile_position( x - start.x(), y - start.y() );
+    native_player_simulation sim( *g, primary, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    car->precalc_mounts( 0, 245_degrees, point_rel_ms::zero );
+    if( region ) {
+        refresh_region( area );
+    } else {
+        area.rebuild_vehicle_level_caches();
+        area.build_map_cache( 0, true );
+    }
+    const int overlap = same_cell ?
+                        car->part_with_feature( point_rel_ms( -1, 0 ), VPFLAG_BOARDABLE, true ) :
+                        car->part_with_feature( point_rel_ms( 1, 0 ), VPFLAG_WHEEL, true );
+    REQUIRE( overlap >= 0 );
+    REQUIRE( car->abs_part_pos( driver ) == car->abs_part_pos( overlap ) );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( rider.in_vehicle ) {
+            area.unboard_passenger( rider, rider.pos_bub( area ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    player_command cmd;
+    const auto walk = [&]( int dx ) {
+        ++cmd.sequence;
+        cmd.movement.x = dx;
+        sim.step( 50ms, { { endpoint, cmd } } );
+    };
+    for( int n = 0; n < 40 && !rider.in_vehicle; ++n ) {
+        walk( 1 );
+    }
+    walk( 0 );
+    const swap_map context( area );
+    const auto vp = area.veh_at( car->bub_part_pos( area, driver ) );
+    REQUIRE( vp );
+    CAPTURE( vp->mount_pos(), rider.pos_abs(), center.x, center.y, car->realtime_entity_id,
+             can_board_mount( area, *car, target, 0 ), can_reach_passenger_seat( area, rider, *car, target ) );
+    REQUIRE( passenger_seat( *car, rider ) == target );
+    if( !same_cell ) {
+        REQUIRE( vp.cargo() );
+        CHECK( vp.cargo()->mount_pos() == point_rel_ms( 1, 0 ) );
+    }
+    CHECK_FALSE( can_board_mount( area, *car, target, 0 ) );
+    CHECK( rider.pos_abs() == car->abs_part_pos( target ) );
+    CHECK( rider.pos_abs().x() + rider.realtime_tile_position()[0] == Approx( center.x ) );
+    CHECK( rider.pos_abs().y() + rider.realtime_tile_position()[1] == Approx( center.y ) );
+    if( rear ) {
+        CHECK_FALSE( fp3d_hud::vehicle_status( rider, area ) );
+        return;
+    }
+    REQUIRE( fp3d_hud::vehicle_status( rider, area ) );
+    if( role >= 2 ) {
+        fp3d_multiplayer::vehicle_session server;
+        const auto view = transport_dashboard( server, rider, area, *car, false );
+        REQUIRE( server.execute( rider, area, view.vehicle_id, view.revision, -1 ) );
+        CHECK( transport_dashboard( server, rider, area, *car, true ).controls );
+        CHECK( host.pos_abs() == host_start );
+        CHECK_FALSE( host.in_vehicle );
+    } else {
+        const fp3d_interaction::vehicle_panel_target panel( rider, area, rider.pos_bub( area ), true );
+        REQUIRE( panel.apply_driving_action( rider, area, driving_action::take_control ) );
+    }
+    CHECK( car->get_driver( area ) == &rider );
+}
+
+TEST_CASE( "aircraft_device_wheel_preserves_server_rows", "[flight_wheel]" )
+{
+    fp3d_multiplayer::vehicle_dashboard dashboard;
+    dashboard.controls = true;
+    for( int i = 0; i < 12; ++i ) {
+        dashboard.devices.push_back( { {}, std::to_string( i ), i != 3 } );
+    }
+    dashboard.devices.push_back( { "FLIGHT_UP", "up", true } );
+    dashboard.devices.push_back( { "FLIGHT_DOWN", "down", true } );
+    const auto wheel = dashboard.device_choices( true );
+    REQUIRE( wheel.size() == 16 );
+    CHECK( wheel[0].switch_target == 12 );
+    CHECK( wheel[1].switch_target == 13 );
+    CHECK( wheel[2].action == ACTION_CONTROL_VEHICLE );
+    CHECK( wheel[3].action == ACTION_CONTROL_VEHICLE );
+    for( size_t i = 0; i < 12; ++i ) {
+        CHECK( wheel[i + 4].switch_target == i );
+        CHECK( wheel[i + 4].enabled == ( i != 3 ) );
+    }
+    const auto dropdown = dashboard.device_choices( false );
+    REQUIRE( dropdown.size() == 14 );
+    for( size_t i = 0; i < dropdown.size(); ++i ) {
+        CHECK( dropdown[i].switch_target == i );
+    }
+}
+
 TEST_CASE( "continuous_driving_across_vehicle_types", "[realtime_transport]" )
 {
     using namespace realtime;
@@ -777,11 +936,30 @@ TEST_CASE( "continuous_driving_across_vehicle_types", "[realtime_transport]" )
                 // A guest has only the decoded dashboard, not the host's action list.
                 const auto row = view.flight_row( action == driving_action::ascend );
                 REQUIRE( row );
-                return server.execute( rider, here, view.vehicle_id, view.revision, *row );
+                const auto wheel = view.device_choices( true );
+                const size_t slot = action == driving_action::ascend ? 0 : 1;
+                REQUIRE( wheel.size() > slot );
+                REQUIRE( wheel[slot].switch_target == static_cast<size_t>( *row ) );
+                return server.execute( rider, here, view.vehicle_id, view.revision,
+                                       static_cast<int>( wheel[slot].switch_target ) );
             }
             return server.execute( rider, here, view.vehicle_id, view.revision, -1 );
         }
         const fp3d_interaction::vehicle_panel_target panel( rider, here, rider.pos_bub( here ), true );
+        if( action == driving_action::ascend || action == driving_action::descend ) {
+            veh_menu menu( *car, "" );
+            driving_action selected = driving_action::none;
+            REQUIRE( panel.build_device_menu( rider, here, true, menu, selected ) );
+            const size_t slot = action == driving_action::ascend ? 0 : 1;
+            REQUIRE( menu.get_items_size() > slot );
+            const char *label = action == driving_action::ascend ?
+                                fp3d_ui::text( "Take off / ascend", "起飞 / 上升" ) :
+                                fp3d_ui::text( "Descend / land", "下降 / 着陆" );
+            REQUIRE( menu.get_items()[slot]._text == label );
+            menu.submit( slot );
+            REQUIRE( selected == action );
+            return panel.apply_driving_action( rider, here, selected );
+        }
         return action == driving_action::none ? panel.stop_driving( rider, here ) :
                panel.apply_driving_action( rider, here, action );
     };

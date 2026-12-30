@@ -477,6 +477,25 @@ TEST_CASE( "fp3d_realtime_machine_tap_opens_device_instead_of_looting_sealed_sto
     } ) );
 }
 
+#if defined(_WIN32)
+TEST_CASE( "guest_E_recognizes_storage_and_devices_without_an_item_token",
+           "[fp3d][interaction][mp_eye]" )
+{
+    fp3d_multiplayer::peer_view view;
+    auto &self = view.players.emplace_back();
+    self.x = 1.5;
+    self.y = 1.5;
+    const tripoint_abs_ms pos( 2, 1, 0 );
+    auto &tile = view.terrain.cells[{ pos.x(), pos.y() }];
+    tile.first = "t_floor";
+    tile.second = GENERATE( "f_locker", "f_vending_c", "f_vending_reinforced_networked" );
+    tile.changed_at = ++view.terrain.version;
+    view.inspect_tile( pos, true );
+    REQUIRE( view.inspection );
+    CHECK( view.inspection->prompt.find( fp3d_ui::text( "Press [E] to interact", "按[E]互动" ) ) == 0 );
+}
+#endif
+
 TEST_CASE( "fp3d_realtime_container_tap_preserves_wheel_choices", "[fp3d][interaction][realtime]" )
 {
     clear_avatar();
@@ -1275,6 +1294,71 @@ TEST_CASE( "realtime_curtains_keep_the_selected_direction_and_sync", "[curtain_a
     host.activity.do_turn( host, false );
     CHECK( area.ter( window ) == ter_id( "t_window_domestic" ) );
     sync();
+}
+
+TEST_CASE( "realtime_E_climbs_back_from_an_unpaired_basement_stair",
+           "[fp3d][interaction][realtime_native][basement][stairs][climb_back]" )
+{
+    using namespace fp3d_interaction;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    set_time_to_day();
+    auto &here = get_map();
+    auto &you = get_avatar();
+    const auto before = you.pos_bub( here );
+    on_out_of_scope restore_position( [&] { you.setpos( here, before ); } );
+    const tripoint_bub_ms bottom( 65, 65, -1 );
+    const auto top = bottom + tripoint_rel_ms::above;
+    const auto exit = bottom + tripoint_rel_ms::east;
+    for( const auto &p : here.points_in_radius( bottom, 1, 0 ) ) {
+        here.ter_set( p, ter_id( p == bottom || p == exit ? "t_metal_floor" : "t_wall" ) );
+    }
+    you.setpos( here, bottom );
+    you.dex_cur = you.str_cur = 100;
+    you.set_stamina( you.get_stamina_max() );
+    here.ter_set( top, ter_id( "t_stairs_down" ) );
+    here.build_map_cache( -1, true );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( -1 );
+    const auto upstairs = here.get_abs( top );
+    avatar guest;
+    native_player_simulation sim( *g, here, you, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    SECTION( "normal floors and paired or offset stairs retain their actions" ) {
+        here.ter_set( top, ter_id( "t_floor" ) );
+        CHECK_FALSE( climb_back_on_tap( you, here ) );
+        here.ter_set( top, ter_id( "t_stairs_down" ) );
+        here.ter_set( exit, ter_id( "t_stairs_up" ) );
+        CHECK_FALSE( climb_back_on_tap( you, here ) );
+        here.ter_set( exit, ter_id( "t_metal_floor" ) );
+        here.ter_set( bottom, ter_id( "t_stairs_up" ) );
+        CHECK_FALSE( climb_back_on_tap( you, here ) );
+        return;
+    }
+    SECTION( "solo" ) {}
+    SECTION( "host with a guest on the floor above" ) {
+        guest.set_body();
+        guest.normalize();
+        guest.setpos( here, top + tripoint_rel_ms::east * 4 );
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const auto other = guest.pos_abs();
+    const auto tap = climb_back_on_tap( you, here );
+    REQUIRE( tap );
+    CHECK( tap->short_interact );
+    CHECK( tap->target.position == you.pos_abs() );
+    REQUIRE( tap->action.action == ACTION_MOVE_UP );
+    REQUIRE( current_target( *tap, *g, you, here ) );
+    const int moves = you.get_moves();
+    g->vertical_move( 1, false );
+    sim.settle_interaction_moves( moves, false );
+    CHECK( you.pos_abs() == upstairs );
+    CHECK( sim.player_position().z == upstairs.z() );
+    CHECK( guest.pos_abs() == other );
+    CHECK_FALSE( climb_back_on_tap( you, here ) );
 }
 
 TEST_CASE( "realtime_basement_door_and_vertical_interactions_share_the_live_tile",

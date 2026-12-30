@@ -37,6 +37,13 @@ struct cell {
     std::string vehicles;
 };
 std::string tracked_vehicles( const tripoint_abs_omt &position );
+// The atlas is just the buffered area. Panning within it costs no map request.
+struct free_view {
+    bool enabled = false;
+    double x = 0;
+    double y = 0;
+    float tile = 0;
+};
 struct model {
     struct city_label {
         tripoint_abs_omt position;

@@ -1668,6 +1668,7 @@ static void reconcile_windows( game &owner, monster_windows next )
 
 native_player_simulation::~native_player_simulation()
 {
+    MAPBUFFER.stop_stream();
     weapon_mode::clear_guards();
     creature_progress::actions.clear();
     monster_attack::flashes().clear();
@@ -2088,6 +2089,34 @@ std::vector<game_event> native_player_simulation::step( std::chrono::millisecond
                        std::make_move_iterator( extra.end() ) );
         refresh_work_speed();
     }
+    // Sample the authoritative result once, after collision, vehicle motion
+    // and any accelerated ticks. Never load a guest region just to predict it.
+    std::vector<mapbuffer::travel_sample> travel;
+    travel.reserve( guests.size() + 1 );
+    const auto sample = [&]( const avatar &who, map &area ) {
+        if( who.is_dead_state() ) {
+            return;
+        }
+        const auto position = saved_position( who );
+        double kmh = 0;
+        if( who.in_vehicle && area.inbounds( who.pos_abs() ) ) {
+            if( const auto part = area.veh_at( who.pos_bub( area ) ) ) {
+                kmh = std::abs( static_cast<double>( part->vehicle().velocity ) ) * 0.01609344;
+            }
+        }
+        travel.push_back( { who.realtime_entity_id(), who.pos_abs(), position.x, position.y,
+                            who.in_vehicle, who.is_running(), kmh } );
+    };
+    sample( actor, here );
+    for( const auto &[endpoint, remote] : guests ) {
+        if( remote.active && remote.body ) {
+            const auto input = core.player_input( endpoint );
+            if( input && input->connected ) {
+                sample( *remote.body, remote.region ? *remote.region : here );
+            }
+        }
+    }
+    MAPBUFFER.prepare_travel( travel, elapsed.count() * 0.001 );
     return events;
 }
 
@@ -3444,21 +3473,23 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
     using flag = ter_furn_flag;
     map &start = guest_map( endpoint );
     bool pipe = false;
+    bool climb_back = false;
     int cost = 100;
     {
         const swap_map context( start );
         const auto p = start.get_bub( from );
         pipe = pipe_direction( start.ter( p ).id().str() ) == direction;
-        if( body.is_hauling() && ( pipe || start.veh_at( p ) || !start.accessible_items( p ) ) ) {
+        climb_back = direction > 0 && broken_stair_landing( start, p );
+        if( body.is_hauling() && ( pipe || climb_back || start.veh_at( p ) || !start.accessible_items( p ) ) ) {
             return false;
         }
-        if( ( !pipe && !start.has_flag( direction > 0 ? flag::TFLAG_GOES_UP :
-                                        flag::TFLAG_GOES_DOWN, p ) ) ||
+        const auto stairs_flag = direction > 0 ? flag::TFLAG_GOES_UP : flag::TFLAG_GOES_DOWN;
+        if( ( !pipe && !climb_back && !start.has_flag( stairs_flag, p ) ) ||
             start.has_flag( flag::TFLAG_SWIMMABLE, p ) || !body.move_effects( false ) ) {
             return false;
         }
-        if( pipe ) {
-            if( body.is_blind() || !start.has_flag( flag::TFLAG_CLIMBABLE, p ) ||
+        if( pipe || climb_back ) {
+            if( body.is_blind() || ( pipe && !start.has_flag( flag::TFLAG_CLIMBABLE, p ) ) ||
                 body.get_working_arm_count() < 1 || body.get_stamina() <= 0 ||
                 ( body.get_wielded_item() && body.get_wielded_item()->is_two_handed( body ) ) ) {
                 body.add_msg_if_player( m_info, _( "You can't climb here." ) );
@@ -3486,7 +3517,7 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
     const swap_map context( destination );
     // A rotated surface station need not align with its fixed underground layout.
     // Resolve from the guest's absolute position in the destination map's coordinates.
-    if( !pipe ) {
+    if( !pipe && !climb_back ) {
         const auto stairs = owner.find_stairs( destination, target.z(), destination.get_bub( from ) );
         if( !stairs ) {
             return false;
@@ -3541,6 +3572,22 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
             return false;
         }
         target = destination.get_abs( *landing );
+    } else if( climb_back ) {
+        if( destination.ter( p ) != ter_str_id( "t_stairs_down" ) || !free_space( p ) ||
+            !guest_floor( destination, p ) ||
+            ( !destination.tr_at( p ).is_null() && !destination.tr_at( p ).is_benign() ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+            queue_guest_notice( body, fp3d_ui::text( "The landing above is blocked or unsafe.",
+                                "上方的楼梯口被挡住了或不安全，暂时无法爬上去。" ) );
+#endif
+            return false;
+        }
+    } else if( ( !lift_cover && !destination.has_flag( direction > 0 ? flag::TFLAG_GOES_DOWN :
+                 flag::TFLAG_GOES_UP, p ) ) ||
+               !free_space( p ) || !guest_floor( destination, p ) ) {
+        return false;
+    }
+    if( pipe || climb_back ) {
         body.set_activity_level( direction > 0 ? EXTRA_EXERCISE : ACTIVE_EXERCISE );
         slipped = x_in_y( climb_slip_chance( body, climbing_aid_id( "furn_CLIMBABLE" ), true ), 100 );
         if( slipped ) {
@@ -3550,10 +3597,6 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
                 return false;
             }
         }
-    } else if( ( !lift_cover && !destination.has_flag( direction > 0 ? flag::TFLAG_GOES_DOWN :
-                 flag::TFLAG_GOES_UP, p ) ) ||
-               !free_space( p ) || !guest_floor( destination, p ) ) {
-        return false;
     }
     if( body.is_hauling() && ( !destination.can_put_items( p ) ||
                                destination.has_flag( flag::TFLAG_DEEP_WATER, p ) ) ) {
@@ -3581,7 +3624,7 @@ bool native_player_simulation::guest_stairs( player_id endpoint, int direction )
     if( slipped ) {
         apply_fall_impact( destination, body, destination.get_bub( target ), 1 );
     }
-    if( pipe && direction > 0 ) {
+    if( ( pipe || climb_back ) && direction > 0 ) {
         body.burn_energy_all( -cost );
     }
     remote.move_ready = now + std::chrono::milliseconds( 1000LL * cost / std::max( 1, body.get_speed() ) );

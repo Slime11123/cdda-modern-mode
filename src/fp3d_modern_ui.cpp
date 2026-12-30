@@ -751,6 +751,7 @@ class panel : public cataimgui::window
         tripoint_abs_omt map_center;
         std::optional<tripoint_abs_omt> map_selection;
         int map_radius = 32;
+        fp3d_map::free_view map_camera;
         bool show_map_route = true;
         std::optional<map_travel> pending_travel;
         std::optional<tripoint_abs_omt> note_edit_position;
@@ -4865,6 +4866,7 @@ class panel : public cataimgui::window
                 ImGui::TextWrapped( fp3d_ui::text( "%d, %d / Level %d", "%d, %d / 层 %d" ), p.x(), p.y(), p.z() );
                 if( yellow_button( fp3d_ui::text( "Center on Destination", "定位目的地" ) ) ) {
                     map_center = p;
+                    map_camera.x = map_camera.y = 0;
                     map_selection = p;
                     map_loaded = false;
                 }
@@ -4902,7 +4904,7 @@ class panel : public cataimgui::window
                 next_observation = ImGui::GetTime() + 1.0;
             }
             const auto &sightings = peer ? peer->sightings : local_sightings;
-            if( !map_loaded ) {
+            const auto refresh_map = [&] {
                 if( !map_selection ) {
                     map_center = peer ? peer->player : you.pos_abs_omt();
                     map_selection = map_center;
@@ -4915,6 +4917,9 @@ class panel : public cataimgui::window
                                 SDL_Texture_Ptr();
                 map_center = map_view.center;
                 map_loaded = true;
+            };
+            if( !map_loaded ) {
+                refresh_map();
             }
             const float width = ImGui::GetContentRegionAvail().x;
             const float height = std::max( 100.0f, ImGui::GetContentRegionAvail().y - 85 * scale );
@@ -4923,19 +4928,35 @@ class panel : public cataimgui::window
             ImGui::BeginChild( fp3d_ui::text( "Map Markers", "地图标记" ), ImVec2( side, height ), true );
             ImGui::TextUnformatted( fp3d_ui::text( "Map Range", "地图范围" ) );
             ImGui::SetNextItemWidth( -1 );
-            const char *ranges[] = { fp3d_ui::text( "Nearby 17×17", "附近 17×17" ), fp3d_ui::text( "Local 25×25", "周边 25×25" ), fp3d_ui::text( "Distant 37×37", "远处 37×37" ), fp3d_ui::text( "Wide 65×65", "全景 65×65" ) };
-            int zoom = fp3d_map::range_index( map_radius );
+            const char *ranges[] = {
+                fp3d_ui::text( "Nearby 17×17", "附近 17×17" ),
+                fp3d_ui::text( "Local 25×25", "周边 25×25" ),
+                fp3d_ui::text( "Distant 37×37", "远处 37×37" ),
+                fp3d_ui::text( "Wide 65×65", "全景 65×65" ),
+                fp3d_ui::text( "Free pan", "自由拖拽" )
+            };
+            constexpr int free_zoom = fp3d_map::radii.size();
+            int zoom = map_camera.enabled ? free_zoom : fp3d_map::range_index( map_radius );
+            const auto camera_offset = tripoint_rel_omt( static_cast<int>( std::round( map_camera.x ) ),
+                                       static_cast<int>( std::round( map_camera.y ) ), 0 );
             if( ImGui::Combo( "##地图范围", &zoom, ranges, IM_ARRAYSIZE( ranges ) ) ) {
-                map_radius = fp3d_map::radii[zoom];
+                map_center += camera_offset;
+                map_camera = {};
+                map_camera.enabled = zoom == free_zoom;
+                if( !map_camera.enabled ) {
+                    map_radius = fp3d_map::radii[zoom];
+                }
                 map_loaded = false;
             }
             if( yellow_button( fp3d_ui::text( "Center on Player", "回到玩家" ) ) ) {
                 map_center = peer ? peer->player : you.pos_abs_omt();
+                map_camera.x = map_camera.y = 0;
                 map_selection = map_center;
                 map_loaded = false;
             }
             const auto pan = [&]( int x, int y, int z ) {
-                map_center += tripoint_rel_omt( x, y, z );
+                map_center += camera_offset + tripoint_rel_omt( x, y, z );
+                map_camera.x = map_camera.y = 0;
                 map_selection = map_center;
                 map_loaded = false;
             };
@@ -5004,24 +5025,37 @@ class panel : public cataimgui::window
             const float canvas_width = compact ? 0 : ImGui::GetContentRegionAvail().x - side - 8;
             ImGui::BeginChild( fp3d_ui::text( "Map View", "地图画布" ), ImVec2( canvas_width, height ), true,
                                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse );
-            ImGui::Text( fp3d_ui::text( "North Up / Level %d  ·  Scroll to zoom", "北在上方 / 层 %d  ·  滚轮缩放" ), map_view.center.z() );
+            const bool free_pan = map_camera.enabled;
+            ImGui::Text( free_pan ?
+                         fp3d_ui::text( "Level %d  ·  Drag to pan  ·  Scroll to zoom", "层 %d  ·  左键拖拽  ·  滚轮缩放" ) :
+                         fp3d_ui::text( "North Up / Level %d  ·  Scroll to zoom", "北在上方 / 层 %d  ·  滚轮缩放" ),
+                         map_view.center.z() );
             const auto available = ImGui::GetContentRegionAvail();
-            const int diameter = map_view.radius * 2 + 1;
-            const float tile = std::max( 1.0f, std::min( available.x, available.y ) / diameter );
-            const float extent = tile * diameter;
-            ImVec2 origin = ImGui::GetCursorScreenPos();
-            origin.x += std::max( 0.0f, ( available.x - extent ) * .5f );
-            ImGui::SetCursorScreenPos( origin );
-            ImGui::InvisibleButton( "##map_cells", ImVec2( extent, extent ) );
-            if( fp3d_map::zoom_canvas( map_radius ) ) {
+            const float edge = std::max( 1.f, std::min( available.x, available.y ) );
+            const ImVec2 canvas( free_pan ? std::max( 1.f, available.x ) : edge,
+                                 free_pan ? std::max( 1.f, available.y ) : edge );
+            ImVec2 top = ImGui::GetCursorScreenPos();
+            top.x += std::max( 0.f, ( available.x - canvas.x ) * .5f );
+            ImGui::SetCursorScreenPos( top );
+            const bool clicked = ImGui::InvisibleButton( "##map_cells", canvas );
+            if( free_pan ) {
+                if( fp3d_map::drag_canvas( map_camera, map_center, map_radius, canvas, 4 * scale ) ||
+                    !map_loaded ) {
+                    refresh_map();
+                }
+            } else if( fp3d_map::zoom_canvas( map_radius ) ) {
                 map_loaded = false;
             }
-            if( ImGui::IsItemActivated() ) {
+            const int diameter = map_view.radius * 2 + 1;
+            const float tile = free_pan ? map_camera.tile : edge / diameter;
+            const float extent = tile * diameter;
+            const ImVec2 origin = free_pan ? fp3d_map::image_origin( map_camera, top, canvas,
+                                  map_view.radius ) : top;
+            if( !free_pan && ImGui::IsItemActivated() ) {
                 map_drag_start = ImGui::GetIO().MousePos;
                 map_drag_anchor = map_center;
             }
-            // Left-drag pans the overmap without moving the character or spending turns.
-            if( ImGui::IsItemActive() && ImGui::IsMouseDragging( ImGuiMouseButton_Left, 4 * scale ) ) {
+            if( !free_pan && ImGui::IsItemActive() && ImGui::IsMouseDragging( ImGuiMouseButton_Left, 4 * scale ) ) {
                 const ImVec2 mouse = ImGui::GetIO().MousePos;
                 const int dx = static_cast<int>( std::lround( ( mouse.x - map_drag_start.x ) / tile ) );
                 const int dy = static_cast<int>( std::lround( ( mouse.y - map_drag_start.y ) / tile ) );
@@ -5036,7 +5070,8 @@ class panel : public cataimgui::window
                 const int x = std::clamp( static_cast<int>( ( mouse.x - origin.x ) / tile ), 0, diameter - 1 );
                 const int y = std::clamp( static_cast<int>( ( mouse.y - origin.y ) / tile ), 0, diameter - 1 );
                 const auto &row = map_view.cells[y * diameter + x];
-                if( ImGui::IsItemClicked( ImGuiMouseButton_Left ) ) {
+                if( free_pan ? clicked && ImGui::GetIO().MouseDragMaxDistanceSqr[0] < 16 * scale * scale :
+                    ImGui::IsItemClicked( ImGuiMouseButton_Left ) ) {
                     map_selection = row.position;
                 }
                 if( ImGui::IsItemClicked( ImGuiMouseButton_Right ) ) {
@@ -5121,6 +5156,7 @@ class panel : public cataimgui::window
                 ImGui::EndPopup();
             }
             auto *draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect( top, ImVec2( top.x + canvas.x, top.y + canvas.y ), true );
             if( overmap_image ) {
                 draw->AddImage( ( ImTextureID )( intptr_t )overmap_image.get(), origin,
                                 ImVec2( origin.x + extent, origin.y + extent ) );
@@ -5197,7 +5233,6 @@ class panel : public cataimgui::window
                                    palette::text, 0, 0, 2 );
                 }
             }
-            draw->PushClipRect( origin, ImVec2( origin.x + extent, origin.y + extent ), true );
             for( const auto &city : map_view.cities ) {
                 const auto size = ImGui::CalcTextSize( city.name.c_str() );
                 const ImVec2 pos( origin.x + ( city.position.x() - map_view.center.x() +
@@ -5224,6 +5259,7 @@ class panel : public cataimgui::window
                 peer->map_center = map_center;
                 peer->map_selection = map_selection;
                 peer->map_radius = map_radius;
+                peer->map_camera = map_camera;
                 if( pending_note ) {
                     peer->note( pending_note->first, pending_note->second );
                     pending_note.reset();
@@ -9431,6 +9467,7 @@ class panel : public cataimgui::window
                 remembered_page = quick_hand ? 0 : peer->page;
                 more_section = peer->more_section;
                 map_radius = peer->map_radius;
+                map_camera = peer->map_camera;
                 if( peer->map_center ) {
                     map_center = *peer->map_center;
                     map_selection = peer->map_selection;

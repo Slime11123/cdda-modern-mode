@@ -2867,6 +2867,8 @@ struct player_renderer::state {
     held_prop held;
     Uint64 last_grip_frame = 0;
     float grip_raise = 0.f;
+    Uint64 stride_start = 0;
+    float stride_blend = 0.f;
     std::optional<player_action> preview_action;
     std::optional<activity_action> preview_activity;
     std::uint64_t preview_started = 0;
@@ -3563,13 +3565,18 @@ std::optional<hand_view> player_renderer::first_person_hands( float aspect, floa
                         held.tool == family::none && !held.mesh.vertices.empty();
     const bool upright = held.tool == family::bar || held.tool == family::wrench ||
                          held.tool == family::hammer;
-    const float phase = ( now % 60000 ) * ( 6.2831853f / 60000.f );
-    const float bob = .003f * std::sin( phase * 21.f ) + ( moving ? .009f * std::sin( phase * 124.f ) : 0.f );
-    const float sway = moving ? .008f * std::sin( phase * 62.f ) : 0.f;
     const float reach = std::clamp( strike, 0.f, 1.f );
     const float target = aiming && !empty ? 1.f : 0.f;
     auto &last = state_->last_grip_frame;
     const float step = last && now >= last ? std::min( 1.f, ( now - last ) / 160.f ) : 1.f;
+    auto &stride = state_->stride_blend;
+    if( !last || now < last || now - last > 300 ) {
+        stride = 0.f;
+    }
+    if( stride == 0.f ) {
+        state_->stride_start = now;
+    }
+    stride = std::clamp( stride + ( moving ? step : -step ), 0.f, 1.f );
     last = now;
     auto &progress = state_->grip_raise;
     progress += std::clamp( target - progress, -step, step );
@@ -3582,12 +3589,12 @@ std::optional<hand_view> player_renderer::first_person_hands( float aspect, floa
     frame.pitch = upright ? -tilt - ( ( thrust ? .74f : 1.16f ) - tilt ) * reach : .08f - .05f * reach;
     frame.swing_pitch = upright ? frame.pitch + .42f : 0.f;
     frame.yaw = -.53f * ( 1.f - .80f * raise ) + .16f * reach;
-    frame.right = { .154f + sway - .095f * raise - .105f * reach,
-                    -.114f + bob + .026f * raise + .066f * reach,
+    frame.right = { .154f - .095f * raise - .105f * reach,
+                    -.114f + .026f * raise + .066f * reach,
                     -.36f - ( thrust || empty ? .14f : .085f ) * reach };
-    frame.left = { -.16f + sway, -.134f - bob, -.37f };
+    frame.left = { -.16f, -.134f, -.37f };
     if( frame.left_grip ) {
-        frame.left = { -.162f + .104f * raise + sway, -.143f + .093f * raise + bob, -.56f - .22f * raise };
+        frame.left = { -.162f + .104f * raise, -.143f + .093f * raise, -.56f - .22f * raise };
         frame.yaw = -.51f + .40f * raise;
         frame.pitch = .17f - .034f * raise;
         frame.roll = .85f - .14f * raise;
@@ -3603,14 +3610,27 @@ std::optional<hand_view> player_renderer::first_person_hands( float aspect, floa
         frame.yaw = ( pistol ? -.35f : -.21f ) * ( 1.f - .75f * raise );
         frame.pitch = ( pistol ? .012f : .065f ) * ( 1.f - .78f * raise );
         frame.support_roll = pistol ? -.44f : -.62f;
-        frame.right = { ( pistol ? .137f : .184f ) * ( 1.f - .77f * raise ) + sway,
-                        ( pistol ? -.147f : -.179f ) + ( pistol ? .010f : .033f ) * raise + bob,
+        frame.right = { ( pistol ? .137f : .184f ) * ( 1.f - .77f * raise ),
+                        ( pistol ? -.147f : -.179f ) + ( pistol ? .010f : .033f ) * raise,
                         ( pistol ? -.424f : -.437f ) - .045f * raise - .075f * reach };
         const auto support = pistol ? vec3{ -.006f, -.019f, -.015f } : held.selected.support;
         frame.left = frame.right;
         add_scaled( frame.left, grip_axes( frame.yaw, frame.pitch, 0.f ).orient( support ), 1.f );
     } else if( !empty ) {
         frame.left[1] -= .019f;
+    }
+    if( stride > 0.f ) {
+        // Translate the entire grip along view depth. Keep both wrists, the
+        // prop and any nocked arrow in the same frame throughout the stride.
+        const float phase = ( ( now - state_->stride_start ) % 600 ) * ( 6.2831853f / 600.f );
+        const float blend = stride * stride * ( 3.f - 2.f * stride );
+        const float dz = -.014f * std::sin( phase ) * blend * ( 1.f - .8f * raise ) * ( 1.f - reach );
+        // Compensate perspective at the holding hand so its screen height
+        // stays fixed. This projection is shared by native and Iris hands.
+        const auto &grip = frame.left_grip ? frame.left : frame.right;
+        frame.projection.elements[7] += frame.projection.elements[5] * dz * grip[1] / grip[2];
+        frame.right[2] += dz;
+        frame.left[2] += dz;
     }
     return frame;
 }

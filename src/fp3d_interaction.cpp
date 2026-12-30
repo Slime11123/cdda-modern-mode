@@ -316,6 +316,7 @@ bool target_binding::matches( const map &here, const fp3d_targeting::target &tar
         if( action.action == ACTION_OPEN || action.action == ACTION_CLOSE ) {
             const auto panel = vp.part_with_feature( VPFLAG_OPENABLE, false );
             if( !panel || !same_part( door, door_id ) ||
+                ( vehicle_door_hit( target ) && target.vehicle_part != door ) ||
                 panel->part_index() != static_cast<size_t>( door ) ) {
                 return false;
             }
@@ -424,12 +425,22 @@ void add_cabin_actions( std::vector<fp3d_quick_menu::entry> &choices, const map 
     }
 }
 
+bool vehicle_door_hit( const fp3d_targeting::target &target )
+{
+    // Only a ray hit carries the panel outline. A 2D tile lookup may
+    // happen to display a door over an item the player wants to pick up.
+    if( target.type != fp3d_targeting::kind::vehicle || !target.outline || target.vehicle_part < 0 ) {
+        return false;
+    }
+    const vpart_id id( target.id );
+    return id.is_valid() && id->has_flag( VPFLAG_OPENABLE );
+}
+
 bool prefer_pickup_on_interact( const map &here, const fp3d_targeting::target &target )
 {
     const auto tile = here.get_bub( target.position );
-    if( target.type == fp3d_targeting::kind::creature || !here.inbounds( tile ) ||
-        here.has_flag( ter_furn_flag::TFLAG_NO_PICKUP_ON_EXAMINE, tile ) ||
-        !here.maptile_at( tile ).get_item_count() ) {
+    if( target.type == fp3d_targeting::kind::creature || vehicle_door_hit( target ) ||
+        !here.inbounds( tile ) || here.has_flag( ter_furn_flag::TFLAG_NO_PICKUP_ON_EXAMINE, tile ) ) {
         return false;
     }
     // A fitted spile is part of the tap, even when it is the only map item.
@@ -437,16 +448,15 @@ bool prefer_pickup_on_interact( const map &here, const fp3d_targeting::target &t
         here.ter( tile )->has_examine( iexamine::tree_maple_tapped ) ) {
         return false;
     }
-    // A single loose item is the direct E target in the realtime world. Bags,
-    // corpses and stacks still use their existing browse rules below.
-    const auto &top = here.maptile_at( tile ).get_uppermost_item();
-    const bool single_loose_item = here.maptile_at( tile ).get_item_count() == 1 &&
-                                   !top.is_container() && !top.is_corpse();
-    if( single_loose_item ) {
-        return true;
-    }
+    // Storage owns the tap even when empty. A single item in a sealed
+    // machine must still go through the device rules below.
     if( !browse_pickup_target( here, tile ) ) {
-        return false;
+        const auto contents = here.maptile_at( tile );
+        if( contents.get_item_count() != 1 || !here.accessible_items( tile ) ) {
+            return false;
+        }
+        const auto &top = contents.get_uppermost_item();
+        return !top.is_container() && !top.is_corpse();
     }
     if( !get_creature_tracker().continuous_projection() ) {
         return true;
@@ -1759,6 +1769,12 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     const bool vertical_available = !creature && !you.controlling_vehicle &&
                                     !you.in_vehicle && !you.is_mounted() &&
                                     ( self || here.passable( p ) );
+    if( self && vertical_available && realtime::broken_stair_landing( here, p ) ) {
+        result.insert( result.begin() + 1,
+        { fp3d_ui::text( "Climb back up", "爬回上层" ),
+          fp3d_ui::text( "Climb back to the broken staircase above.", "沿断梯爬回上一层。" ),
+          ACTION_MOVE_UP, "FP3D_CLIMB_BACK" } );
+    }
     if( here.has_flag( ter_furn_flag::TFLAG_GOES_UP, p ) || pipe == pipe_end::bottom ) {
         result.insert( result.begin() + 1,
         { fp3d_ui::text( "Climb Up", "爬上" ), fp3d_ui::text( "Walk to the stairs or pipe, then move up.", "走到楼梯或管道，再按原版规则向上移动。" ), ACTION_MOVE_UP,
@@ -1770,6 +1786,24 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
           pipe == pipe_end::roof ? "FP3D_PIPE_DOWN" : "FP3D_STAIRS_DOWN", vertical_available } );
     }
     return result;
+}
+
+std::optional<tile_interaction> climb_back_on_tap( const avatar &you, map &here )
+{
+    const auto feet = you.pos_bub( here );
+    if( !realtime::broken_stair_landing( here, feet ) ) {
+        return std::nullopt;
+    }
+    const auto target = tile_target( feet, you, here );
+    if( target ) {
+        for( const auto &entry : context_2d_entries( feet, you, here, &*target ) ) {
+            if( entry.enabled && entry.command && std::string_view( entry.command ) == "FP3D_CLIMB_BACK" ) {
+                return tile_interaction{ *target, entry, std::nullopt, true, std::nullopt,
+                                         target_binding( here, *target ) };
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 const fp3d_quick_menu::entry *default_context_entry( const std::vector<fp3d_quick_menu::entry> &choices,
@@ -1834,8 +1868,8 @@ std::optional<request> resolve_2d_choice( const fp3d_quick_menu::entry &choice,
         if( step == ACTION_NULL ) { you.clear_destination(); return std::nullopt; }
         return request{ step, std::nullopt, false };
     }
-    if( command == "FP3D_STAIRS_UP" || command == "FP3D_STAIRS_DOWN" ||
-        command == "FP3D_PIPE_UP" || command == "FP3D_PIPE_DOWN" ) {
+    if( command == "FP3D_CLIMB_BACK" || command == "FP3D_STAIRS_UP" ||
+        command == "FP3D_STAIRS_DOWN" || command == "FP3D_PIPE_UP" || command == "FP3D_PIPE_DOWN" ) {
         // Arrival is revalidated above, including the current terrain and
         // direction. Vertical movement itself remains entirely native.
         return request{ choice.action, std::nullopt, false };

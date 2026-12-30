@@ -270,8 +270,48 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
     if( !scene.terrain_layout_generation ) {
         scene.terrain_layout_generation = scene.render_generation;
     }
-    if( scene.visibility_base || !previous || !previous->geometry_generation ||
-        scene.cells.size() != previous->cells.size() ) {
+    if( scene.visibility_base || scene.terrain_delta_base || !previous || !previous->geometry_generation ) {
+        return;
+    }
+    // Both ranges come from the peer's ordered XY map, then its ordered
+    // storeys. Merge absolute positions only after a physical mismatch.
+    const auto peer_delta = [&]() {
+        if( !scene.peer_terrain_serial || !previous->peer_terrain_serial ||
+            scene.origin.z() != previous->origin.z() || scene.peer_cutaway != previous->peer_cutaway ) {
+            return;
+        }
+        const auto before = []( const cell &a, const cell &b ) {
+            return std::tie( a.exterior_only, a.position ) < std::tie( b.exterior_only, b.position );
+        };
+        const auto &old = previous->cells;
+        const auto &next = scene.cells;
+        const size_t limit = old.size() / 2;
+        size_t i = 0;
+        size_t j = 0;
+        while( i < old.size() || j < next.size() ) {
+            if( j == next.size() || ( i < old.size() && before( old[i], next[j] ) ) ) {
+                scene.terrain_changes.push_back( old[i++].position );
+            } else if( i == old.size() || before( next[j], old[i] ) ) {
+                scene.terrain_changes.push_back( next[j++].position );
+            } else {
+                if( !equal( old[i], next[j] ) || old[i].furniture_turns != next[j].furniture_turns ) {
+                    scene.terrain_changes.push_back( next[j].position );
+                } else if( old[i].known != next[j].known ) {
+                    scene.terrain_mask_changes.push_back( j );
+                }
+                ++i;
+                ++j;
+            }
+            if( scene.terrain_changes.size() + scene.terrain_mask_changes.size() > limit ) {
+                scene.terrain_changes.clear();
+                scene.terrain_mask_changes.clear();
+                return;
+            }
+        }
+        scene.terrain_delta_base = previous->geometry_generation;
+    };
+    if( scene.cells.size() != previous->cells.size() ) {
+        peer_delta();
         return;
     }
     // Received maps can change exploration or lighting knowledge while
@@ -280,6 +320,7 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
     for( size_t i = 0; i < scene.cells.size(); ++i ) {
         if( !equal( scene.cells[i], previous->cells[i] ) ) {
             scene.visibility_changes.clear();
+            peer_delta();
             return;
         }
         if( scene.cells[i].known != previous->cells[i].known ) {
@@ -1150,6 +1191,11 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
         }
         image.height = .7f;
         image.elevation = ground_height;
+        const auto water = terrain_water( tile.get_ter_t() );
+        if( water && !water->submerged && !here.has_furn( p ) && !here.veh_at( p ) ) {
+            image.floating_item = true;
+            image.elevation = fp3d_scene::water_surface_height;
+        }
         if( const auto &furniture = furniture_model( here.furn( p ).id().str() ) ) {
             image.elevation += fp3d_furniture::item_surface( furniture->shape );
             if( furniture->shape == fp3d_furniture::kind::udp_glass_cabinet ) {
@@ -2197,7 +2243,8 @@ static void project_cabin_point( const fp3d_vehicle::vehicle_view &car,
 
 static scene_snapshot capture_impl( avatar &you, const map &here, int above, int below,
                                     bool cut_overhead, bool camera_geometry, scene_snapshot *previous = nullptr,
-                                    bool reveal_visible_interiors = false )
+                                    bool reveal_visible_interiors = false,
+                                    std::vector<knowledge> *prior_mask = nullptr )
 {
     const auto started = std::chrono::steady_clock::now();
     // Equipment and body state cannot change during this synchronous capture.
@@ -2794,9 +2841,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     // affects these cells; resolve that projection before comparing each cell.
     const bool reuse_cells = camera_geometry && previous && previous->camera_geometry &&
                              previous->geometry_generation;
+    const unsigned prior_generation = reuse_cells ? previous->geometry_generation : 0;
     bool retaining = reuse_cells;
     size_t previous_cell = 0;
-    const size_t change_limit = reuse_cells ? previous->cells.size() / 4 : 0;
+    const size_t change_limit = reuse_cells ? previous->cells.size() / 2 : 0;
     std::vector<tripoint_abs_ms> changed_cells;
     const auto record_change = [&]( const tripoint_abs_ms &p ) {
         if( changed_cells.size() <= change_limit ) {
@@ -3066,6 +3114,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             old->kind == base.kind && !old->exterior_only &&
                             old->vegetation == base.vegetation && old->vegetation_height == base.vegetation_height &&
                             old->pane == base.pane && old->floor_present == floor && !old->ceiling_present &&
+                            old->glass_ceiling == base.glass_ceiling && old->ceiling_surface == base.ceiling_surface &&
                             old->cutaway_ceiling == cutaway_ceiling &&
                             old->open_structure_above == open_upper &&
                             !old->open_air && old->metal_deck_railing == metal_railing &&
@@ -3096,8 +3145,14 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                             // entire multi-storey grid a second time mid-shift.
                             result.cells.reserve( previous->cells.size() +
                                                   previous->cells.size() / 8 + SEEX * SEEY );
+                            if( prior_mask ) {
+                                prior_mask->reserve( result.cells.capacity() );
+                            }
                             for( size_t i = 0; i < prefix; ++i ) {
                                 result.cells.push_back( std::move( previous->cells[i] ) );
+                                if( prior_mask ) {
+                                    prior_mask->push_back( result.cells.back().known );
+                                }
                                 result.cells.back().known = knowledge::visible;
                             }
                             previous->geometry_generation = 0;
@@ -3105,6 +3160,9 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         }
                         if( same ) {
                             result.cells.push_back( std::move( *old ) );
+                            if( prior_mask ) {
+                                prior_mask->push_back( result.cells.back().known );
+                            }
                             result.cells.back().known = knowledge::visible;
                             ++previous_cell;
                             continue;
@@ -3128,6 +3186,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         *replacement = std::move( tile );
                     } else {
                         result.cells.push_back( std::move( tile ) );
+                        if( prior_mask && reuse_cells ) {
+                            // A new or replaced tile is already physically dirty.
+                            prior_mask->push_back( knowledge::visible );
+                        }
                     }
                     continue;
                 }
@@ -3512,14 +3574,8 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             if( cut_overhead ) {
                 result.overhead_mask = std::move( previous->overhead_mask );
             }
-            // Keep the previous overhead mask in place until the fresh LOS
-            // pass can compare it directly. First person uses the live grid.
-            if( !cut_overhead && reset_visibility ) {
-                result.geometry_generation = 0;
-                for( auto &tile : result.cells ) {
-                    tile.known = knowledge::visible;
-                }
-            }
+            // Defer clearing the orbit mask until the connection pass has
+            // confirmed whether this is a physical edit or just a view change.
             result.stairs_connected = true;
         } else {
             for( size_t i = previous_cell; i < previous->cells.size() &&
@@ -3530,7 +3586,12 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                 result.cells = std::move( previous->cells );
                 previous->geometry_generation = 0;
                 result.cells.resize( previous_cell );
-                for( auto &tile : result.cells ) { tile.known = knowledge::visible; }
+                for( auto &tile : result.cells ) {
+                    if( prior_mask ) {
+                        prior_mask->push_back( tile.known );
+                    }
+                    tile.known = knowledge::visible;
+                }
                 retaining = false;
             }
         }
@@ -3589,7 +3650,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
         }
     }
-    const bool retained_overhead_mask = cut_overhead && result.geometry_generation;
+    const bool retained_overhead_mask = ( cut_overhead || reset_visibility ) && result.geometry_generation;
     const auto refresh_connections = [&]( cell &tile ) {
         if( fp3d_scene::wooden_wall( tile ) ) {
             const auto old_art = tile.wood_wall_tile;
@@ -3607,7 +3668,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                                       std::make_pair( memory.get_ter_subtile(), memory.get_ter_rotation() ) :
                                       std::make_pair( -1, 0 );
             }
-            if( tile.wood_wall_tile != old_art ) { result.geometry_generation = 0; }
+            if( tile.wood_wall_tile != old_art ) {
+                record_change( tile.position );
+                result.geometry_generation = 0;
+            }
         }
         if( tile.terrain != "t_gutter" && tile.terrain != "t_gutter_drop" ) { return; }
         // Native 2D gutter connections: south/east/west/north bits.
@@ -3629,7 +3693,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             }
         }
         // Boundary neighbors can change without changing any captured cell.
-        if( tile.roof_connections != old_connections ) { result.geometry_generation = 0; }
+        if( tile.roof_connections != old_connections ) {
+            record_change( tile.position );
+            result.geometry_generation = 0;
+        }
     };
     if( camera_geometry ) {
         for( size_t i : connection_cells ) { refresh_connections( result.cells[i] ); }
@@ -3718,9 +3785,24 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
         }
         if( reuse_cells && !retaining && changed_cells.size() <= change_limit ) {
             refresh_changed_ground( result, changed_cells );
+            if( prior_mask && prior_mask->size() == result.cells.size() ) {
+                result.terrain_delta_base = prior_generation;
+                result.terrain_changes = std::move( changed_cells );
+            }
         } else {
             connect_ground_terrain( result );
             connect_ground_fields( result );
+        }
+    } else if( !cut_overhead && reset_visibility ) {
+        // Leaving orbit restores the live camera's visibility. Keep all
+        // physical pages and report the inverse delta to lighting and draws.
+        result.visibility_base = result.geometry_generation;
+        result.geometry_generation = 0;
+        for( size_t i = 0; i < result.cells.size(); ++i ) {
+            if( result.cells[i].known != knowledge::visible ) {
+                result.cells[i].known = knowledge::visible;
+                result.visibility_changes.push_back( i );
+            }
         }
     }
     if( !result.stairs_connected ) { connect_stairs( result ); }
@@ -3980,9 +4062,18 @@ scene_snapshot capture_camera_reusing( avatar &you, const map &here, scene_snaps
                                        bool reveal_visible_interiors, bool native_peek,
                                        std::optional<tripoint_abs_ms> pointer_room )
 {
-    auto scene = capture_impl( you, here, above, below, cut_overhead, true, previous, reveal_visible_interiors && native_peek );
+    std::vector<knowledge> prior_mask;
+    auto scene = capture_impl( you, here, above, below, cut_overhead, true, previous,
+                               reveal_visible_interiors && native_peek, &prior_mask );
     select_pointer_room( scene, you, here, pointer_room, previous );
     if( cut_overhead ) { apply_overhead_occlusion( scene, you, here, native_peek ); }
+    if( scene.terrain_delta_base ) {
+        for( size_t i = 0; i < scene.cells.size(); ++i ) {
+            if( scene.cells[i].known != prior_mask[i] ) {
+                scene.terrain_mask_changes.push_back( i );
+            }
+        }
+    }
     return scene;
 }
 } // namespace fp3d_snapshot

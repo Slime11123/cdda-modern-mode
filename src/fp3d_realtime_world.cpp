@@ -1747,7 +1747,7 @@ bool game::run_realtime_world( int day_minutes )
                                  std::move( input.interact_hit ) );
                 const auto &picked = pressed_target;
                 if( picked && picked->type == fp3d_targeting::kind::vehicle ) {
-                    if( u.in_vehicle ) {
+                    if( u.in_vehicle && !fp3d_interaction::vehicle_door_hit( *picked ) ) {
                         pressed_cabin = fp3d_interaction::camera_cabin_destination( m, u, *picked );
                     } else {
                         pressed_binding.emplace( m, *picked );
@@ -1757,6 +1757,7 @@ bool game::run_realtime_world( int day_minutes )
                     pressed_binding.emplace( m, *picked );
                 }
                 if( picked && picked->type != fp3d_targeting::kind::creature &&
+                    !fp3d_interaction::vehicle_door_hit( *picked ) &&
                     square_dist( u.pos_abs(), picked->position ) <= 1 ) {
                     const auto tile = m.get_bub( picked->position );
                     if( m.accessible_items( tile ) && m.could_see_items( tile, u ) &&
@@ -2452,7 +2453,7 @@ bool game::run_realtime_world( int day_minutes )
                     const auto drive = std::find_if( choices.begin(), choices.end(), []( const auto &entry ) {
                         return entry.enabled && entry.action == ACTION_CONTROL_VEHICLE;
                     } );
-                    const auto *choice = drive == choices.end() ?
+                    const auto *choice = drive == choices.end() || fp3d_interaction::vehicle_door_hit( *target ) ?
                                          fp3d_interaction::default_context_entry( choices,
                                                  fp3d_interaction::prefer_pickup_on_interact( m, *target ) ) :
                                          &*drive;
@@ -2464,6 +2465,10 @@ bool game::run_realtime_world( int day_minutes )
                                          fp3d_interaction::target_binding( m, *target );
                     return tile_interaction{ *target, *choice, tile_npc( *target ), true, pressed_site, binding };
                 };
+                // Bind a direct 3D door hit before checking the driver's station.
+                // An invalidated door press must never toggle driving or grab cargo.
+                const bool door_press = fp3d_compositor::view_3d() && pressed_target &&
+                                        fp3d_interaction::vehicle_door_hit( *pressed_target );
                 if( u.is_mounted() ) {
                     command.local_interaction = true;
                     authority.stage_local_interaction( command.sequence, [&]( avatar &rider, map & ) {
@@ -2472,6 +2477,15 @@ bool game::run_realtime_world( int day_minutes )
                             pending_dismount = rider.mounted_creature;
                         }
                     } );
+                } else if( door_press ) {
+                    bool sprite_hit = false;
+                    const auto choice = at_tile( interact_target( sprite_hit ) );
+                    if( choice && ( choice->action.action == ACTION_OPEN || choice->action.action == ACTION_CLOSE ) ) {
+                        stage_tile_action( command, *choice, false, vehicle_controls );
+                    } else {
+                        add_msg( m_info, fp3d_ui::text( "Check the door, clearance and distance.",
+                                                       "请检查车门状态、门口是否有阻挡及互动距离。" ) );
+                    }
                 } else if( vehicle_controls && u.in_vehicle && !u.controlling_vehicle &&
                            !fp3d_input::vehicle_controls_at( u, m ) ) {
                     // E at a driver station retains its control binding. Passengers
@@ -2489,6 +2503,10 @@ bool game::run_realtime_world( int day_minutes )
                             realtime::interact_with_vehicle_controls( actor, here, actor.pos_abs() );
                         }
                     } );
+                } else if( const auto climb = fp3d_interaction::climb_back_on_tap( u, m ) ) {
+                    command.movement = {};
+                    command.combat = {};
+                    stage_tile_action( command, *climb, false, vehicle_controls );
                 } else {
                     bool sprite_hit = false;
                     const bool original_ui = fp3d_compositor::controls() == fp3d_input::mode::original_2d;

@@ -11,6 +11,7 @@
 class avatar;
 class map;
 class vehicle;
+class veh_menu;
 
 namespace fp3d_interaction
 {
@@ -25,6 +26,8 @@ class vehicle_panel_target
         vehicle *resolve( const avatar &you, map &here ) const;
         // Driving requests are revalidated at the next authority step.
         driving_action show( avatar &you, map &here, bool show_status, bool allow_driving = false ) const;
+        bool build_device_menu( avatar &you, map &here, bool allow_driving, veh_menu &menu,
+                                driving_action &result ) const;
         bool apply_driving_action( avatar &you, map &here, driving_action action ) const;
         bool can_start_driving( const avatar &you, map &here ) const;
         bool stop_driving( avatar &you, map &here ) const;

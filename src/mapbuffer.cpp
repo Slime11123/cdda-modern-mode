@@ -1,4 +1,5 @@
 #include "mapbuffer.h"
+#include "realtime_map_stream.h"
 #include "realtime_regions.h"
 
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -66,13 +68,59 @@ mapbuffer MAPBUFFER;
 mapbuffer::mapbuffer() = default;
 mapbuffer::~mapbuffer() = default;
 
+mapbuffer::column_scope::column_scope( mapbuffer &owner, const tripoint_abs_omt &at ) :
+    buffer( owner ), previous( owner.loading ), column( at )
+{
+    buffer.loading = this;
+}
+
+mapbuffer::column_scope::~column_scope()
+{
+    buffer.loading = previous;
+}
+
+void mapbuffer::stop_stream()
+{
+    stream.reset();
+    for( auto *scope = loading; scope; scope = scope->previous ) {
+        scope->absent.reset();
+    }
+}
+
+void mapbuffer::prepare_travel( const std::vector<travel_sample> &players, double seconds )
+{
+    if( this != &MAPBUFFER || !world_generator || !world_generator->active_world || players.empty() ) {
+        stop_stream();
+        return;
+    }
+    try {
+        const auto root = PATH_INFO::world_base_save_path().get_unrelative_path();
+        const bool compressed = world_generator->active_world->has_compression_enabled();
+        if( !stream || !stream->matches( root, compressed ) ) {
+            stop_stream();
+            stream = std::make_unique<realtime_map_stream>( root, compressed );
+        }
+        stream->advance( players, seconds );
+    } catch( const std::exception & ) {
+        // Speculation is optional, including on systems unable to start a worker.
+        stop_stream();
+    }
+}
+
+std::unique_ptr<submap> mapbuffer::fresh_submap()
+{
+    return loading && stream ? stream->take_blank() : std::make_unique<submap>();
+}
+
 void mapbuffer::clear()
 {
+    stop_stream();
     submaps.clear();
 }
 
 void mapbuffer::clear_outside_reality_bubble()
 {
+    stop_stream();
     map &here = get_map();
     auto it = submaps.begin();
     while( it != submaps.end() ) {
@@ -189,6 +237,8 @@ bool mapbuffer::submap_exists_approx( const tripoint_abs_sm &p )
 
 void mapbuffer::save( bool delete_after_save )
 {
+    // No reader may race writes, archive compaction or renames.
+    stop_stream();
     assure_dir_exist( PATH_INFO::world_base_save_path() / "maps" );
 
     int num_saved_submaps = 0;
@@ -379,16 +429,43 @@ submap *mapbuffer::unserialize_submaps( const tripoint_abs_sm &p )
 {
     // Map the tripoint to the submap quad that stores it.
     const tripoint_abs_omt om_addr = project_to<coords::omt>( p );
+    const bool compressed = world_generator->active_world->has_compression_enabled();
+    auto *scope = stream && loading && loading->column.xy() == om_addr.xy() &&
+                  om_addr.z() >= -OVERMAP_DEPTH && om_addr.z() <= OVERMAP_HEIGHT ? loading : nullptr;
+    if( scope && scope->absent.test( om_addr.z() + OVERMAP_DEPTH ) ) {
+        return nullptr;
+    }
+    // Only a synchronous, conclusive miss can be reused by this loadn.
+    // Both callers still check live submaps first, including generated ones.
+    const auto missing = [&]() {
+        if( scope ) {
+            scope->absent.set( om_addr.z() + OVERMAP_DEPTH );
+        }
+        return false;
+    };
+    const auto absent_on_disk = []( const cata_path &file ) {
+        std::error_code ec;
+        return !std::filesystem::exists( file.get_unrelative_path(), ec ) && !ec;
+    };
     const cata_path dirname = find_dirname( om_addr );
     std::string file_name = quad_file_name( om_addr );
     std::filesystem::path file_name_path = std::filesystem::u8path( file_name );
     cata_path quad_path = dirname / file_name;
 
     bool read = [&] {
-        if( world_generator->active_world->has_compression_enabled() )
+        if( scope && stream->matches( PATH_INFO::world_base_save_path().get_unrelative_path(), compressed ) ) {
+            if( const auto json = stream->take( om_addr ) ) {
+                deserialize( *json );
+                return true;
+            }
+        }
+        if( compressed )
         {
             cata_path zzip_name = dirname;
             zzip_name += zzip_suffix;
+            if( scope && absent_on_disk( zzip_name ) ) {
+                return missing();
+            }
             if( !file_exist( zzip_name ) ) {
                 return false;
             }
@@ -401,7 +478,7 @@ submap *mapbuffer::unserialize_submaps( const tripoint_abs_sm &p )
                 return false;
             }
             if( !z->has_file( file_name_path ) ) {
-                return false;
+                return missing();
             }
             std::vector<std::byte> contents = z->get_file( file_name_path );
             std::string_view string_contents{ reinterpret_cast<char *>( contents.data() ), contents.size() };
@@ -416,6 +493,9 @@ submap *mapbuffer::unserialize_submaps( const tripoint_abs_sm &p )
             return true;
         } else
         {
+            if( scope && absent_on_disk( quad_path ) ) {
+                return missing();
+            }
             return read_from_file_optional_json( quad_path, [this]( const JsonValue & jsin ) {
                 deserialize( jsin );
             } );
@@ -442,7 +522,7 @@ submap *mapbuffer::unserialize_submaps( const tripoint_abs_sm &p )
 void mapbuffer::deserialize( const JsonArray &ja )
 {
     for( JsonObject submap_json : ja ) {
-        std::unique_ptr<submap> sm = std::make_unique<submap>();
+        std::unique_ptr<submap> sm = fresh_submap();
         tripoint_abs_sm submap_coordinates;
         int version = 0;
         // We have to read version first because the iteration order of json members is undefined.

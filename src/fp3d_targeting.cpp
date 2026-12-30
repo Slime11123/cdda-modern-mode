@@ -9,8 +9,10 @@
 #include "fp3d_cell_index.h"
 #include "fp3d_camera.h"
 #include "fp3d_model_profile.h"
+#include "fp3d_vehicle_interior.h"
 #include "fp3d_materials.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_item_float.h"
 #include "fp3d_pit.h"
 #include "fp3d_ramp.h"
 #include "fp3d_scene.h"
@@ -592,6 +594,58 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                                      ( roof_count >= 1 || ( door_count >= 2 && window_count >= 1 ) ) ?
                                      1.36f : 1.0f;
         const bool rolling_trash_can = fp3d_vehicle::is_rolling_trash_can( car );
+        const auto leaves = fp3d_vehicle::open_door_bounds( car );
+        const auto pick = [&]( const fp3d_vehicle::part_view &part, const fp3d_vehicle::door_bounds &bounds ) {
+            const auto axes = [&]( const vector3 &v ) {
+                return vector3{ v[0] * bounds.dx + v[1] * bounds.dz,
+                                v[1] * bounds.dx - v[0] * bounds.dz, v[2] };
+            };
+            const auto hit = intersect( axes( eye_local ), axes( ray_local ),
+                                        { bounds.left, bounds.near_z, bounds.bottom },
+                                        { bounds.right, bounds.far_z, bounds.top }, reach );
+                if( !hit || *hit >= nearest || *hit >= nearest_opaque - .015f ) {
+                    return;
+                }
+                // Rendered outline shares the same rigid local mount root:
+                // XZ corners rotate with the car; heights follow its cabin scale.
+                edge_outline outline;
+                outline.height = bounds.top - bounds.bottom;
+                for( int corner = 0; corner != 4; ++corner ) {
+                    const float x = ( corner == 0 || corner == 3 ) ? bounds.left : bounds.right;
+                    const float z = corner <= 1 ? bounds.near_z : bounds.far_z;
+                    const float lx = x * bounds.dx - z * bounds.dz;
+                    const float lz = x * bounds.dz + z * bounds.dx;
+                    const auto q = car.grade.rotate( cosine * lx - sine * lz, bounds.bottom, sine * lx + cosine * lz );
+                    outline.corners[corner] = { cx + q[0], base + q[1], cz + q[2] };
+                }
+                if( car.grade.tilted() ) {
+                    const auto up = car.grade.rotate( 0.f, outline.height, 0.f );
+                    const auto raised = [&]( const std::array<float, 3> &p ) {
+                        return std::array<float, 3>{ p[0] + up[0], p[1] + up[1], p[2] + up[2] };
+                    };
+                    for( size_t i = 0; i < 4; ++i ) {
+                        const auto &a = outline.corners[i];
+                        const auto &b = outline.corners[( i + 1 ) % 4];
+                        outline.segments.push_back( { a, b } );
+                        outline.segments.push_back( { raised( a ), raised( b ) } );
+                        outline.segments.push_back( { a, raised( a ) } );
+                    }
+                }
+                nearest = *hit;
+                // The same selected car panel also occludes item/sprite picking;
+                // otherwise items behind a solid door could replace this hit.
+                if( nearest < nearest_solid ) {
+                    nearest_solid = nearest;
+                    solid_position = part.native_position;
+                }
+                if( nearest < nearest_opaque ) {
+                    nearest_opaque = nearest;
+                    nearest_opaque_position = part.native_position;
+                }
+                result = target{ scene.origin, part.native_position, kind::vehicle, part.id,
+                                 outline, part.index, car.origin, part.mount_x, part.mount_y };
+                result->vehicle_entity_id = car.realtime_entity_id;
+        };
         for( const fp3d_vehicle::part_view &part : car.parts ) {
             const int storey = car.continuous ? part.native_position.z() : car.origin.z();
             if( current_storey_only && storey != scene.origin.z() ) {
@@ -612,6 +666,21 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
             if( camera_facing_sprites && open_structure_opacity < 1.f &&
                 storey == scene.origin.z() && part.kind == role::roof ) {
                 continue;
+            }
+            if( part.kind == role::door && part.open && !part.broken ) {
+                for( const auto &leaf : leaves ) {
+                    if( leaf.index == part.index ) {
+                        pick( part, leaf );
+                    }
+                }
+                continue;
+            }
+            if( part.kind == role::window && !leaves.empty() &&
+                std::any_of( car.parts.begin(), car.parts.end(), [&]( const auto &other ) {
+                    return other.mount_x == part.mount_x && other.mount_y == part.mount_y &&
+                           other.kind == role::door && other.open && !other.broken;
+                } ) ) {
+                continue; // The pane moves with the leaf, leaving a clear doorway.
             }
             float width = .82f, depth = .78f, bottom = .20f, top = 1.3f;
             float offset_x = 0.f;
@@ -668,59 +737,27 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 default:
                     break;
             }
+            float offset_z = 0.f;
+            fp3d_vehicle::interior::bounds fitting;
+            if( fp3d_vehicle::interior::pick_bounds( car, part, fitting, offset_x, offset_z ) ) {
+                width = fitting.width;
+                depth = fitting.depth;
+                bottom = .34f;
+                top = fitting.top;
+            }
             bottom *= vertical_scale;
             top *= vertical_scale;
             const float center_x = part.mount_x - car.pivot_x + offset_x;
-            const float center_z = part.mount_y - car.pivot_y;
+            const float center_z = part.mount_y - car.pivot_y + offset_z;
             const float left = center_x - width * .5f;
             const float right = center_x + width * .5f;
             const float north = center_z - depth * .5f;
             const float south = center_z + depth * .5f;
-            const auto hit = intersect( eye_local, ray_local,
-                                       { left, north, bottom }, { right, south, top }, reach );
-            if( !hit || *hit >= nearest || *hit >= nearest_opaque - .015f ) {
-                continue;
-            }
-            // Rendered outline shares the same rigid local mount root:
-            // XZ corners rotate with the car; heights follow its cabin scale.
-            edge_outline outline;
-            outline.height = top - bottom;
-            for( int corner = 0; corner != 4; ++corner ) {
-                const float lx = ( corner == 0 || corner == 3 ) ? left : right;
-                const float lz = corner <= 1 ? north : south;
-                const auto q = car.grade.rotate( cosine * lx - sine * lz, bottom, sine * lx + cosine * lz );
-                outline.corners[corner] = { cx + q[0], base + q[1], cz + q[2] };
-            }
-            if( car.grade.tilted() ) {
-                const auto up = car.grade.rotate( 0.f, outline.height, 0.f );
-                const auto raised = [&]( const std::array<float, 3> &p ) {
-                    return std::array<float, 3>{ p[0] + up[0], p[1] + up[1], p[2] + up[2] };
-                };
-                for( size_t i = 0; i < 4; ++i ) {
-                    const auto &a = outline.corners[i];
-                    const auto &b = outline.corners[( i + 1 ) % 4];
-                    outline.segments.push_back( { a, b } );
-                    outline.segments.push_back( { raised( a ), raised( b ) } );
-                    outline.segments.push_back( { a, raised( a ) } );
-                }
-            }
-            nearest = *hit;
-            // The same selected car panel also occludes item/sprite picking;
-            // otherwise items behind a solid door could replace this hit.
-            if( nearest < nearest_solid ) {
-                nearest_solid = nearest;
-                solid_position = part.native_position;
-            }
-            if( nearest < nearest_opaque ) {
-                nearest_opaque = nearest;
-                nearest_opaque_position = part.native_position;
-            }
-            result = target{ scene.origin, part.native_position, kind::vehicle, part.id,
-                             outline, part.index, car.origin, part.mount_x, part.mount_y };
-            result->vehicle_entity_id = car.realtime_entity_id;
+            pick( part, { part.index, 1.f, 0.f, left, right, north, south, bottom, top } );
         }
     }
     float nearest_sprite = reach + .001f;
+    const auto item_time = fp3d_item_float::clock_ms();
     for( const auto &image : scene.sprites ) {
         if( image.kind == fp3d_snapshot::sprite_kind::held_item ||
             image.kind == fp3d_snapshot::sprite_kind::field ) {
@@ -775,8 +812,9 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
         const float denominator = direction[0] * normal[0] + direction[1] * normal[1] + direction[2] * normal[2];
         if( std::abs( denominator ) < .000001f ) { continue; }
         const auto motion = image.realtime_offset.value_or( std::array<float, 2>{} );
-        const vector3 base{ p.x() + motion[0], p.y() + motion[1],
-                            p.z() * fp3d_camera::floor_height + image.elevation + .04f };
+        const auto wave = fp3d_item_float::sample( image, item_time );
+        const vector3 base{ p.x() + motion[0] + wave.x, p.y() + motion[1] + wave.y,
+                            p.z() * fp3d_camera::floor_height + image.elevation + wave.lift + .04f };
         const float distance = ( ( base[0] - eye[0] ) * normal[0] +
                                  ( base[1] - eye[1] ) * normal[1] + ( base[2] - eye[2] ) * normal[2] ) / denominator;
         const vector3 hit{ eye[0] + distance * direction[0] - base[0],

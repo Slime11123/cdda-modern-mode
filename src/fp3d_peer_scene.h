@@ -24,6 +24,9 @@ namespace fp3d_multiplayer
 {
 struct peer_pose;
 struct peer_view;
+struct peer_map;
+void prepare_peer_terrain( peer_map &terrain, const std::vector<std::pair<int, int>> &changes,
+                           bool full ) noexcept;
 std::vector<fp3d_iris::block_light_source> peer_sky_exposure(
     const fp3d_snapshot::scene_snapshot &scene );
 float player_sprite_height( int posture );

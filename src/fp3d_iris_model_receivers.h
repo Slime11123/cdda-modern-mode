@@ -29,23 +29,39 @@ inline receiver_spans partition_receiver_triangles( const fp3d_geometry::mesh &m
         count > mesh.indices.size() - first ) {
         return result;
     }
-    for( std::uint32_t offset = 0; offset < count; offset += 3 ) {
+    for( std::uint32_t offset = 0; offset < count; ) {
         const std::uint32_t i = first + offset;
-        const auto &a = mesh.vertices[mesh.indices[i]].position;
-        const auto &b = mesh.vertices[mesh.indices[i + 1]].position;
-        const auto &c = mesh.vertices[mesh.indices[i + 2]].position;
-        const receiver_column column{
-            static_cast<int>( std::floor( ( a[0] + b[0] + c[0] ) / 3.f ) ),
-            static_cast<int>( std::floor( ( a[2] + b[2] + c[2] ) / 3.f ) )
+        const auto base = mesh.indices[i];
+        const auto &a = mesh.vertices[base];
+        const auto &b = mesh.vertices[mesh.indices[i + 1]];
+        const auto &c = mesh.vertices[mesh.indices[i + 2]];
+        // primitive_mesh_sink emits each planar body panel as ABC, ACD.
+        // Separate triangle centroids can fall on opposite sides of a roof
+        // or doorway. Keep one receiver across that artificial diagonal.
+        const bool panel = count - offset >= 6 &&
+                           ( count - offset == 6 || mesh.indices[i + 6] != base ) &&
+                           mesh.indices[i + 1] == base + 1 &&
+                           mesh.indices[i + 2] == base + 2 && mesh.indices[i + 3] == base &&
+                           mesh.indices[i + 4] == base + 2 && mesh.indices[i + 5] == base + 3 &&
+                           a.normal == b.normal && a.normal == c.normal &&
+                           a.normal == mesh.vertices[base + 3].normal;
+        const auto coordinate = [&]( std::size_t axis ) {
+            const float sum = a.position[axis] + b.position[axis] + c.position[axis];
+            const float center = panel ? ( sum + mesh.vertices[base + 3].position[axis] ) * .25f :
+                                 sum / 3.f;
+            return static_cast<int>( std::floor( center ) );
         };
+        const receiver_column column{ coordinate( 0 ), coordinate( 2 ) };
+        const std::uint32_t length = panel ? 6 : 3;
         if( result.size && result.spans[result.size - 1].column == column ) {
-            result.spans[result.size - 1].index_count += 3;
+            result.spans[result.size - 1].index_count += length;
         } else {
             if( result.size == result.spans.size() ) {
                 return {};
             }
-            result.spans[result.size++] = { i, 3, column };
+            result.spans[result.size++] = { i, length, column };
         }
+        offset += length;
     }
     return result;
 }

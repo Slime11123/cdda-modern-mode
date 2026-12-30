@@ -118,6 +118,7 @@ struct peer_tile {
     std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
     // Host terrain and furniture flags for this visible cell. Up = 1, down = 2.
     int stair_directions = 0;
+    bool climb_back = false; // Unpaired down stair directly over this viewer's feet.
     enum : int { can_hold = 1, can_wear = 2, can_use = 4 };
     int ground_actions = 0;
     bool washable = false;
@@ -127,6 +128,8 @@ struct peer_tile {
     uint8_t terrain_rotation = 0;
     uint8_t furniture_connections = 0;
     uint8_t furniture_rotation = 0;
+    // Client only. Ground spills invalidate pickups, not inspection of the same vehicle.
+    std::uint64_t vehicle_since = 0;
     bool offers_stairs( int direction ) const;
     bool offers_vault() const;
     void capture_vehicle_door( const vpart_position &vp, bool outside );
@@ -145,6 +148,7 @@ struct peer_tile {
                token == other.token && door == other.door && vehicle == other.vehicle &&
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
                writing == other.writing && stair_directions == other.stair_directions &&
+               climb_back == other.climb_back &&
                washable == other.washable && revivable == other.revivable &&
                ground_actions == other.ground_actions &&
                rotation == other.rotation && remembered == other.remembered &&
@@ -172,6 +176,7 @@ struct peer_storey_tile {
 using peer_storeys = std::map<tripoint_abs_ms, peer_storey_tile>;
 using visible_vehicles = std::map<std::uint64_t, std::shared_ptr<const fp3d_vehicle::vehicle_view>>;
 struct inventory_session;
+struct peer_terrain_art;
 struct peer_map {
     std::optional<tripoint_abs_ms> peek_window;
     tripoint_abs_ms peek_body = tripoint_abs_ms::zero;
@@ -211,6 +216,8 @@ struct peer_map {
     // Vehicle-only updates retain it. A full packet always starts a new
     // identity even when two sessions have the same wire revision.
     std::uint64_t received_map_serial = 0;
+    // Local render definitions only, never a source of map knowledge.
+    std::shared_ptr<peer_terrain_art> terrain_art;
     // Other floors are visual only: never use this for collision or interact requests.
     peer_storeys storeys;
     std::chrono::steady_clock::time_point next_storeys{};
@@ -247,6 +254,7 @@ struct peer_map {
     std::uint64_t version = 0;
     bool force_full = false;
     bool current_target( const std::pair<int, int> &key, std::uint64_t revision ) const;
+    bool same_vehicle( const std::pair<int, int> &key, std::uint64_t revision ) const;
     int overlay_connections( const std::pair<int, int> &pos, const std::string &id, bool field ) const;
     bool apply( const std::string &payload, bool full );
     void write_cells( JsonOut &out, visible_map &next, bool full ) const;

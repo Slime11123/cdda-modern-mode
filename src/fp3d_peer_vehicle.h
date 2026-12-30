@@ -10,6 +10,10 @@
 #include "fp3d_hud.h"
 #include "fp3d_vehicle_panel.h"
 
+namespace fp3d_quick_menu
+{
+struct entry;
+}
 class avatar;
 class JsonObject;
 class JsonOut;
@@ -38,6 +42,7 @@ struct vehicle_dashboard {
     std::vector<vehicle_device> devices;
 
     std::optional<int> flight_row( bool up ) const;
+    std::vector<fp3d_quick_menu::entry> device_choices( bool wheel ) const;
     bool read( const JsonObject &hud, fp3d_hud::data &data );
 };
 

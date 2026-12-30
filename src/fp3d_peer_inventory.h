@@ -565,6 +565,7 @@ struct inventory_snapshot {
     std::optional<tripoint_abs_omt> map_center;
     std::optional<tripoint_abs_omt> map_selection;
     int map_radius = 12;
+    fp3d_map::free_view map_camera;
     fp3d_modern_ui::use_browser use_menu;
     std::optional<tripoint_abs_omt> atlas_center;
     int atlas_radius = 0;

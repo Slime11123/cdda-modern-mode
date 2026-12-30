@@ -8354,9 +8354,14 @@ void map::load( const tripoint_abs_sm &w, const bool update_vehicle,
     submaps_with_active_items_dirty.clear();
     set_abs_sub( w );
     clear_vehicle_level_caches();
+    // Host-side guest windows are installed synchronously, in adjacent
+    // pairs like a shifting main map. Never retain a proof across events.
+    const bool guest_window = !pump_events && !update_vehicle && !zlevels &&
+                              get_creature_tracker().continuous_projection();
+    std::optional<tripoint_abs_omt> checked_column;
     for( int gridx = 0; gridx < my_MAPSIZE; gridx++ ) {
         for( int gridy = 0; gridy < my_MAPSIZE; gridy++ ) {
-            loadn( { gridx, gridy }, update_vehicle );
+            loadn( { gridx, gridy }, update_vehicle, guest_window ? &checked_column : nullptr );
             if( pump_events ) {
                 inp_mngr.pump_events();
             }
@@ -8688,7 +8693,7 @@ bool generate_uniform( const tripoint_abs_sm &p, const ter_str_id &ter )
         return false;
     }
 
-    std::unique_ptr<submap> sm = std::make_unique<submap>();
+    std::unique_ptr<submap> sm = MAPBUFFER.fresh_submap();
     sm->set_all_ter( ter, true );
     sm->last_touched = calendar::turn;
     return MAPBUFFER.add_submap( p, sm );
@@ -8722,6 +8727,7 @@ void map::loadn( const point_bub_sm &grid, bool update_vehicles,
 
     const tripoint_abs_sm grid_abs_sub = abs_sub + rebase_rel( grid );
     const tripoint_abs_omt grid_abs_omt = project_to<coords::omt>( grid_abs_sub );
+    mapbuffer::column_scope loading_column( MAPBUFFER, grid_abs_omt );
     // Get the base submap "grid" is an offset from.
     const tripoint_abs_sm grid_sm_base = project_to<coords::sm>( grid_abs_omt );
     bool map_incomplete = false;

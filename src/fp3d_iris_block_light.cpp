@@ -221,6 +221,80 @@ bool patch_visibility( const fp3d_snapshot::scene_snapshot &scene,
     }
     return true;
 }
+
+// Both native camera strips and committed peer maps have unique receiving
+// cells. Include air changes independently: opening a ceiling can change a
+// receiver even if the surface at the same coordinate has not moved.
+bool patch_window( const fp3d_snapshot::scene_snapshot &scene,
+                   const block_light_topology &old_air, const block_light_topology &air,
+                   block_light_topology &topology, std::unordered_set<tripoint_abs_ms> &changed )
+{
+    const size_t limit = std::max<size_t>( 128, topology.size() / 2 );
+    if( scene.terrain_changes.size() + scene.terrain_mask_changes.size() > limit ) {
+        return false;
+    }
+    std::unordered_set<tripoint_abs_ms> candidates( scene.terrain_changes.begin(),
+            scene.terrain_changes.end() );
+    for( const size_t i : scene.terrain_mask_changes ) {
+        candidates.insert( scene.cells[i].position );
+    }
+    for( const auto &[p, cell] : air ) {
+        const auto old = old_air.find( p );
+        if( old == old_air.end() || !( old->second == cell ) ) {
+            candidates.insert( p );
+            if( candidates.size() > limit ) {
+                return false;
+            }
+        }
+    }
+    for( const auto &entry : old_air ) {
+        if( !air.count( entry.first ) ) {
+            candidates.insert( entry.first );
+            if( candidates.size() > limit ) {
+                return false;
+            }
+        }
+    }
+    fp3d_cell_index index;
+    index.rebuild( scene.cells );
+    std::vector<std::pair<tripoint_abs_ms, std::optional<block_light_cell>>> edits;
+    edits.reserve( candidates.size() );
+    for( const auto &p : candidates ) {
+        std::optional<block_light_cell> next;
+        const auto *tile = index.get( p );
+        if( tile && !tile->exterior_only && tile->known == fp3d_snapshot::knowledge::visible ) {
+            next = light_cell_for( *tile );
+        } else if( const auto it = air.find( p ); it != air.end() ) {
+            next = it->second;
+        }
+        const auto it = topology.find( p );
+        if( next ? it != topology.end() && it->second == *next : it == topology.end() ) {
+            continue;
+        }
+        // Vertical glass joins rewrite both cells. Validate the entire
+        // transaction before committing any edits and let the general
+        // topology builder resolve changes touching such a join.
+        const auto above = topology.find( p + tripoint_rel_ms::above );
+        const auto below = topology.find( p + tripoint_rel_ms::below );
+        if( ( next && ( next->glass_above || next->glass_floor ) ) ||
+            ( it != topology.end() && ( it->second.glass_above || it->second.glass_floor ) ) ||
+            ( above != topology.end() && above->second.glass_floor ) ||
+            ( below != topology.end() && below->second.glass_above ) ) {
+            return false;
+        }
+        edits.emplace_back( p, next );
+    }
+    changed.reserve( edits.size() );
+    for( const auto &[p, cell] : edits ) {
+        if( cell ) {
+            topology.insert_or_assign( p, *cell );
+        } else {
+            topology.erase( p );
+        }
+        changed.insert( p );
+    }
+    return true;
+}
 } // namespace
 
 int light_level_at( const block_light_levels &levels, const tripoint_abs_ms &position )
@@ -438,9 +512,14 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
         return lights_;
     }
     std::unordered_set<tripoint_abs_ms> changed;
-    const bool patched = !reuse_grid && ready_ && unique_positions_ && scene.visibility_base &&
-                         geometry_generation_ == scene.visibility_base && receiver_air_ == receiver_air &&
-                         patch_visibility( scene, receiver_air, topology_, changed );
+    const bool window = !reuse_grid && ready_ && unique_positions_ && scene.terrain_delta_base &&
+                        geometry_generation_ == scene.terrain_delta_base;
+    const bool window_patched = window && patch_window( scene, receiver_air_, receiver_air,
+                                topology_, changed );
+    const bool patched = window_patched || ( !reuse_grid && ready_ && unique_positions_ &&
+                         scene.visibility_base && geometry_generation_ == scene.visibility_base &&
+                         receiver_air_ == receiver_air &&
+                         patch_visibility( scene, receiver_air, topology_, changed ) );
     last_update_.topology_patched = patched;
     block_light_topology replacement;
     if( !reuse_grid && !patched ) {
@@ -450,7 +529,7 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     const bool patch_sky = patched && direct_sky_seeds_ && same_sky_inputs;
     geometry_generation_ = scene.geometry_generation;
     if( geometry_generation_ ) {
-        if( !reuse_grid && !patched ) {
+        if( !reuse_grid && ( !patched || window_patched ) ) {
             receiver_air_ = receiver_air;
         }
         if( !reuse_block ) {
@@ -505,7 +584,8 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
         }
     }
 
-    const size_t dirty_limit = std::max<size_t>( 128, next.size() / 8 );
+    // A one-submap shift has both an entering and a departing edge.
+    const size_t dirty_limit = std::max<size_t>( 128, next.size() / ( window ? 2 : 8 ) );
     const auto compare = [&]( const auto &before, const auto &after, const auto &equal ) {
         for( const auto &[position, value] : after ) {
             const auto old = before.find( position );
@@ -536,7 +616,8 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     // torch cannot alter incoming sky, even if a full block solve is needed.
     bool incremental = reuse_grid || patched || ( ready_ && compare( topology_, next, same_cell ) );
     const bool same_topology = incremental && changed.empty();
-    const bool solve_block = !reuse_block && ( !same_topology || block_sources_ != block_sources );
+    const bool solve_block = !reuse_block && ( !same_topology || block_sources_ != block_sources ) &&
+                             ( !block_sources.empty() || !block_sources_.empty() || !lights_.block.empty() );
     const bool solve_sky = !reuse_sky && ( !same_topology || sky_sources_ != sky_sources ||
                                          exposed_ != outside );
     incremental = incremental &&
@@ -552,7 +633,25 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     if( incremental ) {
         std::vector<tripoint_abs_ms> work;
         std::unordered_set<tripoint_abs_ms> pending;
+        work.reserve( changed.size() );
+        pending.reserve( changed.size() );
+        // In an unlit outdoor strip, direct maximum sky cannot be raised by
+        // any neighbour. Install these boundary values first, then propagate
+        // into the nontrivial receivers. Include removed emitters and roofs.
+        const bool fixed_sun = window && solve_sky && !solve_block;
+        if( fixed_sun ) {
+            for( const auto &pos : changed ) {
+                if( light_level_at( sky_sources, pos ) == max_block_light ) {
+                    auto &level = lights_.sky[pos];
+                    last_update_.sky_changed |= level != max_block_light;
+                    level = max_block_light;
+                }
+            }
+        }
         const auto queue = [&]( const tripoint_abs_ms &pos ) {
+            if( fixed_sun && light_level_at( sky_sources, pos ) == max_block_light ) {
+                return;
+            }
             if( pending.insert( pos ).second ) {
                 work.push_back( pos );
             }
@@ -571,7 +670,7 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
             // still has the same light (e.g. replacing floor glass).
             neighbors( pos );
         }
-        const size_t budget = std::max<size_t>( 512, next.size() / 2 );
+        const size_t budget = std::max<size_t>( 512, window ? next.size() * 3 / 4 : next.size() / 2 );
         const auto write = []( block_light_levels &levels, const tripoint_abs_ms &pos,
         int value, bool present ) {
             if( present ) {

@@ -55,6 +55,9 @@ struct tile_interaction {
     std::optional<target_binding> binding = std::nullopt;
 };
 
+// A tap can reach the broken staircase overhead even when the camera hits a wall.
+std::optional<tile_interaction> climb_back_on_tap( const avatar &you, map &here );
+
 // Resolve the rendered hit once against live objects before binding a tap or a hold.
 std::optional<fp3d_targeting::target> realtime_camera_target( const map &here, const avatar &you,
         std::optional<fp3d_targeting::target> picked );

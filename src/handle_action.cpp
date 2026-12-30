@@ -2853,6 +2853,44 @@ bool fp3d_interaction::vehicle_panel_target::apply_driving_action( avatar &you, 
     }
 }
 
+bool fp3d_interaction::vehicle_panel_target::build_device_menu(
+    avatar &you, map &here, bool allow_driving, veh_menu &menu, driving_action &result ) const
+{
+    vehicle *car = resolve( you, here );
+    if( !car ) {
+        return false;
+    }
+    menu.reset();
+    const auto request = [&]( const char *label, driving_action action ) {
+        menu.add( label ).skip_theft_check().on_submit( [&result, action] { result = action; } );
+    };
+    if( allow_driving && can_start_driving( you, here ) ) {
+        request( fp3d_ui::text( "Drive", "驾驶" ), driving_action::take_control );
+    }
+    const bool driving = allow_driving && follow_seat && seat >= 0 &&
+                         realtime::driven_vehicle( here, you ) == car &&
+                         car->avail_part_with_feature( mount, "CONTROLS" ) == control;
+    const bool powered = driving && car->engine_on && !car->skidding && !car->is_towed();
+    // The wheel paginates in insertion order. Keep altitude controls ahead of all equipment.
+    if( powered && !car->rotors.empty() ) {
+        request( fp3d_ui::text( "Take off / ascend", "起飞 / 上升" ), driving_action::ascend );
+        if( car->is_flying_in_air() ) {
+            request( fp3d_ui::text( "Descend / land", "下降 / 着陆" ), driving_action::descend );
+        }
+    }
+    car->build_interact_menu( menu, &here, position( you, here ), false );
+    if( driving ) {
+        if( powered ) {
+            request( fp3d_ui::text( "Increase cruise speed", "提高巡航目标速度" ), driving_action::cruise_up );
+            request( fp3d_ui::text( "Decrease cruise speed", "降低巡航目标速度" ), driving_action::cruise_down );
+        }
+        if( car->realtime_cruise_controls ) {
+            request( fp3d_ui::text( "Cancel cruise", "取消巡航" ), driving_action::cancel_cruise );
+        }
+    }
+    return true;
+}
+
 fp3d_interaction::driving_action fp3d_interaction::vehicle_panel_target::show(
     avatar &you, map &here, bool show_status, bool allow_driving ) const
 {
@@ -2901,34 +2939,7 @@ fp3d_interaction::driving_action fp3d_interaction::vehicle_panel_target::show(
     if( vehicle *car = resolve( you, here ) ) {
         veh_menu menu( *car, fp3d_ui::text( "Vehicle Devices", "载具设备" ) );
         const auto rebuild = [&] {
-            if( !reachable() ) {
-                return false;
-            }
-            menu.reset();
-            const auto request = [&]( const char *label, driving_action action ) {
-                menu.add( label ).skip_theft_check().on_submit( [&, action] { result = action; } );
-            };
-            if( allow_driving && can_start_driving( you, here ) ) {
-                request( fp3d_ui::text( "Drive", "驾驶" ), driving_action::take_control );
-            }
-            car->build_interact_menu( menu, &here, position( you, here ), false );
-            if( allow_driving && follow_seat && seat >= 0 && realtime::driven_vehicle( here, you ) == car &&
-                car->avail_part_with_feature( mount, "CONTROLS" ) == control ) {
-                if( car->engine_on && !car->skidding && !car->is_towed() ) {
-                    if( !car->rotors.empty() ) {
-                        request( fp3d_ui::text( "Take off / ascend", "起飞 / 上升" ), driving_action::ascend );
-                        if( car->is_flying_in_air() ) {
-                            request( fp3d_ui::text( "Descend / land", "下降 / 着陆" ), driving_action::descend );
-                        }
-                    }
-                    request( fp3d_ui::text( "Increase cruise speed", "提高巡航目标速度" ), driving_action::cruise_up );
-                    request( fp3d_ui::text( "Decrease cruise speed", "降低巡航目标速度" ), driving_action::cruise_down );
-                }
-                if( car->realtime_cruise_controls ) {
-                    request( fp3d_ui::text( "Cancel cruise", "取消巡航" ), driving_action::cancel_cruise );
-                }
-            }
-            return true;
+            return build_device_menu( you, here, allow_driving, menu, result );
         };
         int page = 0;
         while( rebuild() && menu.query_radial( page, rebuild ) ) {

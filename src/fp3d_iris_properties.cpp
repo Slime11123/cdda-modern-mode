@@ -698,7 +698,7 @@ pack_properties inspect_properties( const pack_text &pack, const property_macros
     }
     return result;
 }
-static void adapt_photon_avatar_shadow_receiver( pack_text &pack )
+static void adapt_photon_model_shadow_receivers( pack_text &pack )
 {
     // Photon 1.4 packs a material mask into the opaque G-buffer. Mask 255 is
     // unused here. Restore its normal material before the lighting evaluation.
@@ -712,10 +712,11 @@ static void adapt_photon_avatar_shadow_receiver( pack_text &pack )
     constexpr const char *deferred = "program/d4_deferred_shading.fsh";
     constexpr const char *pcss = "include/lighting/shadows/pcss.glsl";
     constexpr source_edit edits[] = {
-        { solid, "uniform int entityId;", "uniform int entityId;\nuniform int cata_iris_avatar;" },
+        { solid, "uniform int entityId;",
+          "uniform int entityId;\nuniform int cata_iris_avatar;\nuniform int cata_iris_vehicle;" },
         { solid, "    gbuffer_data_0.z = pack_unorm_2x8(encode_unit_vector(flat_normal));",
           "#if defined PROGRAM_GBUFFERS_ENTITIES\n"
-          "    if (cata_iris_avatar != 0 && material_mask == 0u) {\n"
+          "    if ((cata_iris_avatar != 0 || cata_iris_vehicle != 0) && material_mask == 0u) {\n"
           "        gbuffer_data_0.y = pack_unorm_2x8(base_color.b, 1.0);\n"
           "    }\n"
           "#endif\n"
@@ -760,6 +761,39 @@ static void adapt_photon_avatar_shadow_receiver( pack_text &pack )
     if( !apply_group( edits ) ) {
         return;
     }
+
+    // Photon uses its basic program for lines and assumes a constant up
+    // normal. Our untextured vehicle paint also goes through this program.
+    // The vehicle mesh has already applied yaw, grade and inverse cab scale.
+    // Orient double-sided sheets towards the eye without changing the
+    // world-space basis used by the deferred pass. Mask 255 selects the
+    // same non-voxel shadow receiver as other moving meshes, without MToon.
+    constexpr const char *basic_vertex = "program/gbuffers_basic.vsh";
+    constexpr const char *basic_pixel = "program/gbuffers_basic.fsh";
+    constexpr source_edit vehicle_edits[] = {
+        { basic_vertex, "flat out vec4 tint;",
+          "flat out vec4 tint;\nout vec3 cata_vehicle_normal;" },
+        { basic_vertex, "    vec3 view_pos = transform(gl_ModelViewMatrix, gl_Vertex.xyz);",
+          R"(    vec3 view_pos = transform(gl_ModelViewMatrix, gl_Vertex.xyz);
+    vec3 body_normal = gl_Normal;
+    cata_vehicle_normal = dot(mat3(gl_ModelViewMatrix) * body_normal, view_pos) > 0.0
+        ? -body_normal : body_normal;)" },
+        { basic_vertex, "    tint = vaColor;",
+          "#if defined PROGRAM_GBUFFERS_LINE\n    cata_vehicle_normal = vec3(0.0, 1.0, 0.0);\n#endif\n    tint = vaColor;" },
+        { basic_pixel, "flat in vec4 tint;",
+          "flat in vec4 tint;\nin vec3 cata_vehicle_normal;" },
+        { basic_pixel, "const vec3 normal = vec3(0.0, 1.0, 0.0);",
+          "uniform int cata_iris_vehicle;" },
+        { basic_pixel, "    vec2 encoded_normal = encode_unit_vector(normal);",
+          R"(    vec3 normal = vec3(0.0, 1.0, 0.0);
+    if (cata_iris_vehicle != 0 && dot(cata_vehicle_normal, cata_vehicle_normal) > 1e-8) {
+        normal = normalize(cata_vehicle_normal);
+    }
+    vec2 encoded_normal = encode_unit_vector(normal);)" },
+        { basic_pixel, "    gbuffer_data_0.y = pack_unorm_2x8(base_color.b, 0.0);",
+          "    gbuffer_data_0.y = pack_unorm_2x8(base_color.b, cata_iris_vehicle != 0 ? 1.0 : 0.0);" },
+    };
+    apply_group( vehicle_edits );
 
     // Photon normally applies its terrain BRDF to all entity pixels. Store
     // MToon's painted color in the same G-buffer and reserve mask 254 for it.
@@ -889,7 +923,7 @@ pack_source prepare_pack_source( const std::filesystem::path &path )
         result.error = "No Iris programs for the Overworld";
     } else {
         if( !std::getenv( "CDDA_FP3D_PLAYER_QA_STOCK_RECEIVER" ) ) {
-            adapt_photon_avatar_shadow_receiver( result.text );
+            adapt_photon_model_shadow_receivers( result.text );
         }
         result.settings = inspect_shader_settings( result.text, result.properties );
     }

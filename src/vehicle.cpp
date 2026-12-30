@@ -38,6 +38,7 @@
 #include "realtime_regions.h"
 #include "realtime_achievements.h"
 #include "realtime_vehicle.h"
+#include "realtime_saved_seat.h"
 #include "cuboid_rectangle.h"
 #include "damage.h"
 #include "debug.h"
@@ -3046,7 +3047,22 @@ std::optional<vpart_reference> optional_vpart_position::part_with_feature( const
 std::optional<vpart_reference> optional_vpart_position::part_with_feature( const vpart_bitflags f,
         const bool unbroken ) const
 {
-    return has_value() ? value().part_with_feature( f, unbroken ) : std::nullopt;
+    if( !has_value() ) {
+        return std::nullopt;
+    }
+    const auto part = value().part_with_feature( f, unbroken );
+    if( part || f != VPFLAG_BOARDABLE || !unbroken ) {
+        return part;
+    }
+    // veh_at() caches just one mount per tile. On a diagonal bike it can be
+    // the wheel or basket instead of the saddle. Keep the cache (and cargo)
+    // intact and resolve boarding only on this same tile of this chassis.
+    vehicle &veh = value().vehicle();
+    const int seat = realtime::overlapping_saddle( veh, value().part_index() );
+    if( seat >= 0 ) {
+        return vpart_reference( veh, seat );
+    }
+    return std::nullopt;
 }
 
 std::optional<vpart_reference> optional_vpart_position::cargo() const

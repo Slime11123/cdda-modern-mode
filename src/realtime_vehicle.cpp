@@ -1747,6 +1747,17 @@ std::optional<saved_seat> remember_seat( map &area, const avatar &rider )
                        offset.forward, offset.right };
 }
 
+static void occupy_seat( map &area, vehicle &car, int index, avatar &rider,
+                         const vehicle_pose &pose, cabin_offset offset )
+{
+    auto &seat = car.part( index );
+    seat.passenger_id = rider.getID();
+    seat.set_flag( vp_flag::passenger_flag );
+    car.invalidate_mass();
+    rider.in_vehicle = true;
+    project_rider( area, car, index, rider, pose, offset );
+}
+
 bool rejoin_seat( map &area, avatar &rider, const saved_seat &saved )
 {
     if( !saved.valid() || rider.is_dead_state() || !rider.getID().is_valid() ||
@@ -1796,10 +1807,7 @@ bool rejoin_seat( map &area, avatar &rider, const saved_seat &saved )
             return false;
         }
     }
-    seat.passenger_id = rider.getID();
-    seat.set_flag( vp_flag::passenger_flag );
-    car->invalidate_mass();
-    project_rider( area, *car, index, rider, pose, offset );
+    occupy_seat( area, *car, index, rider, pose, offset );
     return true;
 }
 
@@ -2211,6 +2219,23 @@ bool cycle_saddle( const vehicle &veh, int seat )
            veh.part( seat ).info().has_flag( "SEAT" );
 }
 
+int overlapping_saddle( const vehicle &veh, int index )
+{
+    if( !veh.realtime_pose || veh.wheelcache.empty() || !g ||
+        !get_creature_tracker().continuous_projection() ) {
+        return -1;
+    }
+    // Only cardinal neighbours on the chassis can round into the same tile.
+    const auto &part = veh.part( index );
+    for( const point &offset : four_adjacent_offsets ) {
+        const int seat = veh.part_with_feature( part.mount + offset, VPFLAG_BOARDABLE, true );
+        if( seat >= 0 && veh.part( seat ).precalc[0] == part.precalc[0] && cycle_saddle( veh, seat ) ) {
+            return seat;
+        }
+    }
+    return -1;
+}
+
 // A direct entry or exit grants one step, never a shortcut through another
 // mount. Ordinary walking still handles longer paths through the cabin.
 static bool passenger_step_clear( map &here, const avatar &you, const vehicle &car, int seat,
@@ -2574,31 +2599,25 @@ bool walk_onto_vehicle( map &here, avatar &you, double dx, double dy )
     const double y = you.pos_abs().y() + offset[1];
     // Two adjacent saddles may be in reach. Prefer the one the player is
     // walking toward, independent of map iteration order.
-    std::optional<tripoint_bub_ms> best_saddle;
+    std::optional<vpart_reference> best_saddle;
     double best_error = std::numeric_limits<double>::infinity();
-    // A rotated door or saddle can be clear in chassis space while the
-    // rounded vehicle grid still blocks the approach.
-    for( const auto &tile : here.points_in_radius( you.pos_bub( here ), 2, 0 ) ) {
-        const auto part = here.veh_at( tile ).part_with_feature( VPFLAG_BOARDABLE, true );
-        if( !part ) {
-            continue;
-        }
-        vehicle &veh = part->vehicle();
-        const int seat = part->part_index();
+    const auto try_entry = [&]( const vpart_reference &part ) {
+        vehicle &veh = part.vehicle();
+        const int seat = part.part_index();
         const bool saddle = cycle_saddle( veh, seat );
-        if( !saddle && !open_passage( veh, part->mount_pos() ) ) {
-            continue;
+        if( !saddle && !open_passage( veh, part.mount_pos() ) ) {
+            return false;
         }
         const auto pose = ground_vehicle_pose( veh );
         if( !saddle && std::abs( std::remainder( pose.heading, 90.0 ) ) < .001 ) {
-            continue;
+            return false;
         }
         const auto center = mount_position( veh, seat );
         const double distance = std::hypot( center.x - x, center.y - y );
         if( distance > ( saddle ? 1.5 : 1.2 ) || distance < .001 ||
             ( center.x - x ) * dx + ( center.y - y ) * dy < ( saddle ? .8 : .7 ) * distance * stride ||
             !can_reach_passenger_seat( here, you, veh, seat ) ) {
-            continue;
+            return false;
         }
         const auto r = axes( pose.heading );
         const double forward = ( x - center.x ) * r.c + ( y - center.y ) * r.s;
@@ -2606,9 +2625,22 @@ bool walk_onto_vehicle( map &here, avatar &you, double dx, double dy )
         const auto outside = std::abs( forward ) > std::abs( right ) ?
                              point_rel_ms( forward > 0 ? 1 : -1, 0 ) :
                              point_rel_ms( 0, right > 0 ? 1 : -1 );
-        if( !veh.parts_at_relative( part->mount_pos() + outside, true ).empty() ||
+        if( !veh.parts_at_relative( part.mount_pos() + outside, true ).empty() ||
             !ensure_part_identity( veh, seat ) ) {
-            continue;
+            return false;
+        }
+        // The nearer saddle can enter reach a step before the intended one.
+        // For a side approach use where the walk crosses the bike's centreline.
+        const double across = dy * r.c - dx * r.s;
+        if( saddle && right * across < 0 && std::abs( across ) > .5 * stride ) {
+            const double along = dx * r.c + dy * r.s;
+            const double crossing = forward - right * along / across;
+            if( std::abs( crossing ) > .5 ) {
+                const auto next_mount = part.mount_pos() + point_rel_ms( crossing > 0 ? 1 : -1, 0 );
+                if( cycle_saddle( veh, veh.part_with_feature( next_mount, VPFLAG_BOARDABLE, true ) ) ) {
+                    return false;
+                }
+            }
         }
         // Snap onto the actual saddle. Leaving the rider on the threshold
         // can put them on the next mount after a turn.
@@ -2617,27 +2649,51 @@ bool walk_onto_vehicle( map &here, avatar &you, double dx, double dy )
         const auto dest = here.get_bub( rider_tile( next ) );
         if( !here.inbounds( dest ) || here.can_see_trap_at( dest, you ) ||
             you.is_dangerous_fields( here.field_at( dest ) ) ) {
-            continue;
+            return false;
         }
         if( saddle ) {
             const double error = std::hypot( center.x - x - dx / stride, center.y - y - dy / stride );
             if( error < best_error ) {
                 best_error = error;
-                best_saddle = tile;
+                best_saddle = part;
             }
-            continue;
+            return false;
         }
-        here.board_vehicle( tile, &you );
+        here.board_vehicle( part.pos_bub( here ), &you );
         if( you.in_vehicle ) {
             project_rider( here, veh, seat, you, pose, { forward * remaining, right * remaining } );
             return true;
         }
+        return false;
+    };
+    for( const auto &tile : here.points_in_radius( you.pos_bub( here ), 2, 0 ) ) {
+        const auto part = here.veh_at( tile ).part_with_feature( VPFLAG_BOARDABLE, true );
+        if( !part ) {
+            continue;
+        }
+        if( try_entry( *part ) ) {
+            return true;
+        }
+        // Two tandem saddles can also project onto one tile. Score both
+        // against the actual stride, even when the cached seat is occupied.
+        vehicle &veh = part->vehicle();
+        if( cycle_saddle( veh, part->part_index() ) ) {
+            const int other = overlapping_saddle( veh, part->part_index() );
+            if( other >= 0 ) {
+                try_entry( vpart_reference( veh, other ) );
+            }
+        }
     }
-    if( best_saddle ) {
-        const auto vp = here.veh_at( *best_saddle );
-        return vp && board_realtime_passenger( here, you, vp->vehicle(), *best_saddle );
+    if( !best_saddle ) {
+        return false;
     }
-    return false;
+    // Do not look the selected mount up by tile again.
+    vehicle &veh = best_saddle->vehicle();
+    occupy_seat( here, veh, best_saddle->part_index(), you, ground_vehicle_pose( veh ), {} );
+    if( &you == &get_avatar() ) {
+        g->update_map( you );
+    }
+    return true;
 }
 
 bool board_realtime_passenger( map &here, avatar &you, vehicle &veh, const tripoint_bub_ms &selected )
@@ -2775,7 +2831,9 @@ bool interact_with_vehicle_controls( avatar &you, map &here, const tripoint_abs_
         return false;
     }
     vehicle &veh = boarded ? *boarded : vp->vehicle();
-    const auto mount = boarded ? veh.part( passenger_seat( veh, you ) ).mount : vp->mount_pos();
+    const auto entry = vp.part_with_feature( VPFLAG_BOARDABLE, true );
+    const auto mount = boarded ? veh.part( passenger_seat( veh, you ) ).mount :
+                       entry ? entry->mount_pos() : vp->mount_pos();
     if( veh.avail_part_with_feature( mount, "CONTROLS" ) < 0 ) {
         return false;
     }

@@ -175,6 +175,7 @@
 #include "map_iterator.h"
 #include "map_selector.h"
 #include "mapbuffer.h"
+#include "submap.h"
 #include "mapdata.h"
 #include "mapsharing.h"
 #include "maptile_fwd.h"
@@ -13615,8 +13616,16 @@ void game::vertical_move( int movez, bool force, bool peeking )
                 move_cost = cost == 0 ? 1000 : cost + 500;
             }
 
-            // climbing up, select which tile to climb to
-            const std::optional<tripoint_bub_ms> pnt = point_selection_menu( pts );
+            // Return straight up an unpaired basement stair when the actual
+            // staircase is a safe native climb destination. Keep manual choice
+            // for other climbs and for obstructed landings.
+            const bool direct = live_move && realtime::broken_stair_landing( here, pos ) &&
+                                std::find( pts.begin(), pts.end(), stairs ) != pts.end() &&
+                                !here.veh_at( stairs ) && !here.dangerous_field_at( stairs ) &&
+                                ( here.tr_at( stairs ).is_null() || here.tr_at( stairs ).is_benign() ) &&
+                                !get_creature_tracker().creature_at( stairs ) &&
+                                !realtime::guest_at( here.get_abs( stairs ) );
+            const std::optional<tripoint_bub_ms> pnt = direct ? stairs : point_selection_menu( pts );
             if( !pnt || interrupted() ) {
                 return;
             }
@@ -14021,6 +14030,34 @@ void realtime::continue_hauling( Character &who, map &here, const tripoint_bub_m
     } else {
         who.assign_activity( actor );
     }
+}
+
+bool realtime::broken_stair_landing( const map &area, const tripoint_bub_ms &p )
+{
+    if( p.z() >= 0 || !get_creature_tracker().continuous_projection() || !area.inbounds( p ) ) {
+        return false;
+    }
+    const auto above = p + tripoint_rel_ms::above;
+    static const ter_str_id down( "t_stairs_down" );
+    if( area.supports_zlevels() ) {
+        if( area.ter( above ) != down || area.has_floor_or_support( above ) ) {
+            return false;
+        }
+    } else {
+        // A detached guest window contains only the lower storey. Read the
+        // shared column without generating new terrain for an interaction hint.
+        tripoint_abs_sm sm;
+        point_sm_ms local;
+        std::tie( sm, local ) = coords::project_remain<coords::sm>( area.get_abs( above ) );
+        const submap *upper = MAPBUFFER.find_loaded( sm );
+        if( !upper || upper->get_ter( local ) != down ) {
+            return false;
+        }
+    }
+    // Normal stairs can be offset within the same overmap tile.
+    return area.passable( p ) && !area.veh_at( p ) && !area.is_open_air( p ) &&
+           !area.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, p ) &&
+           !g->find_stairs( area, p.z(), above );
 }
 
 std::optional<tripoint_bub_ms> game::find_stairs( const map &mp, int z_after,

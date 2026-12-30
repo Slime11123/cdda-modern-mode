@@ -21,6 +21,7 @@
 #include "fp3d_pit.h"
 #include "fp3d_ramp.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_item_float.h"
 #include "fp3d_model_profile.h"
 #include "fp3d_regression.h"
 #include "fp3d_gpu_timestamps.h"
@@ -834,8 +835,10 @@ class terrain_index
             shore_cache::mask shore = 0;
         };
 
+        // A page describes a physical storey, not a view. Cut surfaces use
+        // the live path. Camera tint and Iris visibility are applied on replay.
         using static_draw_layout = std::tuple<unsigned, size_t, std::uint64_t, std::uint64_t, int,
-              bool, bool, bool, bool, bool>;
+              bool, bool, bool, bool>;
         bool begin_static_draws( const static_draw_layout &layout ) {
             constexpr size_t max_cells = 128 * 1024;
             if( !cache_static_draws_ || !retain_recipes_ || !geometry_generation_ ||
@@ -849,12 +852,24 @@ class terrain_index
                 static_draw_layout_ = layout;
             }
             if( draw_inputs.empty() ) {
-                draw_inputs.reserve( cell_count_ );
+                draw_inputs.resize( cell_count_ );
                 for( size_t i = 0; i < cell_count_; ++i ) {
                     const auto &tile = allocation_[i];
-                    draw_inputs.push_back( { tile.position, tile.vegetation_height,
-                                            tile.kind == fp3d_snapshot::terrain_kind::wall,
-                                            bool( tile.furniture ), plain_cells[i], tile.over_avatar_region } );
+                    auto &input = draw_inputs[i];
+                    input.position = tile.position;
+                    input.vegetation_height = tile.vegetation_height;
+                    input.wall = tile.kind == fp3d_snapshot::terrain_kind::wall;
+                    input.furniture = bool( tile.furniture );
+                    input.plain = plain_cells[i];
+                    input.remembered = tile.known == fp3d_snapshot::knowledge::remembered;
+                    if( tile.over_avatar_region && !tile.open_structure_above ) {
+                        // A lifted slab changes the cap or wetness of the
+                        // tile below even if only the upper tile is marked.
+                        input.touches_cut = true;
+                        if( const auto *below = cells.get( tile.position + tripoint_rel_ms::below ) ) {
+                            draw_inputs[below - allocation_].touches_cut = true;
+                        }
+                    }
                 }
             }
             static_draw_bindings.assign( static_draw_models.size(), nullptr );
@@ -868,6 +883,7 @@ class terrain_index
                 bucket.static_lookup_ready = false;
             }
             static_draw_models.clear();
+            dimmed_models_.clear();
             static_draw_keys_.clear();
             static_draw_bindings.clear();
         }
@@ -881,6 +897,20 @@ class terrain_index
                 static_draw_bindings.push_back( nullptr );
             }
             return it->second;
+        }
+        std::uint32_t dimmed_model( std::uint32_t id ) {
+            if( !static_draw_models[id]->iris_terrain_material ) {
+                return id;
+            }
+            if( id >= dimmed_models_.size() ) {
+                dimmed_models_.resize( static_draw_models.size(), 0 );
+            }
+            if( !dimmed_models_[id] ) {
+                auto key = *static_draw_models[id];
+                key.iris_overhead_occluded = true;
+                dimmed_models_[id] = static_draw_model( key ) + 1;
+            }
+            return dimmed_models_[id] - 1;
         }
         static_draw_record static_draw( const fp3d_gpu::mesh_instance &instance, const model_key &model,
                                         reflective_surface wet_surface ) {
@@ -982,7 +1012,8 @@ class terrain_index
             bool wall;
             bool furniture;
             bool plain;
-            bool in_cutaway;
+            bool remembered;
+            bool touches_cut = false;
         };
         std::vector<draw_input> draw_inputs;
         // A floor entry supplies artwork to neighbouring walls. A wall entry
@@ -1087,6 +1118,14 @@ class terrain_index
             page.records.resize( write );
         }
 
+        // A dry land floor has no knowledge-dependent neighbours. Its tint,
+        // wet sheen and Iris group come from the current camera at draw time.
+        // Wall joins, water caps and furniture still use exact mask inputs.
+        static bool floor_appearance_only( const fp3d_snapshot::cell &tile ) {
+            return tile.kind == fp3d_snapshot::terrain_kind::floor && !tile.water &&
+                   !tile.furniture && fp3d_scene::water_surface_offset( tile ) == 0.f;
+        }
+
         static bool same_static_input( const std::optional<fp3d_snapshot::cell> &old,
                                        const fp3d_snapshot::cell *next ) {
             if( !old || !next ) {
@@ -1096,7 +1135,7 @@ class terrain_index
             const auto &b = *next;
             const auto attributes = []( const fp3d_snapshot::cell &c ) {
                 return std::tie( c.terrain, c.roof_connections, c.ground_connections, c.wood_wall_tile,
-                                 c.kind, c.known, c.vegetation, c.vegetation_height, c.pane,
+                                 c.kind, c.vegetation, c.vegetation_height, c.pane,
                                  c.exterior_only, c.ceiling_present, c.cutaway_ceiling, c.glass_ceiling,
                                  c.ceiling_surface, c.floor_present, c.metal_deck_railing,
                                  c.open_structure_above, c.open_air, c.goes_up, c.goes_down, c.is_ramp,
@@ -1105,6 +1144,7 @@ class terrain_index
             // Start and end of the static path care whether ground fields
             // exist; their actual contents are drawn by the uncached path.
             return attributes( a ) == attributes( b ) &&
+                   ( a.known == b.known || floor_appearance_only( b ) ) &&
                    a.ground_fields.empty() == b.ground_fields.empty() &&
                    a.water == b.water && bool( a.furniture ) == bool( b.furniture ) &&
                    ( !a.furniture || ( a.furniture->id == b.furniture->id &&
@@ -1125,43 +1165,86 @@ class terrain_index
                    scene.cells.size() == cell_count_;
         }
 
+        void invalidate_readers( const tripoint_abs_ms &lo, const tripoint_abs_ms &hi ) {
+            for( int z = lo.z() - 1; z <= lo.z(); ++z ) {
+                for( int y = lo.y(); y <= hi.y(); ++y ) {
+                    for( int x = lo.x(); x <= hi.x(); ++x ) {
+                        const tripoint_abs_ms anchor( x * chunk_width, y * chunk_width, z );
+                        const auto it = static_draw_pages_.find( anchor );
+                        if( it != static_draw_pages_.end() ) {
+                            it->second.generation = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        void invalidate_window( const fp3d_snapshot::scene_snapshot &scene ) {
+            // Ground connectivity can change one cell beyond a physical edit.
+            // Each page then reads one more cell, on its own layer and above.
+            // Adjacent entries in an entering strip usually have the same readers.
+            std::optional<std::pair<tripoint_abs_ms, tripoint_abs_ms>> last;
+            const auto mark = [&]( const tripoint_abs_ms &p, int radius ) {
+                const auto lo = shore_cache::block_of( p + tripoint_rel_ms( -radius, -radius, 0 ) );
+                const auto hi = shore_cache::block_of( p + tripoint_rel_ms( radius, radius, 0 ) );
+                if( !last || last->first != lo || last->second != hi ) {
+                    invalidate_readers( lo, hi );
+                    last.emplace( lo, hi );
+                }
+            };
+            for( const auto &p : scene.terrain_changes ) {
+                mark( p, 2 );
+            }
+            for( const size_t i : scene.terrain_mask_changes ) {
+                if( !floor_appearance_only( scene.cells[i] ) ) {
+                    mark( scene.cells[i].position, 1 );
+                }
+            }
+        }
+
         void refresh_layout_contents( const fp3d_snapshot::scene_snapshot &scene, bool landscape ) {
             const bool mask_only = scene.visibility_base &&
                                    scene.visibility_base == geometry_generation_ &&
                                    !scene.visibility_changes.empty();
             if( !mask_only ) {
                 draw_inputs.clear();
+                wall_floor_cells.clear();
+            } else if( !draw_inputs.empty() ) {
+                for( const size_t i : scene.visibility_changes ) {
+                    draw_inputs[i].remembered = scene.cells[i].known == fp3d_snapshot::knowledge::remembered;
+                }
+            }
+            // Openings depend on physical neighbours. Window surrounds
+            // additionally hold a pointer into the current cell vector.
+            if( !mask_only || allocation_ != scene.cells.data() ) {
+                orientations_.clear();
             }
             geometry_generation_ = scene.geometry_generation;
             allocation_ = scene.cells.data();
             cells.bind( scene.cells );
             cancel_background();
-            orientations_.clear();
-            wall_floor_cells.clear();
             if( !landscape || !scene.geometry_generation ) {
                 clear_static_draws();
             }
-            if( mask_only && scene.visibility_changes.size() <= scene.cells.size() / 12 ) {
+            if( mask_only ) {
                 // A static page samples its own floor and the floor above,
                 // including a one-cell border. Invalidate every such reader,
                 // even a page that is currently outside the frustum. Keep
                 // already-stale pages stale until their next actual draw.
                 if( !static_draw_pages_.empty() ) {
+                    size_t affected = 0;
                     for( const size_t i : scene.visibility_changes ) {
+                        if( floor_appearance_only( scene.cells[i] ) ) {
+                            continue;
+                        }
+                        if( ++affected > scene.cells.size() / 12 ) {
+                            ++chunk_generation_;
+                            break;
+                        }
                         const auto &p = scene.cells[i].position;
                         const auto lo = shore_cache::block_of( p + tripoint_rel_ms( -1, -1, 0 ) );
                         const auto hi = shore_cache::block_of( p + tripoint_rel_ms( 1, 1, 0 ) );
-                        for( int z = p.z() - 1; z <= p.z(); ++z ) {
-                            for( int y = lo.y(); y <= hi.y(); ++y ) {
-                                for( int x = lo.x(); x <= hi.x(); ++x ) {
-                                    const tripoint_abs_ms anchor( x * chunk_width, y * chunk_width, z );
-                                    const auto it = static_draw_pages_.find( anchor );
-                                    if( it != static_draw_pages_.end() ) {
-                                        it->second.generation = 0;
-                                    }
-                                }
-                            }
-                        }
+                        invalidate_readers( lo, hi );
                     }
                 }
             } else {
@@ -1178,6 +1261,13 @@ class terrain_index
         }
 
         bool rebuild( const fp3d_snapshot::scene_snapshot &scene, bool landscape ) {
+            const bool sliding = landscape && landscape_ && scene.terrain_delta_base &&
+                                 scene.terrain_delta_base == geometry_generation_ &&
+                                 scene.geometry_generation && !static_draw_pages_.empty();
+            const auto prior = chunk_generation_;
+            if( sliding ) {
+                invalidate_window( scene );
+            }
             geometry_generation_ = scene.geometry_generation;
             terrain_layout_generation_ = scene.terrain_layout_generation;
             allocation_ = scene.cells.data();
@@ -1323,6 +1413,14 @@ class terrain_index
                     bucket.shore = shore.shore_in( it->first );
                     if( bucket.duplicate_cells ) {
                         static_draw_pages_.erase( bucket.anchor );
+                    } else if( sliding ) {
+                        // Keep the built GPU draw records of the overlap.
+                        // Never promote stale, changed or newly exposed pages.
+                        const auto it = static_draw_pages_.find( bucket.anchor );
+                        if( it != static_draw_pages_.end() && it->second.generation == prior &&
+                            it->second.shore == bucket.shore ) {
+                            it->second.generation = generation;
+                        }
                     }
                     if( !bucket.recipes ) {
                         record.recipes.reset();
@@ -1344,6 +1442,7 @@ class terrain_index
         std::optional<static_draw_layout> static_draw_layout_;
         std::unordered_map<tripoint_abs_ms, static_draw_page> static_draw_pages_;
         std::map<model_key, std::uint32_t> static_draw_keys_;
+        std::vector<std::uint32_t> dimmed_models_; // canonical dry ID -> dimmed ID + 1
         std::unordered_map<std::string, wall_floor_art> wall_floor_materials_;
         std::tuple<unsigned, size_t, bool> wall_floor_layout_{};
         uint64_t chunk_generation_ = 0;
@@ -2489,6 +2588,49 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     };
     const auto monster_walls = overhead ? fp3d_scene::monster_cutaway_walls( scene, pose.eye, known_cell ) :
                                std::unordered_set<tripoint_abs_ms>{};
+    // A shortened wall exposes its neighbours' side faces. Keep just this
+    // seam live so moving an actor cannot bake an opening into a shared page.
+    std::unordered_set<tripoint_abs_ms> live_wall_edges;
+    const auto mark_wall_edges = [&]( const tripoint_abs_ms &p ) {
+        live_wall_edges.insert( p );
+        for( const auto &dir : wall_floor_directions ) {
+            live_wall_edges.insert( p + dir );
+        }
+    };
+    for( const auto &p : monster_walls ) {
+        mark_wall_edges( p );
+    }
+    if( overhead && scene.pointer_room ) {
+        for( const auto &p : scene.pointer_room->columns ) {
+            if( const auto *tile = terrain.cells.get( p ); tile && tile->kind == kind::wall ) {
+                mark_wall_edges( p );
+            }
+        }
+    }
+    const auto may_lower_wall = [&]( const fp3d_snapshot::cell &tile ) {
+        return overhead && ( monster_walls.count( tile.position ) ||
+                             ( scene.pointer_room && tile.position.z() == scene.origin.z() &&
+                               fp3d_snapshot::cutaway_column( scene, tile ) ) );
+    };
+    const auto live_wall_seam = [&]( const tripoint_abs_ms &p ) {
+        if( !overhead ) {
+            return false;
+        }
+        if( !live_wall_edges.empty() && live_wall_edges.count( p ) ) {
+            return true;
+        }
+        if( !scene.camera_cutaway || p.z() <= scene.origin.z() ) {
+            return false;
+        }
+        // A wall can border a cut even when its own column stays intact.
+        for( const auto &dir : wall_floor_directions ) {
+            const auto *other = terrain.cells.get( p + dir );
+            if( other && fp3d_snapshot::hidden_by_cutaway( scene, *other ) ) {
+                return true;
+            }
+        }
+        return false;
+    };
     const auto &vehicle_roofs = terrain.vehicle_roofs;
     // A full-width wall and the side of the slab above are coplanar.
     // Give the entire shared band to the solid slab. Do not shorten the
@@ -2639,12 +2781,11 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         }
         return false;
     };
-    const bool allow_wall_faces = cache && cache->reduce_wall_faces && !overhead &&
-                                  !scene.camera_cutaway && ( basic_native_lighting ||
-                                          ( verified_iris_camera_coverage && iris_materials ) );
+    const bool allow_wall_faces = cache && cache->reduce_wall_faces &&
+                                  ( basic_native_lighting || ( verified_iris_camera_coverage && iris_materials ) );
     // Camera-dependent variants must never affect the shadow map. Shared
     // interior faces can still be omitted while shadow passes are active.
-    const bool allow_wall_directions = allow_wall_faces && basic_native_lighting &&
+    const bool allow_wall_directions = allow_wall_faces && basic_native_lighting && !iris_shadow_materials &&
                                        result.atmosphere.sun_direction_strength[3] <= 0.f &&
                                        result.atmosphere.beam_index_and_texel[0] <= 0.f &&
                                        result.atmosphere.point_index_and_texel[0] <= 0.f;
@@ -2668,13 +2809,48 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         }
         return mask;
     };
+    // Resolve the current pass after applying the page's world-space shift.
+    // A cache hit and a newly built instance must use identical wall masks
+    // and shadow routing, regardless of which camera populated the page.
+    const auto submit_terrain = [&]( const model_key &model, const fp3d_gpu::mesh_instance &instance,
+                                     instance_group *destination, std::optional<std::uint32_t> id ) {
+        if( gather_shadow_only ) {
+            if( !id ) {
+                camera_hidden_casters[model].push_back( instance );
+                return;
+            }
+            if( hidden_model_bindings.size() <= *id ) {
+                hidden_model_bindings.resize( terrain.static_draw_models.size(), nullptr );
+            }
+            auto *&binding = hidden_model_bindings[*id];
+            if( !binding ) {
+                binding = &camera_hidden_casters[model];
+            }
+            binding->push_back( instance );
+            return;
+        }
+        if( allow_wall_directions && model.wall_camera_safe ) {
+            const auto mask = camera_wall_mask( model, instance );
+            if( mask != model.wall_hidden_sides ) {
+                auto facing = model;
+                facing.wall_hidden_sides = mask;
+                ++result.wall_camera_trimmed_instances;
+                groups[facing].push_back( instance );
+                return;
+            }
+        }
+        if( id ) {
+            destination = group_for( terrain.static_draw_bindings[*id], model );
+        }
+        ( destination ? *destination : groups[model] ).push_back( instance );
+    };
     std::unordered_map<const fp3d_snapshot::cell *, bool> wall_joinable;
     const auto joinable_wall = [&]( const fp3d_snapshot::cell &other ) {
         if( const auto it = wall_joinable.find( &other ); it != wall_joinable.end() ) {
             return it->second;
         }
         bool result = false;
-        if( other.kind == kind::wall && !other.water &&
+        if( other.kind == kind::wall && !other.water && !may_lower_wall( other ) &&
             other.known == fp3d_snapshot::knowledge::visible &&
             !terrain.plain_cells.empty() && terrain.plain_cells[&other - scene.cells.data()] &&
             ( basic_native_lighting || photon_coverage_tile( other ) ) &&
@@ -2730,6 +2906,17 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     };
     terrain_index::static_draw_page *record_static = nullptr;
     bool invalid_static_route = false;
+    const auto terrain_tint = []( bool memory, int level ) {
+        return memory ? ( level < 0 ? .60f : occluded_terrain_tint ) : visible_terrain_tint;
+    };
+    const auto plain_floor_tint = [&]( bool memory, int level, bool missing ) -> std::array<float, 4> {
+        if( missing && !memory ) {
+            return { .32f, .36f, .28f, 1.f };
+        }
+        const float tint = terrain_tint( memory, level );
+        const float value = missing ? tint * .57f : tint;
+        return { value, value, value, 1.f };
+    };
     const auto gather_tile = [&]( const fp3d_snapshot::cell &tile, bool preview,
                                   const terrain_index::chunk *chunk, bool plain_terrain,
                                   bool fully_in_view ) {
@@ -2739,7 +2926,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             return;
         }
         const bool memory = tile.known == fp3d_snapshot::knowledge::remembered;
-        const float tint = memory ? ( rel.z() < 0 ? .60f : occluded_terrain_tint ) : visible_terrain_tint;
+        const float tint = terrain_tint( memory, rel.z() );
         const float storey = rel.z() * fp3d_camera::floor_height + ( preview ? .025f : 0.f );
         if( include_landscape && !fully_in_view && !preview && !tile_in_view( tile.vegetation_height, rel ) ) {
             return;
@@ -2905,24 +3092,19 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                           model.type == shape::open_wall || model.type == shape::furniture;
                 if( static_shape && opaque && instance.tint[3] == 1.f &&
                     model.shore == model_key::shore_geometry::shared ) {
-                    record_static->records.push_back( terrain.static_draw( instance, model, wet_surface ) );
+                    const bool dim = model.iris_overhead_occluded;
+                    model.iris_overhead_occluded = false;
+                    const auto record = terrain.static_draw( instance, model, wet_surface );
+                    if( dim ) {
+                        terrain.dimmed_model( record.dry_model );
+                        model.iris_overhead_occluded = true;
+                    }
+                    record_static->records.push_back( record );
                 } else {
                     invalid_static_route = true;
                 }
             }
-            if( gather_shadow_only ) {
-                camera_hidden_casters[model].push_back( instance );
-            } else {
-                if( allow_wall_directions && model.wall_camera_safe ) {
-                    const auto mask = camera_wall_mask( model, instance );
-                    if( mask != model.wall_hidden_sides ) {
-                        model.wall_hidden_sides = mask;
-                        destination = nullptr;
-                        ++result.wall_camera_trimmed_instances;
-                    }
-                }
-                ( destination ? *destination : groups[model] ).push_back( instance );
-            }
+            submit_terrain( model, instance, destination, std::nullopt );
         };
         const auto add_wall = [&]( model_key wall, const fp3d_snapshot::cell *above,
                                     const std::optional<fp3d_materials::uv_rect> &uv,
@@ -2959,7 +3141,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                     tripoint_rel_ms::east, tripoint_rel_ms::south, tripoint_rel_ms::west
                 };
                 for( size_t i = 0; i < directions.size(); ++i ) {
-                    const auto *other = terrain.cells.get( tile.position + directions[i] );
+                    const auto *other = known_cell( tile.position + directions[i] );
                     if( other && joinable_wall( *other ) ) {
                         wall.wall_hidden_sides |= 1u << i;
                     }
@@ -3025,19 +3207,18 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             if( !cached.uv ) {
                 ++result.missing;
                 if( floor ) {
-                    const float dim = tint * .57f;
-                    fallback = memory ? std::array<float, 4>{ dim, dim, dim, 1.f } :
-                               std::array<float, 4>{ .32f, .36f, .28f, 1.f };
+                    fallback = plain_floor_tint( memory, rel.z(), true );
                 } else if( !memory ) {
                     fallback = std::array<float, 4>{ .58f, .60f, .64f, 1.f };
                 }
             }
             if( floor ) {
-                if( !memory && ( wet_pavement || record_static ) && cached.surface != reflective_surface::none ) {
+                if( ( record_static || ( !memory && wet_pavement ) ) &&
+                    cached.surface != reflective_surface::none ) {
                     const auto *above = known_cell( tile.position + tripoint_rel_ms::above );
                     if( !above || !above->floor_present || above->open_air ) {
                         wet_surface = cached.surface;
-                        if( wet_pavement ) {
+                        if( !memory && wet_pavement ) {
                             support.surface = wet_surface;
                         }
                     }
@@ -3861,11 +4042,16 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                  !iris_shadow_materials;
     // Arbitrary pack vertex programs can move opaque geometry. Only the
     // separately verified Photon program uses this camera-pass proof.
-    if( !occlusion_disabled && cache && cache->early_camera_culling &&
-        ( native_coverage || photon_coverage ) && include_landscape && !overhead &&
-        scene.camera_geometry && !scene.camera_cutaway &&
-        !blueprint && !pickup && !terrain.plain_cells.empty() &&
-        std::isfinite( pose.eye.x ) && std::isfinite( pose.eye.y ) && std::isfinite( pose.eye.height ) ) {
+    // The same conservative depth grid and chunk classifier serve all
+    // cameras. Only the source of the occluding faces differs. A peer uses
+    // its received cells exclusively, never a lookup in the simulation map.
+    const bool can_cover_terrain = !occlusion_disabled && cache && cache->early_camera_culling &&
+                                  ( native_coverage || photon_coverage ) && include_landscape &&
+                                  ( scene.camera_geometry || scene.peer_terrain_serial ) &&
+                                  !blueprint && !pickup && !terrain.plain_cells.empty() &&
+                                  std::isfinite( pose.eye.x ) && std::isfinite( pose.eye.y ) &&
+                                  std::isfinite( pose.eye.height );
+    if( can_cover_terrain && !overhead && !scene.camera_cutaway && !scene.peer_cutaway ) {
         const int eye_level = std::floor( pose.eye.height / fp3d_camera::floor_height );
         const int eye_x = std::floor( pose.eye.x + .5f );
         const int eye_z = std::floor( pose.eye.y + .5f );
@@ -3929,12 +4115,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         }
     }
     const bool photon_overhead_items = photon_coverage && iris_entities && iris_shadow_materials &&
-                                      overhead && !peek_window;
-    if( !occlusion_disabled && ( native_coverage || photon_overhead_items ) && cache &&
-        cache->early_camera_culling && include_landscape && overhead && scene.camera_geometry &&
-        !scene.sprites.empty() && !blueprint && !pickup &&
-        !target_outline && !terrain.plain_cells.empty() && scene.max_z >= scene.origin.z() &&
-        camera->elements[13] < -.15f && std::isfinite( pose.eye.height ) ) {
+                                      overhead && scene.camera_geometry && !peek_window;
+    if( can_cover_terrain && overhead && !peek_window && !target_outline &&
+        scene.max_z >= scene.origin.z() && camera->elements[13] < -.15f ) {
         // Use only the visible top of still-present, opaque native floor
         // slabs. Form contiguous rectangles so tile edges are not gaps in
         // the proof. Cutting or fading a roof immediately removes that proof.
@@ -3965,7 +4148,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                     const auto *tile = terrain.cells.get( p );
                     if( !tile || tile->kind != kind::floor || tile->water || tile->open_structure_above ||
                         tile->known != fp3d_snapshot::knowledge::visible ||
-                        ( photon_overhead_items && !photon_coverage_tile( *tile ) ) ||
+                        ( photon_coverage && !photon_coverage_tile( *tile ) ) ||
                         !terrain.plain_cells[tile - scene.cells.data()] ||
                         fp3d_snapshot::hidden_by_cutaway( scene, *tile ) ||
                         vehicle_roofs.floors.count( p ) ) {
@@ -4033,7 +4216,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             continue;
         }
         const bool all = classification == group::all_candidates;
-        if( !overhead && blockers && bucket.occlusion_bounded && !bucket.duplicate_cells &&
+        if( blockers && bucket.occlusion_bounded && !bucket.duplicate_cells &&
             ( !photon_coverage || bucket.photon_occlusion_bounded ) &&
             ( photon_coverage || !in_shadow_range( x, y, z, bucket.radius ) ) ) {
             const float floor = rel.z() * fp3d_camera::floor_height;
@@ -4056,8 +4239,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         result.material_revision, fp3d_materials::terrain_atlas_slot_count(),
         iris_materials ? iris_materials->identity() : 0,
         iris_water_materials ? iris_water_materials->identity() : 0,
-        scene.origin.z(), has_material_atlas, overhead, scene.camera_geometry, allow_wall_faces,
-        scene.camera_cutaway
+        scene.origin.z(), has_material_atlas, scene.camera_geometry, allow_wall_faces, basic_native_lighting
     } );
     std::unordered_map<std::string_view, bool> static_furniture_terrain;
     const auto gather_static_tile = [&]( size_t i, terrain_index::chunk &chunk,
@@ -4097,11 +4279,9 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         // affected roof/shadow casters on the live path.
         if( entry.status == state::dynamic ||
             ( overhead && scene.camera_cutaway &&
-              ( scene.pointer_room || input.in_cutaway || input.furniture ) &&
+              ( scene.pointer_room || input.touches_cut || input.furniture ) &&
               ( rel.z() > 0 || ( rel.z() == 0 && terrain.cells.get( input.position + tripoint_rel_ms::above ) ) ) ) ||
-            ( overhead && input.wall && scene.pointer_room && rel.z() == 0 &&
-              fp3d_snapshot::cutaway_column( scene, tile ) ) ||
-            ( input.wall && !monster_walls.empty() && monster_walls.count( input.position ) ) ||
+            ( input.wall && live_wall_seam( input.position ) ) ||
             ( pickup && pickup->type == pickup_kind::furniture && pickup->tile == input.position ) ||
             ( !vehicle_roofs.floors.empty() &&
               ( vehicle_roofs.floors.count( input.position ) ||
@@ -4111,38 +4291,20 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             return;
         }
         if( entry.status == state::cached ) {
+            const bool remembered = input.remembered;
+            const bool dim = remembered && overhead && scene.camera_geometry && rel.z() >= 0;
+            const bool wet = wet_pavement && !remembered;
             for( size_t j = entry.first; j < entry.first + entry.count; ++j ) {
                 const auto &draw = page->records[j];
-                auto *group = [&]() {
-                    const auto id = wet_pavement ? draw.wet_model : draw.dry_model;
-                    const auto &model = *terrain.static_draw_models[id];
-                    if( gather_shadow_only ) {
-                        if( hidden_model_bindings.size() <= id ) {
-                            hidden_model_bindings.resize( terrain.static_draw_models.size(), nullptr );
-                        }
-                        auto *&binding = hidden_model_bindings[id];
-                        if( !binding ) {
-                            binding = &camera_hidden_casters[model];
-                        }
-                        return binding;
-                    }
-                    if( allow_wall_directions && model.wall_camera_safe ) {
-                        auto facing_instance = draw.instance;
-                        facing_instance.offset[0] += static_shift.x();
-                        facing_instance.offset[2] += static_shift.y();
-                        const auto mask = camera_wall_mask( model, facing_instance );
-                        if( mask != model.wall_hidden_sides ) {
-                            auto facing = model;
-                            facing.wall_hidden_sides = mask;
-                            ++result.wall_camera_trimmed_instances;
-                            return &groups[facing];
-                        }
-                    }
-                    return group_for( terrain.static_draw_bindings[id], model );
-                }();
-                auto &instance = group->emplace_back( draw.instance );
+                const auto id = dim ? terrain.dimmed_model( draw.dry_model ) :
+                                wet ? draw.wet_model : draw.dry_model;
+                auto instance = draw.instance;
+                if( plain && !input.wall ) {
+                    instance.tint = plain_floor_tint( remembered, rel.z(), entry.missing != 0 );
+                }
                 instance.offset[0] += static_shift.x();
                 instance.offset[2] += static_shift.y();
+                submit_terrain( *terrain.static_draw_models[id], instance, nullptr, id );
             }
             result.floor_count += entry.floors;
             result.wall_count += entry.walls;
@@ -4588,12 +4750,11 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     const std::size_t reserved_instances = retain_pages ? cache->resident_pages.capacity() : 0;
     const std::size_t resident_limit = resident_instance_buffer_limit / sizeof( fp3d_gpu::mesh_instance ) -
                                        reserved_instances;
-    size_t split_pages = 0;
-    for( const auto &[model, group] : groups ) {
-        if( group.empty() ) {
-            continue;
-        }
+    // Both visible and shadow-only draws reference the same physical mesh.
+    // Shader routing and camera state belong to the batch, not the GPU key.
+    const auto prepare_mesh = [&]( const model_key &model, const instance_group &group ) {
         auto geometry_model = model;
+        geometry_model.wall_camera_safe = false;
         geometry_model.open_structure = false;
         geometry_model.iris_terrain_material.reset();
         geometry_model.iris_terrain_solid = false;
@@ -4612,7 +4773,6 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             generated = true;
             emit_model( geometry_model, mesh );
         };
-        const bool fade = model.open_structure && open_structure_opacity < 1.f;
         // Static structure meshes remain resident across both passes.
         // Intrinsically transparent effects retain their dynamic geometry.
         const bool retain = cache && cache->retain_models_on_gpu && !model.blueprint &&
@@ -4652,9 +4812,27 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                 ++result.model_cache_hits;
             }
         }
+        return draw;
+    };
+    const auto append_instances = [&]( const batch &draw, const instance_group &group ) {
+        if( draw.resident ) {
+            std::transform( group.begin(), group.end(), std::back_inserter( result.resident_instances ),
+                            encode_resident );
+        } else {
+            result.instances.insert( result.instances.end(), group.begin(), group.end() );
+        }
+    };
+    size_t split_pages = 0;
+    for( const auto &[model, group] : groups ) {
+        if( group.empty() ) {
+            continue;
+        }
+        batch draw = prepare_mesh( model, group );
         if( !draw.index_count ) {
             continue;
         }
+        auto &instance_stream = draw.resident ? result.resident_instances : result.instances;
+        const bool fade = model.open_structure && open_structure_opacity < 1.f;
         draw.iris_glass_material = model.iris_glass_material;
         using C = fp3d_iris::material_class;
         if( model.blueprint ) {
@@ -4833,14 +5011,38 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         }
         emit_batch( draw );
         if( !draw.paged_instances ) {
-            if( draw.resident ) {
-                std::transform( group.begin(), group.end(), std::back_inserter( instance_stream ),
-                                encode_resident );
-            } else {
-                instance_stream.insert( instance_stream.end(), group.begin(), group.end() );
-            }
+            append_instances( draw, group );
         }
     }
+    // Keep camera-hidden geometry in the original material's shadow pass.
+    // Cut roofs use the dedicated solid occluder. Append both before taking
+    // the resident snapshot so they receive the same page prefix exactly once.
+    const auto append_casters = [&]( const terrain_index::instance_group_map &casters, bool cut ) {
+        for( const auto &[model, instances] : casters ) {
+            if( instances.empty() ) {
+                continue;
+            }
+            batch draw = prepare_mesh( model, instances );
+            if( !draw.index_count ) {
+                continue;
+            }
+            draw.shadow_caster = iris_caster::terrain;
+            draw.iris_terrain_solid = cut || model.iris_terrain_solid;
+            if( !cut ) {
+                draw.iris_terrain_material = model.iris_terrain_material;
+                draw.shore = model.shore;
+                draw.distant_foliage = model.iris_landscape_exterior && model.type == shape::plant;
+                draw.horizons = model.horizons;
+            }
+            if( draw.resident ) {
+                result.resident_instance_count += instances.size();
+            }
+            result.shadow_only_batches.push_back( draw );
+            append_instances( draw, instances );
+        }
+    };
+    append_casters( camera_hidden_casters, false );
+    append_casters( cutaway_occluders, true );
     if( has_resident ) {
         result.resident_geometry = cache->resident_models.geometry();
         if( retain_pages && !cache->resident_pages.data().empty() ) {
@@ -4865,33 +5067,6 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                 add_prefix( part.draw );
             }
         }
-    }
-    // Use the pack's original material and geometry in its shadow passes.
-    // Their light view can see camera-hidden land even without a native map.
-    for( const auto &[model, instances] : camera_hidden_casters ) {
-        batch draw{ static_cast<Uint32>( result.geometry.indices.size() ), 0,
-                    static_cast<Uint32>( result.instances.size() ), static_cast<Uint32>( instances.size() ) };
-        emit_model( model, result.geometry );
-        draw.index_count = static_cast<Uint32>( result.geometry.indices.size() ) - draw.first_index;
-        draw.shadow_caster = iris_caster::terrain;
-        draw.iris_terrain_material = model.iris_terrain_material;
-        draw.iris_terrain_solid = model.iris_terrain_solid;
-        draw.shore = model.shore;
-        // Crossing the camera frustum must not change native sun caster eligibility.
-        draw.distant_foliage = model.iris_landscape_exterior && model.type == shape::plant;
-        draw.horizons = model.horizons;
-        result.shadow_only_batches.push_back( draw );
-        result.instances.insert( result.instances.end(), instances.begin(), instances.end() );
-    }
-    for( const auto &[model, occluders] : cutaway_occluders ) {
-        batch draw{ static_cast<Uint32>( result.geometry.indices.size() ), 0,
-                    static_cast<Uint32>( result.instances.size() ), static_cast<Uint32>( occluders.size() ) };
-        emit_model( model, result.geometry );
-        draw.index_count = static_cast<Uint32>( result.geometry.indices.size() ) - draw.first_index;
-        draw.shadow_caster = iris_caster::terrain;
-        draw.iris_terrain_solid = true;
-        result.shadow_only_batches.push_back( draw );
-        result.instances.insert( result.instances.end(), occluders.begin(), occluders.end() );
     }
     timing.stage( "gpu_prepare_dynamic_geometry" );
     std::unordered_set<tripoint_abs_ms> fading_vehicles;
@@ -5245,14 +5420,15 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             return;
         }
         const auto rel = image.position - scene.origin;
-        const float base = rel.z() * fp3d_camera::floor_height + image.elevation;
+        const auto wave = fp3d_item_float::sample( image, now );
+        const float base = rel.z() * fp3d_camera::floor_height + image.elevation + wave.lift;
         const bool vrm_avatar = image.is_avatar && replace_avatar;
         const auto walk = sprite_walk && image.kind == sprite_kind::character && !vrm_avatar ?
                           sprite_walk->update( image.walk_actor, image.position, walk_time, image.walk_eligible ) :
                           fp3d_sprite_walk::pose{};
         const auto motion = image.realtime_offset.value_or( std::array<float, 2>{ walk.x, walk.y } );
-        const float visual_x = rel.x() + ( image.is_avatar ? avatar_offset.x : motion[0] );
-        const float visual_y = rel.y() + ( image.is_avatar ? avatar_offset.y : motion[1] );
+        const float visual_x = rel.x() + ( image.is_avatar ? avatar_offset.x : motion[0] ) + wave.x;
+        const float visual_y = rel.y() + ( image.is_avatar ? avatar_offset.y : motion[1] ) + wave.y;
         // The VRM renderer adds its placement offset separately; keep its base native.
         if( vrm_avatar ) {
             result.vrm_player_position = fp3d_vrm::vec3{ static_cast<float>( rel.x() ),
@@ -7773,8 +7949,9 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
     const bool model = fp3d_shaderpacks::is_iris_model_program( name );
     const auto frame_alpha = frame.extract( "alphaTestRef" );
     const bool uses_alpha_test = model && fragment.uniforms.count( "alphaTestRef" );
+    const bool uses_vehicle = model && fragment.uniforms.count( "cata_iris_vehicle" );
     const bool uses_wind = vertex.uniforms.count( "cata_iris_plant_exposure" );
-    using uniform_key = std::tuple<bool, int, iris_caster, int, std::optional<float>, bool, float, Uint32>;
+    using uniform_key = std::tuple<bool, int, iris_caster, int, std::optional<float>, bool, float, Uint32, bool>;
     std::optional<uniform_key> previous;
     const auto accepts = [&]( size_t index ) {
         const auto &draw = world.batches[index];
@@ -7797,17 +7974,21 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
         gpu_draw.indirect_index = static_cast<Uint32>( index );
         const int material = model ? draw.iris_model_id.value_or( -1 ) : *draw.iris_terrain_material;
         std::optional<float> alpha;
-        if( uses_alpha_test && !draw.resident && !world.iris_vehicle_instances.empty() ) {
+        bool vehicle_surface = false;
+        if( ( uses_alpha_test || uses_vehicle ) && !draw.resident && !world.iris_vehicle_instances.empty() ) {
             const auto vehicle = world.iris_vehicle_instances.find( draw.first_instance );
             if( vehicle != world.iris_vehicle_instances.end() ) {
-                alpha = vehicle->second.alpha_cutoff;
+                vehicle_surface = uses_vehicle;
+                if( uses_alpha_test ) {
+                    alpha = vehicle->second.alpha_cutoff;
+                }
             }
         }
         const bool plant_exposed = uses_wind && draw.iris_plant_exposed;
         const Uint32 surface_mode = iris_surface_draw_mode( draw );
         const uniform_key key{ draw.resident, material, model ? draw.shadow_caster : iris_caster::unclassified,
                                model ? draw.iris_item_id : -1, alpha, plant_exposed, draw.iris_plant_height,
-                               surface_mode };
+                               surface_mode, vehicle_surface };
         if( key == previous ) {
             stage.draws.push_back( gpu_draw );
             stage.draw_vertex_constants.repeat_last();
@@ -7824,6 +8005,11 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
             frame["cata_iris_plant_height"] = std::vector<float>{ draw.iris_plant_height };
         }
         if( model ) {
+            // Vehicle paint and unrelated models can share the same material
+            // number. Their fragment constants must not be coalesced.
+            if( uses_vehicle ) {
+                frame["cata_iris_vehicle"] = std::vector<std::int32_t>{ vehicle_surface ? 1 : 0 };
+            }
             if( name == "gbuffers_basic" ) {
                 frame["renderStage"] = std::vector<std::int32_t>{ 0 };
             }

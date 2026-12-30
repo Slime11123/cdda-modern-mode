@@ -820,7 +820,7 @@ void map::generate( const tripoint_abs_omt &p, const time_point &when, bool save
                 generated[grid_pos] = MAPBUFFER.submap_exists( p_sm_base.xy() + pos );
 
                 if( !generated.at( grid_pos ) || !save_results ) {
-                    setsubmap( grid_pos, new submap() );
+                    setsubmap( grid_pos, MAPBUFFER.fresh_submap().release() );
 
                     // Generate uniform submaps immediately and cheaply.
                     // This causes them to be available for "proper" overlays even if on a lower Z level.
@@ -864,7 +864,7 @@ void map::generate( const tripoint_abs_omt &p, const time_point &when, bool save
                     !getsubmap( grid_pos )->is_uniform() &&
                     !terrain_type->has_uniform_terrain() ) {
                     saved_overlay[gridx + gridy * 2] = getsubmap( grid_pos );
-                    setsubmap( grid_pos, new submap() );
+                    setsubmap( grid_pos, MAPBUFFER.fresh_submap().release() );
                 }
             }
         }

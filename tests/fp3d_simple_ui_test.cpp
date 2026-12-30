@@ -1601,6 +1601,52 @@ TEST_CASE( "workbench_draws_car_tiles_and_routes_mouse_to_mount", "[.][garage_ui
         ImGui::Render();
     }
     CHECK( ImGui::GetDrawData()->TotalVtxCount > 0 );
+
+    // The tank is still there when fuel spills between inspection and reply.
+    peer.menu.reset();
+    peer.target.reset();
+    peer.players.emplace_back();
+    REQUIRE( peer.terrain.apply(
+                 R"({"base":0,"version":2,"z":0,"cells":[[1,1,"t_pavement","","",0,0,["vp_tank_small",99],0,false]]})", true ) );
+    const auto inspect = [&]() {
+        peer.job_menu_target.emplace();
+        peer.job_menu_target->x = peer.job_menu_target->y = 1;
+        peer.job_menu_target->revision = peer.terrain.version;
+        peer.job_menu_request = 11;
+        peer.inventory_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 2 );
+    };
+    const std::string response =
+        R"(garage:{"request":11,"offer":11,"rows":[],"car":"ATV","mx":1,"my":0,)"
+        R"("components":[[9,1,0,"tank_small","",49,false,false,0,0]],"summary":"Leak",)"
+        R"("part_status":[["Tank","Gasoline 8 L",true]],"work_details":[],"search":"","section":"","targets":[]})";
+    inspect();
+    REQUIRE( peer.terrain.apply(
+                 R"({"base":2,"version":3,"z":0,"cells":[[1,1,"t_pavement","","gasoline",0,0,["vp_tank_small",99],0,false]]})", false ) );
+    CHECK_FALSE( peer.terrain.current_target( { 1, 1 }, 2 ) );
+    CHECK( peer.terrain.same_vehicle( { 1, 1 }, 2 ) );
+    peer.receive_job_menu( response );
+    REQUIRE( peer.menu );
+    REQUIRE( peer.target );
+    REQUIRE( peer.terrain.apply(
+                 R"({"base":3,"version":4,"z":0,"cells":[[1,1,"t_pavement","","gasoline",23,0,["vp_tank_small",99],0,false]]})", false ) );
+    ImGui_ImplSDLRenderer3_NewFrame();
+    ImGui::NewFrame();
+    peer.menu->draw();
+    peer.service_menu( "" );
+    ImGui::Render();
+    REQUIRE( peer.menu );
+    CHECK( ImGui::GetDrawData()->TotalVtxCount > 0 );
+    inspect();
+    // An identical-looking replacement really must invalidate both the
+    // open menu and the late reply, without unread JSON diagnostics.
+    REQUIRE( peer.terrain.apply(
+                 R"({"base":4,"version":5,"z":0,"cells":[[1,1,"t_pavement","","gasoline",23,0,["vp_tank_small",100],0,false]]})", false ) );
+    CHECK_FALSE( peer.terrain.same_vehicle( { 1, 1 }, 4 ) );
+    peer.service_menu( "" );
+    CHECK_FALSE( peer.menu );
+    peer.receive_job_menu( response );
+    CHECK_FALSE( peer.menu );
+    CHECK_FALSE( peer.target );
 }
 
 // Needs the full graphics distribution. Render the actual wheel without a window.

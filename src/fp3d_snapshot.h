@@ -255,6 +255,7 @@ struct sprite {
     int fall_frame = -1;
     int attack_frame = -1;
     realtime::evolution::transition evolution{};
+    bool floating_item = false;
 };
 
 // Copied from native *active* emitters while capturing the visible world.
@@ -338,9 +339,15 @@ struct scene_snapshot {
     // Consumers that skipped a publication must use the full comparison.
     unsigned visibility_base = 0;
     std::vector<std::size_t> visibility_changes;
+    // One-step absolute changes across a moving window. Physical changes
+    // include departing cells. Mask-only entries index the NEW allocation.
+    unsigned terrain_delta_base = 0;
+    std::vector<tripoint_abs_ms> terrain_changes;
+    std::vector<std::size_t> terrain_mask_changes;
     overhead_columns overhead_mask;
     // Terrain-owned prefix only. Vehicles, riders and actors are live.
-    std::uint64_t peer_overhead_serial = 0;
+    std::uint64_t peer_terrain_serial = 0;
+    bool peer_cutaway = false;
     std::size_t peer_ground_sprites = 0;
     season_type season = SPRING;
     fp3d_sky::state sky;

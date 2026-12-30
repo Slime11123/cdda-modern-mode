@@ -590,6 +590,7 @@ uniform_values native_frame_uniform_values( const frame_inputs &frame )
         { "entityId", std::vector<std::int32_t>{ -1 } },
         { "blockEntityId", std::vector<std::int32_t>{ -1 } },
         { "cata_iris_avatar", std::vector<std::int32_t>{ 0 } },
+        { "cata_iris_vehicle", std::vector<std::int32_t>{ 0 } },
         { "cata_iris_toon", std::vector<float>( 4 ) },
         { "cata_iris_toon_shade", std::vector<float>( 4 ) },
         { "cata_iris_toon_rim", std::vector<float>( 4 ) },

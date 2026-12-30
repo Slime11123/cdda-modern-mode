@@ -8,6 +8,7 @@
 #include "fp3d_materials.h"
 #include "fp3d_player_hit.h"
 #include "fp3d_pixel_effects.h"
+#include "fp3d_item_float.h"
 #include "fp3d_creature_motion.h"
 #include "fp3d_evolution.h"
 #include "fp3d_debris.h"
@@ -5204,10 +5205,22 @@ bool cata_tiles::draw_field_or_item( const tripoint_bub_ms &p, const lit_level l
                 const lit_level lit = it_overridden ? lit_level::LIT : ll;
                 const bool nv = it_overridden ? false : nv_goggles_activated;
 
+                point drift = point::zero;
+#if defined(ENABLE_FP3D)
+                if( !it_overridden && !here.has_furn( p ) && !get_player_character().is_underwater() &&
+                    tile.get_ter_t().has_flag( ter_furn_flag::TFLAG_SWIMMABLE ) &&
+                    !tile.get_ter_t().has_flag( ter_furn_flag::TFLAG_WATER_CUBE ) &&
+                    !here.veh_at( p ) && get_option<bool>( "FP3D_2D_WATER" ) ) {
+                    const auto wave = fp3d_item_float::overhead( here.get_abs( p ), fp3d_item_float::clock_ms() );
+                    const int width = tileset_ptr->get_tile_width();
+                    drift = point( std::lround( wave.x * width ), std::lround( wave.y * width ) );
+                }
+#endif
                 ret_draw_items = draw_from_id_string( disp_id, TILE_CATEGORY::ITEM, it_category, p, 0,
-                                                      0, lit, nv, height_3d, 0, variant );
+                                                      0, lit, nv, height_3d, 0, variant, drift );
                 if( ret_draw_items && hilite ) {
-                    draw_item_highlight( p, height_3d );
+                    draw_from_id_string( ITEM_HIGHLIGHT, TILE_CATEGORY::NONE, empty_string, p, 0, 0,
+                                         lit_level::LIT, false, height_3d, 0, empty_string, drift );
                 }
             }
         }

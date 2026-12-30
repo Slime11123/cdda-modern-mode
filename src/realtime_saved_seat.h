@@ -11,6 +11,8 @@ class map;
 
 namespace realtime
 {
+// Resolve a second mount hidden by the single-part map cache.
+int overlapping_saddle( const vehicle &veh, int index );
 bool can_reach_passenger_seat( map &here, const avatar &you, vehicle &veh, int index );
 bool board_realtime_passenger( map &here, avatar &you, vehicle &veh, const tripoint_bub_ms &selected );
 

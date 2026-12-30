@@ -73,6 +73,7 @@
 #include "fp3d_iris_pack.h"
 #include "fp3d_shaderpacks.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_item_float.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_placement.h"
 #if defined(_WIN32)
@@ -3137,7 +3138,7 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
     const auto actors = std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ?
                         view.creature_tick : 0;
     if( !latest_scene || last_tick != view.tick || terrain_revision != view.terrain.version ||
-        ( cut && latest_scene->peer_overhead_serial != view.terrain.received_map_serial ) ||
+        latest_scene->peer_terrain_serial != view.terrain.received_map_serial ||
         actor_revision != actors || cut != visual_overhead() || latest_scene->origin.z() != self.z ) {
         actor_revision = actors;
         cut = visual_overhead();
@@ -3273,9 +3274,10 @@ static std::optional<fp3d_targeting::edge_outline> pointer_sprite_outline(
     }
     const auto p = sprite->position - scene.origin;
     const auto motion = sprite->realtime_offset.value_or( std::array<float, 2>{} );
-    const std::array<float, 3> base{ p.x() + motion[0],
-                                    p.z() * fp3d_camera::floor_height + sprite->elevation,
-                                    p.y() + motion[1] };
+    const auto wave = fp3d_item_float::sample( *sprite, fp3d_item_float::clock_ms() );
+    const std::array<float, 3> base{ p.x() + motion[0] + wave.x,
+                                    p.z() * fp3d_camera::floor_height + sprite->elevation + wave.lift,
+                                    p.y() + motion[1] + wave.y };
     const fp3d_camera::frustum camera( pose.yaw, pose.pitch, aspect );
     const std::array<float, 3> right{ camera.right_x(), 0.f, camera.right_z() };
     const std::array<float, 3> up{ camera.up_x(), camera.up_y(), camera.up_z() };

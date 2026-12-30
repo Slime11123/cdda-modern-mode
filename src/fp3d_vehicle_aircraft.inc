@@ -203,8 +203,8 @@ struct airframe {
             crown = floor + .40f;
         } else if( a.boom || b.boom ) {
             width = std::max( .46f, width * .76f );
-            floor = .39f;
-            chine = .53f;
+            // The last passenger row may contain a cargo well. Begin
+            // the upsweep behind it, leaving the entire deck level.
             sill = .81f;
             eave = 1.22f;
             crown = 1.34f;
@@ -241,6 +241,25 @@ struct airframe {
 };
 
 
+point3 door_point( point3 p, const part_view *door, const section &front, int side )
+{
+    if( door && door->open ) {
+        const float t = door->visual_open_fraction >= 0.f ? door->visual_open_fraction : 1.f;
+        const float sign = side ? 1.f : -1.f;
+        if( door->id == "door_sliding" ) {
+            p.x -= .86f * t;
+            p.z += .12f * t * sign;
+        } else {
+            const auto &h = front[2][side];
+            const float angle = sign * 1.34f * t;
+            const float dx = p.x - h.x, dz = p.z - h.z;
+            p.x = h.x + dx * std::cos( angle ) + dz * std::sin( angle );
+            p.z = h.z - dx * std::sin( angle ) + dz * std::cos( angle );
+        }
+    }
+    return p;
+}
+
 // Both passes use the same moving door, windshield and roof edges. The
 // transparent pass only consumes panes, so it needs no independent fit.
 template<bool glass_only, typename Quad, typename Beam, typename Pane, typename Roof>
@@ -248,6 +267,7 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
                  const Roof &mask )
 {
     const auto &paint = body.paint;
+    const auto finish = cabin::current_finish();
     const color3 trim{ .089f, .115f, .136f };
     const color3 lower = shade_paint( paint, .69f );
     const auto panel = [&]( glass_quad face, const color3 &color, const part_view *glass,
@@ -289,6 +309,23 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
         const bool tail_skin = r.boom && edge.body && !edge.body_broken;
         if constexpr( !glass_only ) {
             quad( a[0][0], b[0][0], b[0][1], a[0][1], lower );
+            // The installed aft boards form a bulkhead where the tail
+            // narrows. Leave missing, destroyed and open mounts clear.
+            const auto aft = body.rows.find( x - 1 );
+            if( !r.boom && !r.rear_doors && aft != body.rows.end() && aft->second.boom ) {
+                for( int z = r.lo; z <= r.hi; ++z ) {
+                    const auto &wall = body.cell( x, z );
+                    if( !wall.body || wall.body_broken || wall.door || wall.window ) {
+                        continue;
+                    }
+                    const float l = ( z - r.lo ) / count;
+                    const float h = ( z + 1 - r.lo ) / count;
+                    for( int k = 1; k < 4; ++k ) {
+                        quad( at( a, k, l ), at( a, k + 1, l ), at( a, k + 1, h ), at( a, k, h ),
+                              k == 2 ? finish.lining : lower );
+                    }
+                }
+            }
             // Raised tail beams have no passenger floor.
             if( !r.boom && !r.nose ) {
                 quad( a[1][0], a[1][1], b[1][1], b[1][0], shade_paint( lower, .72f ) );
@@ -302,21 +339,7 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
             const auto coating = worn_coating( paint, skin );
             const bool present = r.ramp || ( c.body && !c.body_broken ) || c.window || ( c.door && !c.door_broken );
             const auto move = [&]( point3 p ) {
-                if( door && door->open ) {
-                    const float t = door->visual_open_fraction >= 0.f ? door->visual_open_fraction : 1.f;
-                    const float sign = side ? 1.f : -1.f;
-                    if( door->id == "door_sliding" ) {
-                        p.x -= .86f * t;
-                        p.z += .12f * t * sign;
-                    } else {
-                        const auto &h = b[2][side];
-                        const float angle = sign * 1.34f * t;
-                        const float dx = p.x - h.x, dz = p.z - h.z;
-                        p.x = h.x + dx * std::cos( angle ) + dz * std::sin( angle );
-                        p.z = h.z - dx * std::sin( angle ) + dz * std::cos( angle );
-                    }
-                }
-                return p;
+                return door_point( p, door, b, side );
             };
             for( int k = 0; k < 4; ++k ) {
                 const bool leaf = door && ( k == 1 || k == 2 );
@@ -359,6 +382,28 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
                         continue;
                     }
                 }
+                if constexpr( !glass_only ) {
+                    if( k == 2 && !glass && !r.boom && !r.nose && !r.windshield && !r.deck &&
+                        ( door || ( c.body && !c.body_broken && !c.halfboard ) ) ) {
+                        // Inner padded insert and a recessed pull move with
+                        // the leaf. Offset in leaf space, before rotation.
+                        const auto inset = [&]( float u, float t, float d ) {
+                            auto p = mix( mix( a[2][side], a[3][side], t ),
+                                          mix( b[2][side], b[3][side], t ), u );
+                            p.z += side ? -d : d;
+                            return move( p );
+                        };
+                        quad( inset( .06f, .06f, .033f ), inset( .94f, .06f, .033f ),
+                              inset( .94f, .94f, .033f ), inset( .06f, .94f, .033f ), finish.lining );
+                        for( float u : { .09f, .91f } ) {
+                            beam( inset( u, .07f, .044f ), inset( u, .94f, .044f ), .034f, trim );
+                        }
+                        if( door ) {
+                            beam( inset( .23f, .29f, .067f ), inset( .53f, .29f, .067f ), .044f, finish.metal );
+                            beam( inset( .23f, .29f, .067f ), inset( .30f, .29f, .067f ), .048f, finish.accent );
+                        }
+                    }
+                }
                 panel( face, k == 0 ? lower : coating, glass, leaf );
             }
         }
@@ -368,13 +413,25 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
         if constexpr( !glass_only ) {
             mask( !r.windshield && !r.boom && !r.nose );
         }
+        // The sloped crown is narrower than the native mount grid.
+        // Give flanking halfboards only the corner returns so the outer
+        // pilots can also see directly ahead. Share seams in both passes.
+        const bool corners = r.windshield && count >= 4 && edge.halfboard &&
+                             body.cell( x, r.hi ).halfboard;
+        const auto roof_edge = [&]( int edge_z ) {
+            const float index = edge_z - r.lo;
+            if( !corners || index == 0.f || index == count ) {
+                return index / count;
+            }
+            return .045f + .91f * ( index - 1.f ) / ( count - 2.f );
+        };
         for( int z = r.lo; z <= r.hi; ++z ) {
             const auto &c = body.cell( x, z );
             if( r.windshield && c.door_open ) {
                 continue;
             }
             const auto *glass = r.windshield ? c.window_art : nullptr;
-            const float l = ( z - r.lo ) / count;
+            const float l = roof_edge( z );
             // One clear pane per uninterrupted run, including the opaque
             // surround. No intermediate braces across the pilot's view.
             if( glass && !glass->broken ) {
@@ -386,7 +443,7 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
                     ++z;
                 }
             }
-            const float h = ( z + 1 - r.lo ) / count;
+            const float h = roof_edge( z + 1 );
             // The inner roof overhangs the side windows. Interior holes
             // still depend on that exact roof mount.
             const bool eave = ( z == r.lo || z == r.hi ) && !c.roof &&
@@ -398,6 +455,15 @@ void emit_shell( const airframe &body, const Quad &quad, const Beam &beam, const
                                       c.body && !c.body_broken ) ) ) {
                 panel( { at( a, 4, l ), at( a, 4, h ), at( b, 4, h ), at( b, 4, l ) },
                        worn_coating( paint, c.roof_art ), glass );
+                if constexpr( !glass_only ) {
+                    if( c.roof && !r.windshield && !r.nose && !r.boom && !r.deck ) {
+                        auto left = mix( at( a, 4, l ), at( b, 4, l ), .10f );
+                        auto right = mix( at( a, 4, h ), at( b, 4, h ), .10f );
+                        left.y -= .032f;
+                        right.y -= .032f;
+                        beam( left, right, .044f, finish.lining );
+                    }
+                }
             }
         }
         if constexpr( !glass_only ) {

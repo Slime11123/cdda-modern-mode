@@ -144,6 +144,7 @@
 
 #include "fp3d_hit_layout.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_map_zoom.h"
 #include "fp3d_vehicle_status.h"
 #include "fp3d_player_hit.h"
 #include "fp3d_hit_marker.h"
@@ -13967,6 +13968,26 @@ TEST_CASE( "multiplayer_map_uses_personal_exploration_and_markers", "[direct_lob
         REQUIRE( current.read_atlas( server.handle( guest, here, current.atlas_request(), known ) ) );
         CHECK( current.atlas.count( p ) == 1 );
     }
+    SECTION( "free dragging fetches distant known terrain while keeping the host map private" ) {
+        first.map_center = p;
+        auto &camera = first.map_camera;
+        camera.enabled = true;
+        camera.tile = 24;
+        const auto far = p + tripoint_rel_omt( 80, 0, 0 );
+        const std::set<tripoint_abs_omt> revealed{ p, far };
+        for( int i = 0; i < 8; ++i ) {
+            REQUIRE( fp3d_map::move_view( camera, *first.map_center, first.map_radius,
+                                          { 480, 320 }, { -240, 0 }, {}, 0 ) );
+        }
+        CHECK( first.map_center == far );
+        CHECK( first.map_radius == 16 );
+        server.next_atlas = {};
+        const auto data = server.handle( guest, here, first.atlas_request(), revealed );
+        REQUIRE( first.read_atlas( data ) );
+        CHECK( first.atlas.count( far ) == 1 );
+        CHECK_FALSE( first.atlas.count( far + tripoint_rel_omt( 1, 0, 0 ) ) );
+        CHECK( guest.pos_abs_omt() == p );
+    }
     SECTION( "large maps page only the current window, including its far corner" ) {
         const auto base = project_to<coords::omt>( project_to<coords::om>( p.xy() ) );
         const tripoint_abs_omt center( base.x() + 64, base.y() + 64, p.z() );
@@ -19275,6 +19296,105 @@ TEST_CASE( "guest_stair_buttons_follow_host_surface_updates", "[stairs][mp_regio
     update( "t_stairs_up", true, false );
     update( "t_ladder_up_down", true, true );
     update( "t_floor", false, false );
+}
+
+TEST_CASE( "guest_climbs_back_only_from_the_current_unpaired_basement_landing",
+           "[direct_lobby][mp_region][stairs][climb_back]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    auto &primary = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms top( 65, 65, 0 );
+    const auto bottom = top + tripoint_rel_ms::below;
+    const auto exit = bottom + tripoint_rel_ms::east;
+    for( const auto &p : primary.points_in_radius( bottom, 1, 0 ) ) {
+        primary.ter_set( p, ter_id( p == bottom || p == exit ? "t_metal_floor" : "t_wall" ) );
+    }
+    primary.ter_set( top, ter_id( "t_stairs_down" ) );
+    host.setpos( primary, tripoint_bub_ms( 60, 60, 0 ) );
+    const auto host_pos = host.pos_abs();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81288 ) );
+    guest.setpos( primary, bottom );
+    guest.recalc_sight_limits();
+    guest.set_stamina( guest.get_stamina_max() );
+    guest.dex_cur = guest.str_cur = 100;
+    native_player_simulation sim( *g, primary, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const auto pos = guest.pos_abs();
+    const auto key = std::make_pair( pos.x(), pos.y() );
+    peer_map server;
+    peer_map client;
+    server.z = pos.z();
+    int direction = 0;
+    {
+        auto &area = sim.guest_map( remote );
+        const swap_map context( area );
+        const auto update = [&]( bool available ) {
+            visible_map next;
+            auto &cell = next[key];
+            cell.first = "t_metal_floor";
+            cell.capture_surface( area, area.get_bub( pos ), guest );
+            CHECK( cell.climb_back == available );
+            std::ostringstream data;
+            JsonOut out( data );
+            out.start_object();
+            out.member( "base", server.version );
+            out.member( "version", server.version + 1 );
+            out.member( "z", pos.z() );
+            server.write_cells( out, next, !server.version );
+            out.end_object();
+            REQUIRE( client.apply( data.str(), !server.version ) );
+            CHECK( client.cells.at( key ).offers_stairs( 1 ) == available );
+            CHECK_FALSE( client.cells.at( key ).offers_stairs( -1 ) );
+            server.cells = std::move( next );
+            ++server.version;
+        };
+        update( true );
+        primary.ter_set( top, ter_id( "t_floor" ) );
+        update( false );
+        primary.ter_set( top, ter_id( "t_stairs_down" ) );
+        update( true );
+        std::ostringstream request;
+        JsonOut out( request );
+        out.start_object();
+        out.member( "x", pos.x() );
+        out.member( "y", pos.y() );
+        out.member( "token", 0 );
+        out.member( "sequence", 1 );
+        out.member( "version", server.version );
+        out.member( "stairs", 1 );
+        out.end_object();
+        std::optional<tripoint_abs_ms> walk;
+        REQUIRE( server.interact( guest, request.str(), &direction, &walk, &sim ) );
+        CHECK_FALSE( walk );
+        REQUIRE( direction == 1 );
+    }
+    primary.ter_set( top, ter_id( "t_floor" ) );
+    CHECK_FALSE( sim.guest_stairs( remote, direction ) );
+    CHECK( guest.pos_abs() == pos );
+    primary.ter_set( top, ter_id( "t_stairs_down" ) );
+    host.setpos( primary, top );
+    while( guest_notice( guest ) ) {
+        consume_guest_notice( guest );
+    }
+    CHECK_FALSE( sim.guest_stairs( remote, direction ) );
+    CHECK( guest.pos_abs() == pos );
+    CHECK( guest_notice( guest ) );
+    CHECK_FALSE( guest_notice( host ) );
+    host.setpos( primary, primary.get_bub( host_pos ) );
+    REQUIRE( sim.guest_stairs( remote, direction ) );
+    CHECK( guest.pos_abs() == primary.get_abs( top ) );
+    CHECK( host.pos_abs() == host_pos );
+    CHECK_FALSE( sim.guest_stairs( remote, direction ) );
 }
 
 TEST_CASE( "guest_uses_offset_subway_stairs_independently_of_host", "[direct_lobby][mp_region][stairs]" )

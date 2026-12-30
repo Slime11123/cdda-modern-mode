@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <limits>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 
@@ -193,18 +195,30 @@ std::vector<fp3d_iris::block_light_source> peer_sky_exposure(
     return exposed;
 }
 
-static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const peer_map &terrain,
-                                  bool overhead )
-{
-    using namespace fp3d_snapshot;
-    std::unordered_map<std::string, cell> definitions;
-    scene.cells.reserve( terrain.cells.size() + terrain.storeys.size() );
-    const auto artwork = [&]( const std::string &id ) -> const cell & {
-        auto [it, fresh] = definitions.try_emplace( id );
-        if( fresh ) {
+struct peer_terrain_art {
+    struct definition {
+        fp3d_snapshot::cell base;
+        int emission = 0;
+    };
+    std::unordered_map<std::string, definition> definitions;
+
+    const definition &get( const std::string &id ) {
+        using namespace fp3d_snapshot;
+        const auto it = definitions.find( id );
+        if( it != definitions.end() ) {
+            return it->second;
+        }
+        // Only static terrain definitions can survive a delta. The caller
+        // copies the result before the next lookup, including at capacity.
+        if( definitions.size() >= 2048 ) {
+            definitions.clear();
+        }
+        definition entry;
+        {
             const ter_str_id terrain_id( id );
             if( terrain_id.is_valid() ) {
-                cell &base = it->second;
+                cell &base = entry.base;
+                entry.emission = terrain_id->light_emitted;
                 base.terrain = id;
                 base.kind = terrain_shape( base.terrain );
                 base.water = terrain_water( *terrain_id );
@@ -220,10 +234,54 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
                 }
             }
         }
-        return it->second;
-    };
+        return definitions.emplace( id, std::move( entry ) ).first->second;
+    }
+};
+
+void prepare_peer_terrain( peer_map &terrain, const std::vector<std::pair<int, int>> &changes,
+                           bool full ) noexcept
+{
+    try {
+        if( full || !terrain.terrain_art ) {
+            terrain.terrain_art = std::make_shared<peer_terrain_art>();
+        }
+        // Packet validation and commit have finished. Never speculate from
+        // a local save or beyond the host's delivered visibility.
+        auto &art = *terrain.terrain_art;
+        size_t remaining = 96;
+        if( full ) {
+            for( const auto &tile : terrain.cells ) {
+                art.get( tile.second.first );
+                if( --remaining == 0 ) {
+                    break;
+                }
+            }
+        } else {
+            for( const auto &pos : changes ) {
+                const auto tile = terrain.cells.find( pos );
+                if( tile != terrain.cells.end() ) {
+                    art.get( tile->second.first );
+                }
+                if( --remaining == 0 ) {
+                    break;
+                }
+            }
+        }
+    } catch( const std::exception & ) {
+        terrain.terrain_art.reset();
+    }
+}
+
+static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const peer_map &terrain,
+                                  bool overhead )
+{
+    using namespace fp3d_snapshot;
+    peer_terrain_art fallback;
+    auto &artwork = terrain.terrain_art ? *terrain.terrain_art : fallback;
+    scene.cells.reserve( terrain.cells.size() + terrain.storeys.size() );
     for( const auto &[xy, source] : terrain.cells ) {
-        const auto &art = artwork( source.first );
+        const auto &definition = artwork.get( source.first );
+        const auto &art = definition.base;
         if( art.terrain.empty() ) {
             continue;
         }
@@ -261,6 +319,10 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
             image.multiple_items = source.pile.size() > 1;
             image.revivable = source.revivable;
             image.elevation = fp3d_pit::surface_height( tile.terrain );
+            if( tile.water && !tile.water->submerged && source.second.empty() && source.vehicle.empty() ) {
+                image.floating_item = true;
+                image.elevation = fp3d_scene::water_surface_height;
+            }
             if( tile.furniture ) {
                 image.elevation += fp3d_furniture::item_surface( tile.furniture->shape );
             }
@@ -272,7 +334,7 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
             surface_effect( scene, tile, id, intensity );
         }
         const furn_str_id furniture( source.second );
-        const int light = std::max<int>( ter_str_id( tile.terrain )->light_emitted,
+        const int light = std::max<int>( definition.emission,
                                          furniture.is_valid() ? furniture->light_emitted : 0 );
         if( light > 0 ) {
             scene.lights.push_back( { tile.position, light_kind::fixture, static_cast<float>( light ),
@@ -288,7 +350,7 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
                 continue;
             }
         }
-        const auto &art = artwork( source.terrain );
+        const auto &art = artwork.get( source.terrain ).base;
         if( art.terrain.empty() ) {
             continue;
         }
@@ -399,9 +461,13 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                                                   env.lightning, outdoors );
         }
     }
-    scene.peer_overhead_serial = overhead ? terrain.received_map_serial : 0;
-    if( previous && scene.peer_overhead_serial &&
-        previous->peer_overhead_serial == scene.peer_overhead_serial &&
+    // All three cameras use the same authorized map. The peer receives a
+    // sparse storey set, so reselect its slabs when entering/leaving the cut.
+    scene.peer_terrain_serial = terrain.received_map_serial;
+    scene.peer_cutaway = overhead;
+    if( previous && scene.peer_terrain_serial &&
+        previous->peer_terrain_serial == scene.peer_terrain_serial &&
+        previous->peer_cutaway == scene.peer_cutaway &&
         previous->geometry_generation && previous->origin.z() == scene.origin.z() &&
         previous->weather.particles == scene.weather.particles &&
         previous->sprites.size() >= previous->peer_ground_sprites ) {

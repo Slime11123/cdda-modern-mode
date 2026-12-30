@@ -1,4 +1,9 @@
 #include "fp3d_snapshot.h"
+#include "fp3d_item_float.h"
+#include "fp3d_interaction.h"
+#include "fp3d_realtime_approach.h"
+#include "fp3d_targeting.h"
+#include "gates.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -23,6 +28,9 @@
 #include "calendar.h"
 #include "cached_options.h"
 #include "cata_catch.h"
+#include "cata_tiles.h"
+#include "sdltiles.h"
+#include "fp3d_model_profile.h"
 #include "enums.h"
 #include "field.h"
 #include "game.h"
@@ -410,6 +418,16 @@ TEST_CASE( "vehicle_windscreen_has_no_internal_posts_or_holes_below_the_sill",
                     CHECK_FALSE( hit( 1.50f, i * .04f, .10f, .56f ) );
                 }
             }
+            if( id == "helicopter_blackhawk_3a" || id == "helicopter_osprey_2a" ) {
+                for( const auto &part : v.parts ) {
+                    if( part.id == "controls" ) {
+                        const float pilot = rel.y() + part.mount_y - v.pivot_y - z;
+                        for( float y : { 1.42f, 1.55f, 1.64f } ) {
+                            CHECK_FALSE( hit( y, pilot, -.45f, .56f ) );
+                        }
+                    }
+                }
+            }
             CHECK( hit( boat ? .83f : .80f, .08f, .35f, 1.65f ) );
             for( auto &p : v.parts ) {
                 if( p.mount_x == front && p.mount_y == ( boat ? lo : lo + 1 ) && p.kind == role::window ) {
@@ -444,8 +462,135 @@ TEST_CASE( "vehicle_open_frame_windshield_merges_only_present_panes",
     CHECK( panes() == 2 );
 }
 
+TEST_CASE( "fp3d_four_cabin_finishes_keep_the_blackhawk_cargo_well_open",
+           "[fp3d][vehicle][cabin]" )
+{
+    using namespace fp3d_vehicle;
+    using fp3d_models::pack;
+    const pack original = fp3d_models::current();
+    on_out_of_scope restore( [original] { fp3d_models::active.store( original ); } );
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto mount = you.pos_bub( here ) + tripoint_rel_ms( 5, 5, 0 );
+    REQUIRE( here.add_vehicle( vproto_id( "helicopter_blackhawk_3a" ), mount, 0_degrees, 100, 0 ) );
+    refresh_vision( here, mount.z() );
+    auto scene = fp3d_snapshot::capture( you, here );
+    REQUIRE( scene.vehicles.size() == 1 );
+    auto &car = scene.vehicles.front();
+    const auto parts = car.parts;
+    const auto render = [&]() {
+        fp3d_geometry::mesh body;
+        std::vector<fp3d_geometry::draw_range> ranges;
+        append_gpu_vehicle_geometry( scene, {}, {}, 800, 600, body, ranges );
+        return body;
+    };
+    const auto find_part = [&]( std::string_view id ) {
+        const auto it = std::find_if( parts.begin(), parts.end(), [&]( const auto &p ) {
+            return p.id == id;
+        } );
+        REQUIRE( it != parts.end() );
+        return *it;
+    };
+    const auto tray = find_part( "cargo_space" );
+    REQUIRE( tray.kind == role::cargo );
+    const auto rel = car.origin - scene.origin;
+    const float x = rel.x() + tray.mount_x - car.pivot_x;
+    const float z = rel.y() + tray.mount_y - car.pivot_y;
+    std::vector<std::size_t> sizes;
+    for( const auto style : { pack::undead, pack::ultica, pack::altica, pack::chibi } ) {
+        CAPTURE( static_cast<int>( style ) );
+        fp3d_models::active.store( style );
+        car.parts = parts;
+        const auto intact = render();
+        for( const auto id : { "cargo_space", "stowboard", "aisle", "controls", "dashboard" } ) {
+            CAPTURE( id );
+            const auto p = find_part( id );
+            car.parts = parts;
+            car.parts.erase( std::remove_if( car.parts.begin(), car.parts.end(), [&]( const auto &q ) {
+                return p.index == q.index;
+            } ), car.parts.end() );
+            CHECK( render().indices.size() < intact.indices.size() );
+        }
+        // Isolate the native mount. No filled block or opaque texture
+        // can span the upper half even when approached from inside.
+        car.parts = { tray };
+        const auto well = render();
+        CHECK( well.indices.size() > 12 * 36 );
+        sizes.push_back( well.indices.size() );
+        const auto surface = [&]( float dx, float dz ) {
+            float high = 0.f;
+            for( size_t i = 0; i < well.indices.size(); i += 3 ) {
+                const auto &a = well.vertices[well.indices[i]].position;
+                const auto &b = well.vertices[well.indices[i + 1]].position;
+                const auto &c = well.vertices[well.indices[i + 2]].position;
+                const float bx = b[0] - a[0], bz = b[2] - a[2];
+                const float cx = c[0] - a[0], cz = c[2] - a[2];
+                const float det = bx * cz - bz * cx;
+                if( std::abs( det ) < 1e-7f ) {
+                    continue;
+                }
+                const float u = ( ( x + dx - a[0] ) * cz - ( z + dz - a[2] ) * cx ) / det;
+                const float w = ( bx * ( z + dz - a[2] ) - bz * ( x + dx - a[0] ) ) / det;
+                if( u >= 0 && w >= 0 && u + w <= 1 ) {
+                    high = std::max( high, a[1] + u * ( b[1] - a[1] ) + w * ( c[1] - a[1] ) );
+                }
+            }
+            return high;
+        };
+        for( float sign : { -1.f, 1.f } ) {
+            CHECK( surface( .35f * sign, .01f ) == Approx( .61f ) );
+            CHECK( surface( .01f, .35f * sign ) == Approx( .61f ) );
+        }
+        for( float dx : { -.24f, .01f, .24f } ) {
+            for( float dz : { -.23f, .02f, .23f } ) {
+                const float y = surface( dx, dz );
+                CHECK( y >= .38f );
+                CHECK( y < .47f );
+            }
+        }
+        car.parts.front().broken = true;
+        const auto damaged = render();
+        CHECK( damaged.indices.size() < well.indices.size() );
+        CHECK( std::all_of( damaged.vertices.begin(), damaged.vertices.end(),
+        []( const auto &v ) { return v.position[1] <= .441f; } ) );
+    }
+    std::sort( sizes.begin(), sizes.end() );
+    CHECK( std::unique( sizes.begin(), sizes.end() ) == sizes.end() );
+}
+
 TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
 {
+    // Optional installed-art pass. The normal audit remains usable on
+    // installations without external tilesets or a display.
+    const char *pack_name = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_PACK" );
+    SDL_Surface_Ptr surface;
+    SDL_Renderer_Ptr renderer;
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry;
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    restore_on_out_of_scope restore_names( TILESETS );
+    on_out_of_scope cleanup( [&] {
+        if( pack_name ) {
+            fp3d_materials::release();
+        }
+    } );
+    if( pack_name ) {
+        const char *folder = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_GFX" );
+        REQUIRE( folder );
+        surface.reset( SDL_CreateSurface( 128, 128, SDL_PIXELFORMAT_RGBA32 ) );
+        REQUIRE( surface );
+        renderer.reset( SDL_CreateSoftwareRenderer( surface.get() ) );
+        REQUIRE( renderer );
+        geometry = std::make_unique<DefaultGeometryRenderer>();
+        tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+        TILESETS.insert_or_assign( pack_name,
+                                   cata_path( cata_path::root_path::unknown, std::filesystem::u8path( folder ) ) );
+        const auto set = cache.load_tileset( pack_name, renderer, false, false, false, true );
+        REQUIRE( set );
+        fp3d_materials::set_tileset( set, renderer );
+        REQUIRE( fp3d_models::current() == fp3d_models::identify( pack_name ) );
+    }
     const char *ids_path = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_IDS" );
     const char *report_path = std::getenv( "CDDA_FP3D_VEHICLE_AUDIT_REPORT" );
     REQUIRE( ids_path );
@@ -560,6 +705,11 @@ TEST_CASE( "fp3d_audit_native_vehicle_geometry", "[.][fp3d][vehicle][p12]" )
                 }
             }
             CAPTURE( state );
+            if( pack_name ) {
+                fp3d_snapshot::scene_snapshot materials;
+                materials.vehicles.push_back( vehicle );
+                fp3d_materials::prepare( materials );
+            }
             fp3d_geometry::mesh opaque, glass;
             std::vector<fp3d_geometry::draw_range> ranges, glass_ranges;
             const auto start = std::chrono::steady_clock::now();
@@ -823,6 +973,187 @@ TEST_CASE( "fp3d_vehicle_rider_pose_matches_interpolated_seat", "[fp3d][geometry
     REQUIRE( live.vertices.size() == native.vertices.size() );
     CHECK( live.vertices.front().position[0] == Approx( native.vertices.front().position[0] + .25f ) );
     CHECK( live.vertices.front().position[2] == Approx( native.vertices.front().position[2] - .125f ) );
+}
+
+TEST_CASE( "fp3d_open_door_pick_follows_the_leaf_and_clears_the_aperture",
+           "[fp3d][vehicle][door_pick3d]" )
+{
+    using fp3d_vehicle::role;
+    for( int side : { -1, 1 } ) {
+        CAPTURE( side );
+        fp3d_snapshot::scene_snapshot scene;
+        scene.origin = tripoint_abs_ms( 0, 0, 0 );
+        auto &v = scene.vehicles.emplace_back();
+        v.origin = scene.origin;
+        v.realtime_entity_id = 27;
+        v.parts.emplace_back().kind = role::frame;
+        auto &door = v.parts.emplace_back();
+        door.kind = role::door;
+        door.id = "door";
+        door.variant = "vertical";
+        door.glazed_door = true;
+        door.open = true;
+        door.mount_y = side;
+        door.index = 5;
+        door.native_position = scene.origin + tripoint_rel_ms( 0, side, 0 );
+        scene.cells.emplace_back().position = door.native_position;
+        const auto test = [&]( const fp3d_camera::offset &eye, float yaw, float pitch ) {
+            const auto hit = fp3d_targeting::ray( scene, yaw, pitch, eye );
+            REQUIRE( hit );
+            CHECK( hit->vehicle_entity_id == 27 );
+            CHECK( hit->vehicle_part == door.index );
+            CHECK( hit->position == door.native_position );
+            CHECK( fp3d_interaction::vehicle_door_hit( *hit ) );
+        };
+        test( { -1.f, side * 2.f, .68f }, 90.f, 0.f );
+        test( { .31f, side * 2.f, 4.f }, 0.f, 90.f );
+        const auto gap = fp3d_targeting::ray( scene, 90.f, 0.f, { -1.f, side * 1.f, .68f } );
+        CHECK_FALSE( ( gap && gap->vehicle_part == door.index ) );
+        v.angle_degrees = 90.f;
+        test( { side * -2.f, -1.f, .68f }, 180.f, 0.f );
+    }
+}
+
+TEST_CASE( "fp3d_medevac_open_cabin_door_interact", "[fp3d][vehicle][door_pick3d]" )
+{
+    prepare_scene();
+    auto &here = get_map();
+    auto &you = get_avatar();
+    auto *car = here.add_vehicle( vproto_id( "Medevac1" ), you.pos_bub( here ) +
+                                  tripoint_rel_ms( 4, 4, 0 ), 0_degrees, 100, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] { here.destroy_vehicle( car ); } );
+    car->is_locked = false;
+    car->realtime_entity_id = 8615;
+    const int door = car->part_with_feature( point_rel_ms( 0, -1 ), VPFLAG_OPENABLE, true );
+    REQUIRE( door >= 0 );
+    if( !car->part( door ).open ) {
+        car->open( here, door );
+    }
+    here.rebuild_vehicle_level_caches();
+    const auto pos = car->abs_part_pos( door );
+    const auto tile = here.get_bub( pos );
+    const auto outside = tile + point( -1, -1 );
+    you.setpos( here, outside );
+    here.add_item_or_charges( tile, item( itype_id( "rock" ) ) );
+    refresh_vision( here, tile.z() );
+    const auto cockpit = tile + point( 0, 1 );
+    const auto pick = [&]( const fp3d_snapshot::scene_snapshot &scene ) {
+        REQUIRE( scene.vehicles.size() == 1 );
+        const bool aboard = scene.origin == here.get_abs( cockpit );
+        const auto hit = aboard ?
+                         fp3d_targeting::ray( scene, 10.f, 7.f, { 0.f, 0.f, 1.42f } ) :
+                         fp3d_targeting::ray( scene, 90.f, 0.f, { 0.f, 0.f, 1.1f } );
+        REQUIRE( hit );
+        CHECK( hit->position == pos );
+        CHECK( hit->vehicle_part == door );
+        CHECK( fp3d_interaction::vehicle_door_hit( *hit ) );
+        return hit;
+    };
+    SECTION( "local E closes the door even with an item underneath" ) {
+        SECTION( "outside" ) {
+            CHECK_FALSE( you.in_vehicle );
+        }
+        SECTION( "pilot" ) {
+            here.board_vehicle( cockpit, &you );
+            REQUIRE( you.in_vehicle );
+            you.controlling_vehicle = true;
+            refresh_vision( here, tile.z() );
+        }
+        const on_out_of_scope leave( [&] {
+            if( you.in_vehicle ) {
+                here.unboard_vehicle( cockpit );
+            }
+        } );
+        const auto hit = fp3d_interaction::realtime_camera_target( here, you,
+                         pick( fp3d_snapshot::capture( you, here ) ) );
+        REQUIRE( hit );
+        const auto choices = fp3d_interaction::context_2d_entries( tile, you, here, &*hit );
+        const auto *choice = fp3d_interaction::default_context_entry( choices,
+                             fp3d_interaction::prefer_pickup_on_interact( here, *hit ) );
+        REQUIRE( choice );
+        REQUIRE( choice->action == ACTION_CLOSE );
+        const fp3d_interaction::target_binding binding( here, *hit );
+        CHECK( binding.matches( here, *hit, *choice ) );
+        const auto command = fp3d_interaction::resolve( "FP3D_INTERACT", hit, you, here );
+        REQUIRE( command );
+        CHECK( command->action == ACTION_CLOSE );
+        doors::close_door( here, you, tile );
+        CHECK_FALSE( car->part( door ).open );
+        CHECK( you.controlling_vehicle == you.in_vehicle );
+    }
+#if defined(_WIN32)
+    SECTION( "guest targets the same door and host closes it" ) {
+        using namespace fp3d_multiplayer;
+        you.setpos( here, tile + point( -4, -4 ) );
+        avatar guest;
+        guest.set_body();
+        guest.normalize();
+        guest.setID( character_id( 81386 ) );
+        guest.setpos( here, outside );
+        SECTION( "outside" ) {
+            CHECK_FALSE( guest.in_vehicle );
+        }
+        SECTION( "pilot" ) {
+            here.board_vehicle( cockpit, &guest );
+            REQUIRE( guest.in_vehicle );
+            guest.controlling_vehicle = true;
+        }
+        const auto seat = here.veh_at( cockpit ).part_with_feature( VPFLAG_BOARDABLE, true );
+        REQUIRE( seat );
+        const on_out_of_scope leave( [&] {
+            if( guest.in_vehicle ) {
+                here.unboard_vehicle( *seat, &guest );
+            }
+        } );
+        here.build_map_cache( 0, true );
+        const auto vp = here.veh_at( tile );
+        REQUIRE( vp );
+        peer_map source;
+        source.version = 1;
+        for( int dx = -8; dx <= 8; ++dx ) {
+            for( int dy = -8; dy <= 8; ++dy ) {
+                source.cells[{ pos.x() + dx, pos.y() + dy }].first = "t_pavement";
+            }
+        }
+        auto &cell = source.cells[{ pos.x(), pos.y() }];
+        cell.capture_vehicle_door( *vp, !guest.in_vehicle );
+        REQUIRE( cell.door == 4 );
+        peer_view peer;
+        peer.terrain.version = source.version;
+        peer.terrain.cells = source.cells;
+        peer.terrain.vehicles = capture_vehicles( { car }, source.cells, 0, {} );
+        peer_pose local;
+        local.id = 77;
+        local.x = guest.pos_abs().x() + .5;
+        local.y = guest.pos_abs().y() + .5;
+        if( guest.in_vehicle ) {
+            local.chassis = car->realtime_entity_id;
+            local.flags = peer_pose::driving;
+        }
+        local.layers = { "player_male" };
+        const auto hit = pick( capture_peer_scene( peer, { local }, false ) );
+        REQUIRE( hit->vehicle_entity_id == car->realtime_entity_id );
+        const auto start = std::chrono::steady_clock::now();
+        using gesture = peer_view::tile_gesture;
+        REQUIRE( peer.poll_tile_press( hit->position, true, false, start ) == gesture::none );
+        REQUIRE( peer.poll_tile_press( hit->position, false, true,
+                                       start + std::chrono::milliseconds( 40 ) ) == gesture::tap );
+        REQUIRE( source.interact( guest, R"({"version":1,"token":0,"x":)" +
+                                  std::to_string( hit->position.x() ) + R"(,"y":)" +
+                                  std::to_string( hit->position.y() ) + R"(,"hatch":4,"sequence":1})" ) );
+        CHECK_FALSE( car->part( door ).open );
+        cell.capture_vehicle_door( *vp, !guest.in_vehicle );
+        CHECK( cell.door == 3 );
+        const auto updated = capture_vehicles( { car }, source.cells, 0, peer.terrain.vehicles );
+        REQUIRE( updated.count( car->realtime_entity_id ) == 1 );
+        const auto &parts = updated.at( car->realtime_entity_id )->parts;
+        CHECK( std::any_of( parts.begin(), parts.end(), [&]( const auto &part ) {
+            return part.index == door && !part.open;
+        } ) );
+        CHECK( guest.controlling_vehicle == guest.in_vehicle );
+    }
+#endif
 }
 
 TEST_CASE( "fp3d_vehicle_side_doors_hinge_at_the_front_and_glass_moves",
@@ -2790,6 +3121,62 @@ TEST_CASE( "fp3d_detects_revivable_corpses_below_visible_items", "[fp3d][mp_badg
     stack.begin()->set_damage( stack.begin()->max_damage() );
     check( false );
     here.i_clear( p );
+}
+
+TEST_CASE( "surface_item_waves_follow_world_positions_in_local_and_guest_views", "[fp3d][water_float]" )
+{
+    prepare_scene();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    const auto p = you.pos_bub( here ) + tripoint_rel_ms::east;
+    const auto dry = p + tripoint_rel_ms::south;
+    here.ter_set( p, ter_str_id( "t_water_sh" ) );
+    here.ter_set( dry, ter_str_id( "t_pavement" ) );
+    here.add_item_or_charges( p, item( itype_id( "rock" ) ) );
+    here.add_item_or_charges( dry, item( itype_id( "rock" ) ) );
+    refresh_vision( here, p.z() );
+    const auto check = []( const auto &scene, const tripoint_abs_ms &water, const tripoint_abs_ms &land ) {
+        const auto find = [&]( const tripoint_abs_ms &at ) {
+            return std::find_if( scene.sprites.begin(), scene.sprites.end(), [&]( const auto &s ) {
+                return s.position == at && s.kind == fp3d_snapshot::sprite_kind::item;
+            } );
+        };
+        const auto wet = find( water );
+        const auto stationary = find( land );
+        REQUIRE( wet != scene.sprites.end() );
+        REQUIRE( stationary != scene.sprites.end() );
+        CHECK( wet->floating_item );
+        CHECK( wet->elevation == Approx( fp3d_scene::water_surface_height ) );
+        CHECK_FALSE( stationary->floating_item );
+        float low = 1;
+        float high = 0;
+        for( int ms = 0; ms < 5000; ms += 100 ) {
+            const auto wave = fp3d_item_float::sample( *wet, ms );
+            low = std::min( low, wave.lift );
+            high = std::max( high, wave.lift );
+            const auto drift = fp3d_item_float::overhead( water, ms );
+            CHECK( std::abs( drift.x ) < .06f );
+            CHECK( std::abs( drift.y ) < .08f );
+            CHECK( fp3d_item_float::sample( *stationary, ms ).lift == 0 );
+        }
+        CHECK( low >= 0 );
+        CHECK( high < .08f );
+        CHECK( high - low > .04f );
+        CHECK( wet->position == water );
+    };
+    check( fp3d_snapshot::capture( you, here ), here.get_abs( p ), here.get_abs( dry ) );
+    here.i_clear( p );
+    here.i_clear( dry );
+#if defined(_WIN32)
+    using namespace fp3d_multiplayer;
+    peer_view guest;
+    REQUIRE( guest.apply_terrain(
+                 R"({"base":0,"version":1,"z":0,"cells":[[0,0,"t_water_sh","","rock",0,0],[0,1,"t_pavement","","rock",0,0]]})", true ) );
+    for( bool overhead : { false, true } ) {
+        check( capture_peer_scene( guest, { peer_pose{} }, overhead ),
+               tripoint_abs_ms( 0, 0, 0 ), tripoint_abs_ms( 0, 1, 0 ) );
+    }
+#endif
 }
 
 TEST_CASE( "fp3d_zombie_effect_badges_preserve_body_and_native_detection", "[fp3d][vision]" )

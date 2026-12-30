@@ -119,7 +119,7 @@ TEST_CASE( "first_person_uses_selected_avatar_skin_and_held_geometry", "[.][vrm_
     auto atlas = fp3d_iris::create_graph_texture( device, { r.target->color_format(), 1, 1 },
                  SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
     REQUIRE( atlas );
-    const auto render = [&]( const std::string &tool, float strike, bool body ) {
+    const auto render = [&]( const std::string &tool, float strike, bool body, int sample = -1 ) {
         CAPTURE( tool, strike, body );
         player.select_held_item( tool );
         REQUIRE( player.update( id, {}, {}, {}, {} ) );
@@ -137,7 +137,9 @@ TEST_CASE( "first_person_uses_selected_avatar_skin_and_held_geometry", "[.][vrm_
         CHECK_FALSE( prepare_model_hands( world, player, {}, strike, false, false, false, 0 ) );
         world.vrm_player_visible = false;
         if( !body ) {
-            REQUIRE( prepare_model_hands( world, player, {}, strike, false, false, false, 0 ) );
+            const bool walking = sample >= 5 && sample < 50;
+            const Uint64 now = sample < 0 ? 0 : 1000 + sample * 40;
+            REQUIRE( prepare_model_hands( world, player, {}, strike, false, false, walking, now ) );
             CHECK_FALSE( world.iris_hand );
             REQUIRE( world.view_item.has_value() == !tool.empty() );
         } else {
@@ -223,8 +225,9 @@ TEST_CASE( "first_person_uses_selected_avatar_skin_and_held_geometry", "[.][vrm_
         SDL_Surface_Ptr rgba( SDL_ConvertSurface( pixels.get(), SDL_PIXELFORMAT_RGBA32 ) );
         REQUIRE( rgba );
         if( output ) {
-            const auto file = fs::u8path( output ) / ( ( tool.empty() ? "empty" : tool ) +
-                              ( body ? "-body" : strike > 0 ? "-swing" : "" ) + ".png" );
+            const std::string suffix = sample >= 0 ? "-step-" + std::to_string( sample ) :
+                                       body ? "-body" : strike > 0 ? "-swing" : "";
+            const auto file = fs::u8path( output ) / ( ( tool.empty() ? "empty" : tool ) + suffix + ".png" );
             REQUIRE( IMG_SavePNG( rgba.get(), file.u8string().c_str() ) );
         }
         int left = 0, right = 0, high = 0;
@@ -290,6 +293,74 @@ TEST_CASE( "first_person_uses_selected_avatar_skin_and_held_geometry", "[.][vrm_
                 CHECK( std::abs( idle->left[2] - idle->right[2] ) < .04f );
             }
             CHECK( aim->right[0] < idle->right[0] );
+        }
+    }
+    for( const std::string tool : { "", "hammer", "scar_h", "glock_19", "crossbow", "compbow" } ) {
+        CAPTURE( tool );
+        player.select_held_item( tool );
+        REQUIRE( player.update( id, {}, {}, {}, {} ) );
+        const auto sample = [&]( Uint64 at, bool moving, bool aim = false ) {
+            return player.first_person_hands( w / float( h ), 0, false, aim, moving, at );
+        };
+        const auto idle = sample( 1000, false );
+        REQUIRE( idle );
+        const auto grip_height = []( const fp3d_player_model::hand_view &v ) {
+            const auto &p = v.left_grip ? v.left : v.right;
+            const auto clip = v.projection.transform( p[0], p[1], p[2] );
+            return clip[1] / clip[3];
+        };
+        float low = 0.f, high = 0.f;
+        fp3d_geometry::mesh rest;
+        player.append_held_mesh( rest, &*idle );
+        for( Uint64 t = 1040; t <= 1840; t += 40 ) {
+            CAPTURE( t );
+            const auto walk = sample( t, true );
+            REQUIRE( walk );
+            const float dz = walk->right[2] - idle->right[2];
+            low = std::min( low, dz );
+            high = std::max( high, dz );
+            CHECK( walk->left[2] - idle->left[2] == Approx( dz ).margin( 1e-6 ) );
+            for( unsigned axis : { 0u, 1u } ) {
+                CHECK( walk->right[axis] == idle->right[axis] );
+                CHECK( walk->left[axis] == idle->left[axis] );
+            }
+            CHECK( grip_height( *walk ) == Approx( grip_height( *idle ) ).margin( 1e-6 ) );
+            if( walk->prop && t == 1200 ) {
+                fp3d_geometry::mesh shifted;
+                player.append_held_mesh( shifted, &*walk );
+                REQUIRE_FALSE( rest.vertices.empty() );
+                REQUIRE( rest.vertices.size() == shifted.vertices.size() );
+                const auto &a = rest.vertices.front().position;
+                const auto &b = shifted.vertices.front().position;
+                CHECK( a[0] == b[0] );
+                CHECK( a[1] == b[1] );
+                CHECK( b[2] - a[2] == Approx( dz ).margin( 1e-6 ) );
+            }
+        }
+        CHECK( low < -.01f );
+        CHECK( high > .01f );
+        const auto stop = sample( 1880, false );
+        REQUIRE( stop );
+        CHECK( std::abs( stop->right[2] - idle->right[2] ) > .001f );
+        const auto rest_pose = sample( 2040, false );
+        REQUIRE( rest_pose );
+        CHECK( rest_pose->right == idle->right );
+        CHECK( rest_pose->left == idle->left );
+        if( !tool.empty() ) {
+            const auto aim = sample( 2240, false, true );
+            REQUIRE( aim );
+            REQUIRE( sample( 2280, true, true ) );
+            const auto steady = sample( 2440, true, true );
+            REQUIRE( steady );
+            CHECK( std::abs( steady->right[2] - aim->right[2] ) < .004f );
+            CHECK( grip_height( *steady ) == Approx( grip_height( *aim ) ).margin( 1e-6 ) );
+        }
+    }
+    if( output && std::getenv( "CDDA_HANDS_TEST_STRIDE" ) ) {
+        for( const auto *tool : { "scar_h", "hammer" } ) {
+            for( int i = 0; i < 60; ++i ) {
+                render( tool, 0.f, false, i );
+            }
         }
     }
     player.select_held_item( "apple" );
