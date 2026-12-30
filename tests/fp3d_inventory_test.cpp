@@ -1,4 +1,6 @@
 #include "fp3d_inventory.h"
+#include <cstdio>
+#include "cata_utility.h"
 #include "fp3d_vehicle_tile.h"
 #include <cmath>
 #include "fp3d_drink.h"
@@ -59,6 +61,8 @@
 #include "calendar.h"
 #include "character_martial_arts.h"
 #include "mission.h"
+#include "computer.h"
+#include "computer_session.h"
 #include "mission_companion.h"
 #include "relic.h"
 #include "magic.h"
@@ -2700,6 +2704,90 @@ TEST_CASE( "guest_mission_giver_approaches_and_rewards_the_actual_assignee",
                                   get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     const player_id remote{ 2 };
     REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    SECTION( "a guest chooses a completed job even with a harder job and a host assignment" ) {
+        guest.setpos( here, tripoint_bub_ms( 66, 65, 0 ) );
+        guest.recalc_sight_limits();
+        auto *local = mission::reserve_new( mission_type_id( "MISSION_GET_DEPUTY_BADGE" ), giver.getID() );
+        auto *hard = mission::reserve_new( mission_type_id( "MISSION_KILL_100_Z" ), giver.getID() );
+        auto *ready = mission::reserve_new( mission_type_id( "MISSION_GET_DEPUTY_BADGE" ), giver.getID() );
+        local->assign( host );
+        hard->assign( guest );
+        ready->assign( guest );
+        giver.chatbin.missions_assigned = { local, hard, ready };
+        giver.chatbin.mission_selected = local;
+        item badge( itype_id( "badge_deputy" ) );
+        REQUIRE( guest.wield( badge ) );
+        REQUIRE( ready->is_complete( giver.getID() ) );
+        inventory_session server;
+        inventory_snapshot page;
+        REQUIRE( page.read( server.handle( guest, here, "open" ) ) );
+        const auto rpc = [&]( int step, const std::string &action, int option = -1 ) {
+            server.next_request = {};
+            return server.handle( guest, here, dialogue_request( page.revision, step, action, option,
+                                  giver.getID().get_value() ) );
+        };
+        const auto wire = rpc( 0, "start" );
+        REQUIRE( wire.find( "talk:{" ) == 0 );
+        const auto response = json_loader::from_string( wire.substr( 5 ) ).get_object();
+        response.allow_omitted_members();
+        const auto lines = response.get_string_array( "lines" );
+        int choice = -1;
+        for( size_t i = 0; i < lines.size(); ++i ) {
+            if( lines[i].find( ready->get_type().tname() ) != std::string::npos ) {
+                CHECK( choice == -1 );
+                choice = static_cast<int>( i );
+            }
+        }
+        REQUIRE( choice >= 0 );
+        REQUIRE( rpc( 1, "CONFIRM", choice ).find( "talk:{" ) == 0 );
+        REQUIRE( rpc( 2, "CONFIRM", 0 ).find( "talk:{" ) == 0 );
+        CHECK( guest.get_completed_missions() == std::vector<mission *>{ ready } );
+        CHECK( guest.get_active_missions() == std::vector<mission *>{ hard } );
+        CHECK( host.get_active_missions() == std::vector<mission *>{ local } );
+        CHECK( giver.chatbin.mission_selected == local );
+    }
+    SECTION( "a guest downloads and turns in mission software from their own USB drive" ) {
+        auto *job = mission::reserve_new( mission_type_id( "MISSION_GET_SOFTWARE" ), giver.getID() );
+        // Restore the placed terminal's mission without generating a random city.
+        job->deserialize( json_loader::from_string(
+                              R"({"type_id":"MISSION_GET_SOFTWARE","item_id":"software_useless","target":[0,0,0]})"
+                          ).get_object() );
+        job->assign( guest );
+        giver.chatbin.missions_assigned.push_back( job );
+        computer terminal( "Mission", 0, guest.pos_abs() );
+        terminal.add_option( "Retrieve", COMPACT_DOWNLOAD_SOFTWARE, 0 );
+        terminal.set_mission( job->get_id() );
+        item drive( itype_id( "usb_drive" ) );
+        REQUIRE( host.wield( drive ) );
+        REQUIRE( guest.wield( drive ) );
+        computer_session other( terminal, host );
+        other.visitor_command( 0, "Retrieve" );
+        CHECK_FALSE( host.has_mission_item( job->get_id() ) );
+        computer_session session( terminal, guest );
+        REQUIRE( session.visitor_options() == std::vector<std::string>{ "Retrieve" } );
+        const auto feedback = session.visitor_command( 0, "Retrieve" );
+        INFO( feedback );
+        REQUIRE( guest.has_mission_item( job->get_id() ) );
+        REQUIRE( job->is_complete( giver.getID() ) );
+        job->wrap_up();
+        CHECK( guest.get_completed_missions() == std::vector<mission *>{ job } );
+        CHECK_FALSE( guest.has_mission_item( job->get_id() ) );
+        CHECK( host.has_amount( itype_id( "usb_drive" ), 1 ) );
+    }
+    SECTION( "the shelter terminal keeps the guest's existing target and leaves host missions alone" ) {
+        auto *job = mission::reserve_new( mission_type_id( "MISSION_REACH_REFUGEE_CENTER" ), character_id() );
+        job->assign( guest, guest.pos_abs_omt() );
+        computer terminal( "Shelter", 0, guest.pos_abs() );
+        terminal.add_eoc( effect_on_condition_id( "EOC_REFUGEE_CENTER_COMPUTER" ) );
+        terminal.add_chat_topic( "COMP_REFUGEE_CENTER_MAIN" );
+        computer_session session( terminal, guest );
+        const auto options = session.visitor_options();
+        REQUIRE( options.size() == 2 );
+        const auto result = session.visitor_command( 1, options[1] );
+        CHECK( result.find( "REFUGEE CENTER FOUND" ) != std::string::npos );
+        CHECK( guest.get_active_missions() == std::vector<mission *>{ job } );
+        CHECK( host.get_active_missions().empty() );
+    }
     SECTION( "guest starts a conversation through glass using the selected entity" ) {
         guest.setpos( here, tripoint_bub_ms( 68, 65, 0 ) );
         guest.recalc_sight_limits();
@@ -8846,6 +8934,96 @@ TEST_CASE( "fp3d_hotbar_survives_avatar_save_reload", "[fp3d][inventory][hotbar_
         CHECK( icon.id.empty() );
     }
     fp3d_inventory::clear_slots();
+}
+
+TEST_CASE( "filtered_sinew_pickup_preserves_the_rest_of_the_pile", "[pickup_pile]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 63, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    const int mode = GENERATE( 0, 1, 2 );
+    CAPTURE( mode );
+    avatar &who = mode == 2 ? guest : host;
+    REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+    const auto tile = who.pos_bub( here );
+    here.ter_set( tile, ter_id( "t_floor" ) );
+    const itype_id sinew( "sinew" );
+    const int stacks = 128;
+    for( int k = 0; k < stacks; ++k ) {
+        auto &fiber = here.add_item( tile, item( sinew ) );
+        fiber.charges = 3;
+        fiber.realtime_item_id = 7510000 + k;
+        here.add_item( tile, item( itype_id( "meat" ) ) ).realtime_item_id = 7520000 + k;
+    }
+    who.i_add( item( itype_id( "sewing_kit" ) ) )->realtime_item_id = 7530000;
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode != 0 ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode != 0 ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    inventory_session server;
+    inventory_snapshot panel;
+    if( mode == 2 ) {
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    } else {
+        panel.view = fp3d_inventory::capture( who, here );
+    }
+    const auto opened = clock::now();
+    std::set<size_t> selected;
+    const auto name = item::nname( sinew );
+    for( size_t i = 0; i < panel.view.entries.size(); ++i ) {
+        const auto &e = panel.view.entries[i];
+        if( e.nearby && lcmatch( e.name, name ) ) {
+            selected.insert( i );
+        }
+    }
+    REQUIRE( selected.size() == stacks );
+    if( mode == 2 ) {
+        panel.pickup_selection( panel.view, *selected.begin(), selected );
+        REQUIRE_FALSE( panel.pending.empty() );
+        server.next_request = {};
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+        CHECK( reply.feedback.empty() );
+    } else {
+        fp3d_inventory::operation action;
+        action.kind = fp3d_inventory::operation_kind::pickup;
+        for( size_t i : selected ) {
+            const auto &loc = panel.view.entries[i].location;
+            action.items.emplace_back( loc, loc->count() );
+        }
+        REQUIRE( fp3d_inventory::execute( action, who, here ) );
+        process_activity( who );
+    }
+    const auto done = clock::now();
+    std::fprintf( stderr, "sinew timing %d: open %lld us, select+pickup %lld us\n", mode,
+                  static_cast<long long>( std::chrono::duration_cast<std::chrono::microseconds>( opened - start ).count() ),
+                  static_cast<long long>( std::chrono::duration_cast<std::chrono::microseconds>( done - opened ).count() ) );
+    CHECK( here.i_at( tile ).size() == stacks );
+    CHECK( who.charges_of( sinew ) == 3 * stacks );
+    if( mode == 2 ) {
+        CHECK( host.charges_of( sinew ) == 0 );
+    }
 }
 
 TEST_CASE( "realtime_drag_picks_up_the_selected_stacks", "[fp3d][pickup_drag]" )

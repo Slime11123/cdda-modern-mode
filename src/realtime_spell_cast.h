@@ -31,6 +31,7 @@ std::vector<tripoint_bub_ms> spell_dash_path( const Character &who, const tripoi
 bool step_guest_dash( Character &who, const tripoint_bub_ms &tile );
 std::optional<tripoint_bub_ms> spell_followup_target( const spell &parent, const spell &child,
         Creature &source, const tripoint_bub_ms &origin );
+bool free_ground_target( const spell &sp );
 bool pointer_spell_target( Character &who, const spell &sp, const tripoint_bub_ms &tile );
 monster *visible_spell_monster( Character &who, std::uint64_t id );
 bool bind_spell_monster( Character &who, std::uint64_t id );

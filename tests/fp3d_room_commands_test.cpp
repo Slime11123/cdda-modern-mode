@@ -231,6 +231,63 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     CHECK( chat::lines( 100 ).empty() );
 }
 
+TEST_CASE( "guest_scene_uses_viewers_wielded_tool_without_granting_reach", "[mp_commands][view_hands]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view guest;
+    peer_view other;
+    peer_pose self;
+    self.id = 1;
+    self.z = guest.terrain.z = other.terrain.z = 0;
+    other.hud.held_item_icon.id = "wrench";
+    for( const auto *id : { "cordless_drill", "hammer", "welder", "crowbar", "wrench_large" } ) {
+        guest.hud.held_item_icon = { id, "painted" };
+        for( const bool overhead : { false, true } ) {
+            const auto scene = capture_peer_scene( guest, { self }, overhead );
+            CHECK( scene.held_item_type == id );
+            REQUIRE( scene.held_item );
+            CHECK( scene.held_item->id == id );
+            CHECK( scene.held_item->variant == "painted" );
+            CHECK( guest.reach_weapon.empty() );
+            CHECK( capture_peer_scene( other, { self }, overhead ).held_item_type == "wrench" );
+        }
+    }
+    auto cached = capture_peer_scene( guest, { self }, false );
+    guest.hud.held_item_icon = { "wrench", "old" };
+    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    REQUIRE( cached.held_item );
+    CHECK( cached.held_item->id == "wrench" );
+    guest.hud.held_item_icon = {};
+    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    CHECK_FALSE( cached.held_item );
+    CHECK( cached.held_item_type.empty() );
+    CHECK_FALSE( capture_peer_scene( guest, { self }, false ).held_item );
+    self.flags = peer_pose::dead;
+    CHECK_FALSE( capture_peer_scene( other, { self }, false ).held_item );
+}
+
+TEST_CASE( "local_camera_captures_wielded_tools_and_releases_them", "[view_hands]" )
+{
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &host = get_avatar();
+    auto &here = get_map();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    here.build_map_cache( 0, true );
+    for( const auto *id : { "cordless_drill", "wrench", "hammer", "welder", "crowbar" } ) {
+        CAPTURE( id );
+        host.set_wielded_item( item( itype_id( id ) ) );
+        const auto scene = fp3d_snapshot::capture_camera( host, here, 0, 0 );
+        CHECK( scene.held_item_type == id );
+        REQUIRE( scene.held_item );
+        CHECK( scene.held_item->kind == fp3d_snapshot::sprite_kind::held_item );
+        CHECK( scene.hud.held_item_icon.id == id );
+    }
+    host.get_wielded_item().remove_item();
+    CHECK_FALSE( fp3d_snapshot::capture_camera( host, here, 0, 0 ).held_item );
+}
+
 TEST_CASE( "realtime_fling_moves_in_ticks_and_replicates_height", "[realtime_fling]" )
 {
     using namespace realtime;
@@ -638,7 +695,8 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                                     pocket_type::CONTAINER ).success() );
             guest.set_wielded_item( bottle );
         } else {
-            guest.set_wielded_item( apple );
+            host.set_wielded_item( item( itype_id( "wrench" ) ) );
+            guest.set_wielded_item( item( itype_id( "cordless_drill" ) ) );
         }
         const auto explored = guest.pos_abs_omt() + away;
         overmap_buffer.ter( explored );
@@ -661,7 +719,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         bool complete = false;
         bool released = false;
         bool guest_drove = false;
-        bool switched = !magic_room;
+        bool switched = false;
         bool timed_work = false;
         bool saw_acceleration = false;
         bool shifted = false;
@@ -705,6 +763,16 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                 guest_drove = released && driver->getID() == guest.getID();
             }
             for( const auto &line : chat::lines( 120 ) ) {
+                if( !magic_room && !switched && line.text.find( "verified-hand-tools" ) != std::string::npos ) {
+                    auto *remote = realtime::guest_at( guest.pos_abs() );
+                    REQUIRE( remote );
+                    REQUIRE( remote->get_wielded_item() );
+                    CHECK( remote->get_wielded_item()->typeId().str() == "cordless_drill" );
+                    CHECK( fp3d_snapshot::capture_camera( host, area, 0, 0 ).held_item_type == "wrench" );
+                    host.get_wielded_item().remove_item();
+                    remote->set_wielded_item( apple );
+                    switched = true;
+                }
                 if( !switched && line.text.find( "verified-flask-preview" ) != std::string::npos ) {
                     auto *remote = realtime::guest_at( guest.pos_abs() );
                     REQUIRE( remote );
@@ -896,6 +964,19 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     REQUIRE_FALSE( screen.inspection->lines.empty() );
     CHECK( screen.inspection->lines.front().text.find( warning ) != std::string::npos );
     const auto key = view().members.front().connection_id;
+    if( !magic_room ) {
+        receive( [&] { return screen.hud.held_item_icon.id == "cordless_drill"; } );
+        CHECK( screen.reach_weapon.empty() );
+        const auto scene = capture_peer_scene( screen, screen.players, false );
+        REQUIRE( scene.held_item_type == "cordless_drill" );
+        CHECK( std::any_of( scene.sprites.begin(), scene.sprites.end(), []( const auto &image ) {
+            return !image.is_avatar && std::any_of( image.overlays.begin(), image.overlays.end(),
+            []( const auto &layer ) { return layer.first == "wielded_wrench"; } );
+        } ) );
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-hand-tools" ) );
+        receive( [&] { return screen.hud.held_item_icon.id == "apple"; } );
+        CHECK( capture_peer_scene( screen, screen.players, true ).held_item_type == "apple" );
+    }
     if( magic_room ) {
         const auto &owner = screen.players.front();
         const tripoint_abs_ms north( static_cast<int>( std::floor( owner.x ) ),
@@ -998,6 +1079,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK_FALSE( fp3d_spell_mode::overlay );
         std::cout << "loopback guest seeker search " << search_area.size() << std::endl;
         receive( [&] { return screen.hud.held_item_icon.id == "bottle_plastic"; } );
+        CHECK( capture_peer_scene( screen, screen.players, false ).held_item_type == "bottle_plastic" );
         restore_on_out_of_scope restore_selection( fp3d_spell_mode::selected );
         auto &selected = fp3d_spell_mode::selected;
         selected.emplace();
@@ -1020,6 +1102,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK( screen.visible_spell_overlay()->area.size() > 1 );
         REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-flask-preview" ) );
         receive( [&] { return screen.hud.held_item_icon.id == "apple"; } );
+        CHECK( capture_peer_scene( screen, screen.players, true ).held_item_type == "apple" );
         CHECK_FALSE( selected );
         CHECK_FALSE( screen.visible_spell_overlay() );
         receive( [&] { return screen.spell_effects.size() >= 2; } );

@@ -3,6 +3,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "fp3d_snapshot.h"
 #include "level_cache.h"
@@ -77,6 +78,9 @@ struct sky_sampling_cache::impl {
     std::array<bool, native_levels> dirty{};
     sky_sampling_stats stats;
     scene_sky_inputs inputs;
+    // Occupancy includes remembered cells; visibility only selects the
+    // slabs from which the ordered receiver search starts.
+    std::vector<std::uint8_t> occupied;
     unsigned geometry = 0;
     std::optional<tripoint_abs_sm> map_origin;
     bool blind = false;
@@ -203,16 +207,22 @@ void sky_sampling_cache::begin_frame( const map &here )
     }
 }
 
+static block_light_topology sample_receiver_air( const fp3d_snapshot::scene_snapshot &scene,
+        const map &here, sky_sampling_cache *cache, std::vector<std::uint8_t> *occupied );
+
 const scene_sky_inputs &sky_sampling_cache::sample_scene(
     const fp3d_snapshot::scene_snapshot &scene, const map &here )
 {
     auto &d = *data_;
     const int old_side = d.side;
     begin_frame( here );
-    const bool retained = scene.geometry_generation && scene.geometry_generation == d.geometry &&
-                          d.map_origin == here.get_abs_sub() && d.side == old_side &&
-                          d.blind == scene.player_blind && d.camera == scene.camera_geometry;
-    if( !retained ) {
+    const bool same_grid = scene.geometry_generation && d.geometry &&
+                           d.map_origin == here.get_abs_sub() && d.side == old_side &&
+                           d.blind == scene.player_blind && d.camera == scene.camera_geometry;
+    const bool retained = same_grid && scene.geometry_generation == d.geometry;
+    const bool mask_only = same_grid && scene.camera_geometry && scene.visibility_base == d.geometry;
+    if( !retained && !mask_only ) {
+        d.occupied.clear();
         d.lowest = OVERMAP_HEIGHT;
         for( const auto &tile : scene.cells ) {
             d.lowest = std::min( d.lowest, tile.position.z() - 1 );
@@ -232,10 +242,29 @@ const scene_sky_inputs &sky_sampling_cache::sample_scene(
             }
         }
     }
-    d.inputs.reused = retained && here.supports_zlevels() && d.inputs_revision == d.revision;
+    const bool unchanged_pages = here.supports_zlevels() && d.inputs_revision == d.revision;
+    d.inputs.reused = retained && unchanged_pages;
     if( !d.inputs.reused ) {
-        d.inputs.receiver_air = capture_receiver_air( scene, here, this );
-        d.inputs.exposed = capture_sky_exposure( scene, here, d.inputs.receiver_air, this );
+        const bool check_air = !mask_only || !unchanged_pages ||
+                               std::any_of( scene.visibility_changes.begin(), scene.visibility_changes.end(),
+        [&]( size_t i ) {
+            return scene.cells[i].floor_present || scene.cells[i].ceiling_present;
+        } );
+        // Camera exposure sees physical ceilings independently of the orbit
+        // mask. Re-sample changed slab receivers first. Reuse sky seeds only
+        // when every native page and the exact receiver set still agree.
+        if( check_air ) {
+            auto air = sample_receiver_air( scene, here, this, &d.occupied );
+            d.inputs.reused = mask_only && unchanged_pages && air == d.inputs.receiver_air;
+            if( !d.inputs.reused ) {
+                d.inputs.receiver_air = std::move( air );
+            }
+        } else {
+            d.inputs.reused = true;
+        }
+        if( !d.inputs.reused ) {
+            d.inputs.exposed = capture_sky_exposure( scene, here, d.inputs.receiver_air, this );
+        }
         d.geometry = here.supports_zlevels() ? scene.geometry_generation : 0;
         d.map_origin = here.get_abs_sub();
         d.blind = scene.player_blind;
@@ -356,6 +385,12 @@ std::optional<block_light_cell> sky_sampling_cache::receiver_at( const tripoint_
 block_light_topology capture_receiver_air( const fp3d_snapshot::scene_snapshot &scene, const map &here,
         sky_sampling_cache *cache )
 {
+    return sample_receiver_air( scene, here, cache, nullptr );
+}
+
+static block_light_topology sample_receiver_air( const fp3d_snapshot::scene_snapshot &scene,
+        const map &here, sky_sampling_cache *cache, std::vector<std::uint8_t> *occupied )
+{
     block_light_topology result;
     if( !here.supports_zlevels() || scene.player_blind ) {
         return result;
@@ -363,15 +398,23 @@ block_light_topology capture_receiver_air( const fp3d_snapshot::scene_snapshot &
     const int width = here.getmapsize() * SEEX;
     const int height = here.getmapsize() * SEEY;
     const auto floor_area = static_cast<std::size_t>( width ) * height;
-    std::vector<std::uint8_t> visited( floor_area * ( OVERMAP_DEPTH + OVERMAP_HEIGHT + 1 ) );
+    std::vector<std::uint8_t> visited;
     const auto index = [&]( const tripoint_bub_ms &point ) {
         return ( point.z() + OVERMAP_DEPTH ) * floor_area +
                static_cast<std::size_t>( point.y() ) * width + point.x();
     };
-    for( const auto &tile : scene.cells ) {
-        const auto point = here.get_bub( tile.position );
-        if( here.inbounds( point ) ) {
-            visited[index( point )] = 1;
+    if( occupied && !occupied->empty() ) {
+        visited = *occupied;
+    } else {
+        visited.resize( floor_area * native_levels );
+        for( const auto &tile : scene.cells ) {
+            const auto point = here.get_bub( tile.position );
+            if( here.inbounds( point ) ) {
+                visited[index( point )] = 1;
+            }
+        }
+        if( occupied ) {
+            *occupied = visited;
         }
     }
     std::size_t examined = 0;

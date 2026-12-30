@@ -4,6 +4,9 @@
 
 #if defined(ENABLE_FP3D)
 #include "fp3d_realtime_2d_pose.h"
+#include "avatar.h"
+#include "game.h"
+#include "realtime_regions.h"
 #endif
 
 #include <algorithm>
@@ -459,6 +462,7 @@ void pixel_minimap::set_screen_rect( const SDL_Rect &screen_rect, bool use_cache
     }
 
     this->screen_rect = screen_rect;
+    terrain_center.reset();
 
     projector = create_projector( screen_rect );
     pixel_size = get_pixel_size( projector->get_tile_size(), settings.mode );
@@ -533,6 +537,9 @@ void pixel_minimap::render( const tripoint_bub_ms &center, SDL_Texture *output )
                                 !terrain_center || *terrain_center != center ||
                                 terrain_generation != generation;
     if( redraw_terrain ) {
+        // Only the terrain pass reads the submap textures. Interpolated
+        // frames still redraw the live beacons below, including their pulse.
+        process_cache( center );
         SetRenderTarget( renderer, terrain_tex );
         SetRenderDrawColor( renderer, pixel_minimap_r, pixel_minimap_g, pixel_minimap_b, pixel_minimap_a );
         RenderClear( renderer );
@@ -665,30 +672,63 @@ void pixel_minimap::render_critters( const tripoint_bub_ms &center )
     const point beacon_size = beacon_extent();
 
     creature_tracker &creatures = get_creature_tracker();
+    const auto draw_at = [&]( int x, int y ) {
+        const tripoint_bub_ms p = start + tripoint_bub_ms( x, y, center.z() );
+        if( !m.inbounds( p ) ) {
+            // p might be out-of-bounds when peeking at submap boundary. Example: center=(64,59,-5), start=(4,-1) -> p=(4,-1,-5)
+            return;
+        }
+        const lit_level lighting = access_cache.visibility_cache[p.x()][p.y()];
+
+        if( lighting == lit_level::DARK || lighting == lit_level::BLANK ) {
+            return;
+        }
+
+        Creature *critter = creatures.creature_at( p, true );
+
+        if( critter == nullptr || !get_player_view().sees( m, *critter ) ) {
+            return;
+        }
+
+        const point critter_pos = projector->get_tile_pos( { x, y }, total_tiles_count );
+        const SDL_Rect critter_rect = SDL_Rect{ critter_pos.x, critter_pos.y, beacon_size.x, beacon_size.y };
+        const SDL_Color critter_color = get_critter_color( critter, flicker, mixture );
+
+        draw_beacon( critter_rect, critter_color );
+    };
+#if defined(ENABLE_FP3D)
+    if( g && creatures.continuous_projection() ) {
+        // Collect occupied cells anew each frame. Keep row order and the
+        // native creature_at priority on mounts and shared projections.
+        std::vector<int> occupied;
+        const auto add = [&]( const Creature &actor ) {
+            const auto pos = actor.pos_bub( m );
+            const int x = pos.x() - start.x();
+            const int y = pos.y() - start.y();
+            if( pos.z() == center.z() && x >= 0 && x < total_tiles_count.x &&
+                y >= 0 && y < total_tiles_count.y ) {
+                occupied.push_back( y * total_tiles_count.x + x );
+            }
+        };
+        for( const Creature &actor : g->all_creatures() ) {
+            add( actor );
+        }
+        for( const auto &guest : realtime::online_guests() ) {
+            if( guest.second ) {
+                add( *guest.second );
+            }
+        }
+        std::sort( occupied.begin(), occupied.end() );
+        occupied.erase( std::unique( occupied.begin(), occupied.end() ), occupied.end() );
+        for( const int index : occupied ) {
+            draw_at( index % total_tiles_count.x, index / total_tiles_count.x );
+        }
+        return;
+    }
+#endif
     for( int y = 0; y < total_tiles_count.y; y++ ) {
         for( int x = 0; x < total_tiles_count.x; x++ ) {
-            const tripoint_bub_ms p = start + tripoint_bub_ms( x, y, center.z() );
-            if( !m.inbounds( p ) ) {
-                // p might be out-of-bounds when peeking at submap boundary. Example: center=(64,59,-5), start=(4,-1) -> p=(4,-1,-5)
-                continue;
-            }
-            const lit_level lighting = access_cache.visibility_cache[p.x()][p.y()];
-
-            if( lighting == lit_level::DARK || lighting == lit_level::BLANK ) {
-                continue;
-            }
-
-            Creature *critter = creatures.creature_at( p, true );
-
-            if( critter == nullptr || !get_player_view().sees( m, *critter ) ) {
-                continue;
-            }
-
-            const point critter_pos = projector->get_tile_pos( { x, y }, total_tiles_count );
-            const SDL_Rect critter_rect = SDL_Rect{ critter_pos.x, critter_pos.y, beacon_size.x, beacon_size.y };
-            const SDL_Color critter_color = get_critter_color( critter, flicker, mixture );
-
-            draw_beacon( critter_rect, critter_color );
+            draw_at( x, y );
         }
     }
 }
@@ -705,7 +745,6 @@ void pixel_minimap::draw( const SDL_Rect &screen_rect, const tripoint_bub_ms &ce
 
     SDL_Texture *const previous_target = output ? SDL_GetRenderTarget( renderer.get() ) : nullptr;
     set_screen_rect( screen_rect );
-    process_cache( center );
     render( center, output );
     if( output ) {
         SDL_SetRenderTarget( renderer.get(), previous_target );

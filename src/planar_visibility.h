@@ -6,11 +6,61 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 
 #include "coordinates.h"
 
 namespace planar_visibility
 {
+// A batch of rays from one eye shares many empty rectangles. For each
+// column intersect the open vertical runs between it and the eye. Only
+// skip traversal when the entire bounding box (including corner contacts)
+// is clear. The caller supplies the exact transparency predicate.
+class clear_rectangles
+{
+    public:
+        template<typename Open>
+        clear_rectangles( int width, int height, double from_x, double from_y, const Open &open ) :
+            columns( width ) {
+            const int cx = std::floor( from_x );
+            const int cy = std::floor( from_y );
+            if( cx < 0 || cx >= width || cy < 0 || cy >= height ) {
+                return;
+            }
+            for( int direction : { -1, 1 } ) {
+                int low = 0;
+                int high = height;
+                for( int x = cx; x >= 0 && x < width; x += direction ) {
+                    if( !open( x, cy ) ) {
+                        break;
+                    }
+                    int first = cy;
+                    int last = cy + 1;
+                    while( first > low && open( x, first - 1 ) ) {
+                        --first;
+                    }
+                    while( last < high && open( x, last ) ) {
+                        ++last;
+                    }
+                    low = first;
+                    high = last;
+                    columns[x] = { low, high };
+                }
+            }
+        }
+
+        bool contains( int x, int y ) const {
+            return y >= columns[x].first && y < columns[x].last;
+        }
+
+    private:
+        struct span {
+            int first = 0;
+            int last = 0;
+        };
+        std::vector<span> columns;
+};
+
 // Same tie-breaking as the native 2-D Bresenham traversal. Neither end
 // tile blocks this ray. Allow the compiler to inline the transparency
 // check, instead of dispatching through std::function for every cell.

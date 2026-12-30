@@ -4366,12 +4366,20 @@ std::optional<tripoint_bub_ms> realtime::spell_followup_target( const spell &par
 
 // Fixed casts keep their original binding. Random casts have no binding
 // and apply the same checks to the actual occupant at the end of the timer.
+bool realtime::free_ground_target( const spell &sp )
+{
+    return sp.is_valid_target( spell_target::ground ) &&
+           ( sp.has_flag( spell_flag::TARGET_TELEPORT ) || sp.effect() == "summon" ||
+             sp.has_flag( spell_flag::NO_PROJECTILE ) || sp.has_flag( spell_flag::IGNORE_WALLS ) ) &&
+           !peer_dash( sp ) && sp.effect() != "recharge_vehicle";
+}
+
 static bool peer_target_valid( Character &who, const spell &sp, const tripoint_bub_ms &tile,
                                const std::string *binding, bool check_area )
 {
     auto &here = get_map();
     if( !here.inbounds( tile ) || !sp.is_target_in_range( who, tile ) ||
-        !realtime::sees_tile( who, here, tile ) ) {
+        ( !realtime::free_ground_target( sp ) && !realtime::sees_tile( who, here, tile ) ) ) {
         return false;
     }
     const auto *other = get_creature_tracker().creature_at( tile );
@@ -4426,7 +4434,8 @@ static bool peer_target_valid( Character &who, const spell &sp, const tripoint_b
 // A newcomer on the original tile must not inherit the cast.
 static bool aimed_target_valid( Character &who, const player_activity &job, const spell &sp )
 {
-    if( job.coords.size() != 1 || job.coords.front().z() != who.posz() || who.is_blind() ||
+    if( job.coords.size() != 1 || who.is_blind() ||
+        ( job.coords.front().z() != who.posz() && !realtime::free_ground_target( sp ) ) ||
         ( realtime::guest_at( who.pos_abs() ) != &who &&
           ( &get_avatar() != &who || !realtime::guest_at( job.coords.front() ) ) ) ||
         !realtime::peer_aimed_spell( sp ) ) {
@@ -4462,7 +4471,7 @@ static std::optional<tripoint_bub_ms> peer_random_target( Character &who, const 
 bool realtime::pointer_spell_target( Character &who, const spell &sp, const tripoint_bub_ms &tile )
 {
     const map &here = get_map();
-    if( !here.inbounds( tile ) || tile.z() != who.posz() ||
+    if( !here.inbounds( tile ) || ( tile.z() != who.posz() && !free_ground_target( sp ) ) ||
         rl_dist( who.pos_bub(), tile ) > sp.range( who ) || !sp.is_valid_target( who, tile ) ||
         ( !sp.is_valid_target( spell_target::ground ) && !who.sees( here, tile ) ) ) {
         return false;
@@ -4477,7 +4486,7 @@ bool realtime::pointer_spell_target( Character &who, const spell &sp, const trip
     if( peer_dash( sp ) ) {
         return !spell_dash_path( who, tile ).empty();
     }
-    if( !sp.has_flag( spell_flag::NO_PROJECTILE ) && tile != who.pos_bub() ) {
+    if( !free_ground_target( sp ) && !sp.has_flag( spell_flag::NO_PROJECTILE ) && tile != who.pos_bub() ) {
         for( const auto &point : line_to( who.pos_bub(), tile ) ) {
             if( here.impassable( point ) ) {
                 return false;
@@ -4636,7 +4645,7 @@ bool realtime::start_wand_cast( Character &who, const std::string &type, const s
                                 const tripoint_bub_ms &tile )
 {
     const auto sp = wand_spell( who, type );
-    if( !sp || sp->id().str() != id || who.is_blind() || who.is_mounted() || who.in_vehicle ||
+    if( !sp || sp->id().str() != id || who.is_blind() || who.is_mounted() ||
         who.is_hauling() || who.is_underwater() || who.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ||
         !pointer_spell_target( who, *sp, tile ) ) {
         return false;
@@ -4691,6 +4700,15 @@ bool realtime::bind_spell_monster( Character &who, std::uint64_t id )
 bool realtime::follow_spell_monster( Character &who )
 {
     auto &job = who.activity;
+    // Self casts travel with their caster. Ground and creature bindings remain
+    // absolute and are revalidated from the new position before payment.
+    if( job.id() == ACT_SPELLCASTING && job.get_str_value( 0 ) == "realtime_cast" &&
+        job.placement != who.pos_abs() ) {
+        if( job.coords.size() == 1 && job.coords.front() == job.placement && job.monsters.empty() ) {
+            job.coords.front() = who.pos_abs();
+        }
+        job.placement = who.pos_abs();
+    }
     if( job.monsters.empty() ) {
         return true;
     }
@@ -5134,7 +5152,7 @@ bool realtime::peer_magic_item( const Character &who, const item_location &sourc
 bool realtime::valid_peer_cast( Character &who, const player_activity &job )
 {
     if( !valid_spell_cast( who, job ) ||
-        who.in_vehicle || who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
+        who.is_mounted() || who.is_underwater() || who.is_hauling() ) {
         return false;
     }
     if( !job.targets.empty() ) {

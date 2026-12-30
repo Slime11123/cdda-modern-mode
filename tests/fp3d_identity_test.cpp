@@ -27,6 +27,7 @@
 #include "cata_tiles.h"
 #include "realtime_sight.h"
 #include "realtime_workbench.h"
+#include "realtime_corpse_work.h"
 #include "level_cache.h"
 #include "fp3d_peer_vehicles.h"
 #include "fp3d_net_channel.h"
@@ -298,6 +299,46 @@ TEST_CASE( "guest_vehicle_and_rider_share_the_pose_clock", "[direct_lobby][mp_ca
     CHECK( scene.vehicles.front().root_offset[0] == Approx( 1.0 ) );
     CHECK( car->root_offset[0] == 0.0f );
     CHECK( car->angle_degrees == 0.0f );
+}
+
+TEST_CASE( "guest_fast_driver_does_not_snap_to_a_late_map", "[direct_lobby][mp_car][mp_hybrid]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view view;
+    auto car = std::make_shared<fp3d_vehicle::vehicle_view>();
+    car->origin = tripoint_abs_ms( 10, 10, 0 );
+    car->render_identity = 17;
+    car->continuous = true;
+    view.terrain.vehicles.emplace( 17, car );
+    view.terrain.vehicle_tick = 100;
+    REQUIRE( view.apply_poses(
+                 R"({"tick":112,"version":49,"players":[{"id":3,"x":31.5,"y":10.5,"z":0,"name":"QA","left":false,"layers":["player_male"],"posture":64,"rider":[17,1,0]}],"chassis_motion":[[17,30.5,10.5,0,0,0,0]]})" ) );
+    const auto render = [&]() {
+        auto display = view.players;
+        view.project_vehicles( display, std::chrono::steady_clock::now() + std::chrono::seconds( 1 ) );
+        return display.front().x;
+    };
+    CHECK( render() == Approx( 31.5 ) );
+    CHECK( view.visual_chassis.at( 17 ).x == Approx( 30.5 ) );
+    CHECK( view.players.front().x == Approx( 31.5 ) );
+    SECTION( "a newer map owns a stopped vehicle even within 16 tiles" ) {
+        car->origin = tripoint_abs_ms( 29, 10, 0 );
+        view.terrain.vehicle_tick = 113;
+        CHECK( render() == Approx( 30.5 ) );
+    }
+    SECTION( "a changed pivot is not the same mount" ) {
+        car->pivot_x = 1;
+        CHECK( render() == Approx( 10.5 ) );
+    }
+    SECTION( "an unoccupied car does not bypass the distance guard" ) {
+        view.players.front().chassis = 0;
+        render();
+        CHECK( view.visual_chassis.at( 17 ).x == Approx( 10.5 ) );
+    }
+    SECTION( "an unversioned map cannot vouch for a distant sample" ) {
+        view.terrain.vehicle_tick = 0;
+        CHECK( render() == Approx( 11.5 ) );
+    }
 }
 
 TEST_CASE( "split_vehicle_packets_keep_separate_clocks_and_seated_offsets",
@@ -1208,6 +1249,36 @@ TEST_CASE( "multiplayer_tile_memory_is_character_specific", "[direct_lobby][mp_v
     CHECK( restored.cells.at( { 3, -4 } ).remembered );
     CHECK( restored.cells.at( { 3, -3 } ).vehicle == "vp_frame#vertical" );
     CHECK( restored.cells.at( { 3, -3 } ).rotation == 2 );
+}
+
+TEST_CASE( "guest_sparse_delta_rolls_back_tiles_and_lighting_together", "[mp_map][mp_view]" )
+{
+    fp3d_multiplayer::peer_map view;
+    std::string initial = R"({"base":0,"version":1,"z":0,"cells":[)";
+    for( int x = 0; x < 24; ++x ) {
+        if( x ) {
+            initial += ",";
+        }
+        initial += "[" + std::to_string( x ) + R"(,3,"t_floor",""])";
+    }
+    initial += R"(],"pixel_light":[[1,3,33],[5,3,99]]})";
+    REQUIRE( view.apply( initial, true ) );
+    const auto before = view.cells;
+    const std::string prefix = R"({"base":1,"version":2,"z":0,"cells":[[0,3],[1,3,"t_wall",""],[30,3,"t_floor",""]])";
+    CHECK_FALSE( view.apply( prefix +
+                            R"(,"pixel_light":[[5,3,10],[5,3,20],[1,3,70]],"lighting":[[5,3,1,1],[77,3,1,1]]})", false ) );
+    CHECK( view.version == 1 );
+    CHECK( view.cells == before );
+    CHECK( view.cells.at( { 5, 3 } ).pixel_light == 99 );
+    CHECK( view.cells.at( { 1, 3 } ).pixel_light == 33 );
+    CHECK( view.current_target( { 1, 3 }, 1 ) );
+    REQUIRE( view.apply( prefix + "}", false ) );
+    CHECK( view.cells.count( { 0, 3 } ) == 0 );
+    CHECK( view.cells.at( { 1, 3 } ).first == "t_wall" );
+    CHECK( view.cells.at( { 1, 3 } ).pixel_light == 33 );
+    CHECK( view.cells.at( { 30, 3 } ).first == "t_floor" );
+    CHECK( view.current_target( { 5, 3 }, 1 ) );
+    CHECK_FALSE( view.current_target( { 1, 3 }, 1 ) );
 }
 
 TEST_CASE( "multiplayer_lighting_changes_preserve_the_action_target", "[direct_lobby][mp_view]" )
@@ -8074,6 +8145,9 @@ TEST_CASE( "guest_corpse_consent_is_personal_and_specific_to_the_offer", "[mp_jo
     REQUIRE( found != panel.details.end() );
     const int slot = static_cast<int>( butcher_type::QUICK );
     REQUIRE( found->actions & ( inventory_snapshot::detail::butcher << slot ) );
+    REQUIRE( found->butcher_info.size() == realtime::butchery_preview_size );
+    CHECK_FALSE( found->butcher_info.front().empty() );
+    CHECK_FALSE( found->butcher_info[4 + 2 * slot].empty() );
     REQUIRE( ( ( found->butcher_warnings >> ( 2 * slot ) ) & 3 ) == 1 );
     CHECK( ( ( found->butcher_warnings >> ( 2 * static_cast<int>( butcher_type::DISMEMBER ) ) ) & 3 ) == 0 );
     const morale_type morale( "morale_butcher" );
@@ -20067,6 +20141,8 @@ TEST_CASE( "guest_workbench_binds_once_to_the_visible_mount",
         const auto components = obj.get_array( "components" );
         const auto targets = obj.get_array( "targets" );
         REQUIRE( targets.size() == rows.size() );
+        const auto details = obj.get_array( "work_details" );
+        REQUIRE( details.size() == rows.size() );
         REQUIRE( components.size() >= 1 );
         CHECK( obj.get_string( "car" ) == car->name );
         CHECK( obj.get_int( "mx" ) == 0 );
@@ -20084,6 +20160,9 @@ TEST_CASE( "guest_workbench_binds_once_to_the_visible_mount",
         for( const JsonArray row : rows ) {
             if( row.get_string( 0 ) == op && row.get_string( 1 ) == part ) {
                 REQUIRE( row[2].get_bool() == enabled );
+                if( op == "o" || op == "r" || op == "i" ) {
+                    CHECK_FALSE( details.get_string( i ).empty() );
+                }
                 if( op == "o" || op == "r" ) {
                     const int index = targets.get_int( i );
                     REQUIRE( index >= 0 );
@@ -20201,6 +20280,28 @@ TEST_CASE( "guest_workbench_binds_once_to_the_visible_mount",
             CHECK( here.i_at( from ).empty() );
             start( command, false );
         }
+    }
+    SECTION( "the guest can inspect a missing part without being able to install it" ) {
+        server.next_request = {};
+        const auto result = server.handle( guest, here,
+                                          R"({"verb":"vehicle_jobs","workbench":true,"request":1,"section":"i","search":"headlight","x":)" +
+                                          std::to_string( site.x() ) + R"(,"y":)" + std::to_string( site.y() ) + R"(,"z":0})" );
+        REQUIRE( result.find( "garage:" ) == 0 );
+        const auto obj = json_loader::from_string( result.substr( 7 ) ).get_object();
+        CHECK( obj.get_string( "section" ) == "i" );
+        const auto rows = obj.get_array( "rows" );
+        const auto info = obj.get_array( "work_details" );
+        REQUIRE( info.size() == rows.size() );
+        bool found = false;
+        for( size_t i = 0; i < rows.size(); ++i ) {
+            const auto row = rows.get_array( i );
+            if( row.get_string( 0 ) == "i" && row.get_string( 1 ) == "headlight" ) {
+                CHECK_FALSE( row[2].get_bool() );
+                CHECK_FALSE( info.get_string( i ).empty() );
+                found = true;
+            }
+        }
+        CHECK( found );
     }
     SECTION( "light heading is clockwise from east and belongs to this offer" ) {
         here.add_item_or_charges( from, item( itype_id( "car_headlight" ) ) );

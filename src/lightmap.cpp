@@ -972,6 +972,10 @@ void map::refresh_realtime_sight( const tripoint_bub_ms &origin, const avatar &v
     const int radius = MAX_VIEW_DISTANCE;
     const int end_x = std::min( my_MAPSIZE * SEEX, origin.x() + radius + 1 );
     const int end_y = std::min( my_MAPSIZE * SEEY, origin.y() + radius + 1 );
+    const planar_visibility::clear_rectangles air( my_MAPSIZE * SEEX, my_MAPSIZE * SEEY,
+    x0, y0, [&]( int x, int y ) {
+        return transparency[x][y] == LIGHT_TRANSPARENCY_OPEN_AIR;
+    } );
     // An eye shift within the tile cannot affect cells outside this square.
     // Camera, mirror and other-storey casts retain their own origins.
     for( int x = std::max( 0, origin.x() - radius ); x < end_x; ++x ) {
@@ -984,7 +988,10 @@ void map::refresh_realtime_sight( const tripoint_bub_ms &origin, const avatar &v
                 seen = LIGHT_TRANSPARENCY_SOLID;
                 continue;
             }
-            seen = realtime_direct_visibility( transparency, x0, y0, x, y, std::sqrt( squared ) );
+            const double distance = std::sqrt( squared );
+            seen = air.contains( x, y ) ?
+                   static_cast<float>( std::exp( -LIGHT_TRANSPARENCY_OPEN_AIR * distance ) ) :
+                   realtime_direct_visibility( transparency, x0, y0, x, y, distance );
         }
     }
     cache.seen_cache[origin.x()][origin.y()] = VISIBILITY_FULL;

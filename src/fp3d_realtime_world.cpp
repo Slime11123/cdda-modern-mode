@@ -384,7 +384,8 @@ std::vector<fp3d_quick_menu::entry> realtime_tile_entries( const avatar &actor, 
                 return true;
             case ACTION_GRAB:
                 return actor.get_grab_type() == object_type::NONE &&
-                       ( here.veh_at( tile ) || actor.in_vehicle || actor.is_hauling() );
+                       ( ( here.veh_at( tile ) && !realtime::hand_cart( here.veh_at( tile )->vehicle() ) ) ||
+                         actor.in_vehicle || actor.is_hauling() );
             case ACTION_CONTROL_VEHICLE:
                 return !vehicle_controls;
             default:
@@ -651,12 +652,16 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
     return feedback;
 }
 
-std::optional<tripoint_bub_ms> spell_pointer( map &here, int range )
+std::optional<tripoint_bub_ms> spell_pointer_base( map &here, int range )
 {
     const auto &mode = fp3d_spell_mode::selected;
     if( mode && mode->locked_monster ) {
         const auto *mon = realtime::visible_spell_monster( get_avatar(), mode->locked_monster );
         return mon ? std::optional<tripoint_bub_ms>( mon->pos_bub() ) : std::nullopt;
+    }
+    if( mode && mode->layer_aim && fp3d_compositor::view_3d() ) {
+        const auto tile = fp3d_compositor::spell_floor_target( range );
+        return tile ? std::optional<tripoint_bub_ms>( here.get_bub( *tile ) ) : std::nullopt;
     }
     if( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) {
         const auto tile = fp3d_compositor::firing_target( range );
@@ -675,13 +680,23 @@ std::optional<tripoint_bub_ms> spell_pointer( map &here, int range )
     return tile ? std::optional<tripoint_bub_ms>( here.get_bub( *tile ) ) : std::nullopt;
 }
 
+std::optional<tripoint_bub_ms> spell_pointer( map &here, int range )
+{
+    auto tile = spell_pointer_base( here, range );
+    const auto &mode = fp3d_spell_mode::selected;
+    if( tile && mode && mode->layer_aim ) {
+        tile->z() = get_avatar().posz() + mode->layer;
+    }
+    return tile;
+}
+
 } // namespace
 
 bool fp3d_spell_mode::begin_pointer_spell( avatar &who, const std::string &name,
         const std::optional<tripoint_bub_ms> &pointer )
 {
     const spell_id id( name );
-    if( who.in_vehicle || !id.is_valid() ) {
+    if( !id.is_valid() ) {
         return false;
     }
     map &here = get_map();
@@ -974,7 +989,9 @@ bool game::run_realtime_world( int day_minutes )
     fp3d_realtime_sct::clock combat_text_clock;
     SCT.vSCT.clear();
     fp3d_spell_mode::selected.reset();
-    fp3d_spell_mode::shortcuts = {};
+    fp3d_spell_mode::load_shortcuts( world_generator->active_world ?
+                                    "local/" + world_generator->active_world->world_name + "/" + u.get_save_id() :
+                                    std::string() );
     fp3d_spell_fx::reset();
     std::string held_spell;
     wall_clock::time_point next_spell_stats{};
@@ -1654,6 +1671,8 @@ bool game::run_realtime_world( int day_minutes )
             chosen_spell->price = std::to_string( chosen_spell->cost ) + " " + sp.energy_string();
             next_spell_stats = frame_start + std::chrono::milliseconds( 250 );
         }
+        fp3d_spell_mode::sample_layer( input.focused && input.aim_held && !panel && !tile_menu &&
+                                      !fp3d_multiplayer::chat::typing(), u.posz() );
         auto &spell_buttons = fp3d_spell_mode::buttons;
         spell_buttons.sample( input.primary_pressed, input.primary_held, chosen_spell && input.primary_with_aim );
         modern_throw::preview_range = !chosen_spell && can_throw && input.aim_held ? u.throw_range( *throwable ) : 0;
@@ -2293,7 +2312,7 @@ bool game::run_realtime_world( int day_minutes )
                 if( input.cancel_pressed && !u.activity ) {
                     chosen_spell.reset();
                 } else if( chosen_spell && input.aim_held && input.primary_with_aim && input.primary_pressed &&
-                           !input.cancel_pressed && !moving && !u.in_vehicle &&
+                           !input.cancel_pressed &&
                            !fp3d_multiplayer::chat::typing() && authority.can_start_interaction() ) {
                     authority.cancel_local_travel();
                     const auto tile = chosen_spell->automatic && !realtime::script_aim( chosen_spell->id ) ?
@@ -2554,7 +2573,7 @@ bool game::run_realtime_world( int day_minutes )
         if( !held_spell.empty() ) {
             if( u.activity.id().str() != "ACT_SPELLCASTING" || u.activity.name != held_spell ) {
                 held_spell.clear();
-            } else if( !spell_aim || !input.primary_held || moving || input.cancel_pressed ||
+            } else if( !spell_aim || !input.primary_held || input.cancel_pressed ||
                        chosen_spell->id != held_spell ) {
                 u.cancel_activity();
                 held_spell.clear();
@@ -3148,7 +3167,7 @@ bool game::run_realtime_world( int day_minutes )
             publish_presentation( false );
             auto entries = fp3d_quick_menu::entries( false );
             entries.push_back( { fp3d_ui::text( "Held item", "手上物品" ),
-                                fp3d_ui::text( "Drop or stow the wielded item.", "放下手上物品或放入随身容器。" ),
+                                fp3d_ui::text( "Quick wield, use, drop or stow an item.", "快速持握、使用、放下或收纳物品。" ),
                                 ACTION_NULL, "FP3D_HELD_ITEM" } );
             if( fp3d_modern_ui::magiclysm_enabled() ) {
                 entries.push_back( { fp3d_ui::text( "Magiclysm", "大魔法" ),

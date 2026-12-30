@@ -94,6 +94,7 @@
 #include "json.h"
 #include "json_loader.h"
 #include "itype.h"
+#include "realtime_mana.h"
 #include "iuse_actor.h"
 #include "level_cache.h"
 #include "lightmap.h"
@@ -1064,6 +1065,58 @@ static void recover_lost_seat( map &area, avatar &rider )
     }
 }
 
+// A single-mount rolling cart translates with the walker. Do not board it,
+// or let the native collision of the basket block the pushing player.
+static bool cart_step( map &here, avatar &who, const tripoint_abs_ms &goal )
+{
+    const auto origin = who.pos_abs();
+    const auto src = origin + who.grab_point;
+    const auto vp = here.veh_at( src );
+    if( !vp || !hand_cart( vp->vehicle() ) || !vp->vehicle().is_owned_by( who, true ) ||
+        who.in_vehicle || who.is_mounted() || who.is_hauling() ||
+        src.z() != origin.z() || square_dist( origin, src ) != 1 ) {
+        who.grab( object_type::NONE );
+        return false;
+    }
+    vehicle &cart = vp->vehicle();
+    const auto delta = goal - origin;
+    const auto clear = [&]( const tripoint_abs_ms &p ) {
+        if( !here.inbounds( p ) ) {
+            return false;
+        }
+        const auto t = here.get_bub( p );
+        const auto other = get_creature_tracker().creature_at( p );
+        return ( !other || other == &who ) && ( !here.veh_at( p ) || p == src ) &&
+               here.move_cost( t, &cart ) > 0 && guest_floor( here, t ) &&
+               !here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, t ) &&
+               !here.has_flag( ter_furn_flag::TFLAG_RAMP_UP, t ) &&
+               !here.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, t ) &&
+               !here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, t );
+    };
+    if( delta.z() || !clear( goal ) || !clear( src + delta ) ||
+        ( delta.x() && delta.y() && ( !clear( src + tripoint_rel_ms( delta.x(), 0, 0 ) ) ||
+                                      !clear( src + tripoint_rel_ms( 0, delta.y(), 0 ) ) ) ) ) {
+        return false;
+    }
+    std::vector<Creature *> bodies;
+    get_creature_tracker().projected_occupants( src + delta, bodies );
+    for( const Creature *other : bodies ) {
+        if( other && other != &who && !other->is_dead_state() && !other->is_hallucination() ) {
+            return false;
+        }
+    }
+    for( int i = 0; i < cart.part_count(); ++i ) {
+        cart.part( i ).precalc[1] = cart.part( i ).precalc[0];
+    }
+    cart.pivot_anchor[1] = cart.pivot_anchor[0];
+    cart.pivot_rotation[1] = cart.pivot_rotation[0];
+    if( !here.displace_vehicle( cart, delta, true, {}, true ) ) {
+        return false;
+    }
+    cart.realtime_pose.reset();
+    return true;
+}
+
 class foot_collision : public collision_map
 {
     public:
@@ -1071,10 +1124,16 @@ class foot_collision : public collision_map
             here( here ), actor( actor ), native( here ), allow_swim( allow_swim ) {}
 
         bool blocks_actor( int x, int y, int z ) const override {
+            const tripoint_abs_ms abs( x, y, z );
+            if( actor.get_grab_type() == object_type::VEHICLE && actor.pos_abs() + actor.grab_point == abs ) {
+                const auto vp = here.veh_at( abs );
+                if( vp && hand_cart( vp->vehicle() ) ) {
+                    return here.move_cost( here.get_bub( abs ), &vp->vehicle() ) == 0;
+                }
+            }
             if( native.blocks_actor( x, y, z ) ) {
                 return true;
             }
-            const tripoint_abs_ms abs( x, y, z );
             const tripoint_bub_ms tile = here.get_bub( abs );
             // Native passability already handles closed doors and solid parts.
             // A stationary vehicle's open doorway, aisle, or free seat is walkable.
@@ -3696,7 +3755,7 @@ void native_player_simulation::detach_guest( player_id endpoint )
             const swap_map context( guest_map( endpoint ) );
             body.stop_hauling();
         }
-        if( body.get_grab_type() == object_type::FURNITURE || body.activity.id() == furniture_activity ) {
+        if( body.get_grab_type() != object_type::NONE || body.activity.id() == furniture_activity ) {
             const swap_map context( guest_map( endpoint ) );
             if( body.activity.id() == furniture_activity ) {
                 body.cancel_activity();
@@ -4288,6 +4347,45 @@ static bool guest_step_allowed( avatar &body, std::chrono::milliseconds now,
     return false;
 }
 
+bool native_player_simulation::saddle_input::held( const avatar &rider,
+        const movement_intent &intent, std::chrono::milliseconds elapsed )
+{
+    if( !rider.in_vehicle || rider.controlling_vehicle || direction != point( intent.x, intent.y ) ) {
+        direction = point::zero;
+    }
+    if( direction == point::zero ) {
+        return false;
+    }
+    if( crossing ) {
+        *crossing -= elapsed;
+        if( crossing->count() <= 0 ) {
+            direction = point::zero;
+            return false;
+        }
+    }
+    return true;
+}
+
+void native_player_simulation::saddle_input::boarded( map &area, const avatar &rider,
+        const movement_intent &intent )
+{
+    const vehicle *veh = passenger_vehicle( area, rider );
+    const int seat = veh ? passenger_seat( *veh, rider ) : -1;
+    if( !veh || !cycle_saddle( *veh, seat ) ) {
+        return;
+    }
+    direction = point( intent.x, intent.y );
+    crossing.reset();
+    // Allow a sustained walk across a bike with a clear far side. Against
+    // a pannier the same input must not eject the rider back toward entry.
+    const double angle = ( intent.heading_degrees - ground_vehicle_pose( *veh ).heading ) * pi / 180.;
+    const double right = intent.x * std::sin( angle ) + intent.y * std::cos( angle );
+    const auto across = veh->part( seat ).mount + point_rel_ms( 0, right > 0 ? 1 : -1 );
+    if( std::abs( right ) > .01 && veh->parts_at_relative( across, true ).empty() ) {
+        crossing = std::chrono::milliseconds( 400 );
+    }
+}
+
 void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         std::chrono::milliseconds base_work_elapsed,
         std::chrono::milliseconds game_elapsed )
@@ -4422,7 +4520,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         // chassis once even while the driver's hands are busy. Keep braking.
         bool stepped_while_busy = false;
         if( body.activity && body.activity.id() != autodrive_activity &&
-            body.activity.id() != start_engines_activity ) {
+            body.activity.id() != casting_activity && body.activity.id() != start_engines_activity ) {
             if( vehicle *veh = driven_vehicle( area, body ) ) {
                 movement_intent busy;
                 busy.brake = input->movement.brake &&
@@ -4481,7 +4579,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             continue;
         }
         if( combat.cancel_pressed && ( body.activity.id() == furniture_activity ||
-                                        ( !body.activity && body.get_grab_type() == object_type::FURNITURE ) ) ) {
+                                        ( !body.activity && body.get_grab_type() != object_type::NONE ) ) ) {
             if( body.activity ) {
                 body.cancel_activity();
             } else {
@@ -4506,7 +4604,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             continue;
         }
         const bool stop_site = combat.cancel_pressed && is_realtime_site_work( body.activity );
-        if( body.activity && body.activity.id() != furniture_activity &&
+        if( body.activity && body.activity.id() != furniture_activity && body.activity.id() != casting_activity &&
             ( stop_site || ( !instant_driver_start( body ) &&
                              ( input->movement.x || input->movement.y ) &&
                              remote.sequence != input->acknowledged_sequence ) ) &&
@@ -4583,7 +4681,9 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                     remote.work_credit = 0;
                 }
             }
-            continue;
+            if( body.activity.id() != casting_activity ) {
+                continue;
+            }
         }
         if( body.activity.id() == pull_activity ) {
             if( combat.cancel_pressed || !valid_pull( body ) || body.in_vehicle || body.is_mounted() ) {
@@ -5285,7 +5385,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             pay_furniture_work( body, work_elapsed, remote.work_credit );
         } else if( body.activity.id() == start_engines_activity ) {
             advance_ignition( body, area, work_elapsed, remote.work_credit );
-        } else {
+        } else if( body.activity.id() != casting_activity ) {
             remote.work_credit = 0;
         }
         remote.work_time = {};
@@ -5328,6 +5428,9 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                                   previous_deadline != remote.action.next_attack;
         }
         const auto &intent = input->movement;
+        if( remote.saddle.held( body, intent, elapsed ) ) {
+            continue;
+        }
         if( driving ) {
             // Steering already consumed the axes. Keep posture and attacks independent.
             const auto &mode = requested_stance( intent.stance );
@@ -5484,7 +5587,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 remote.stop_travel();
             }
             vehicle *car = passenger_vehicle( area, body );
-            if( !car || !norm || body.activity || body.is_mounted() || body.has_flag( cannot_move ) ||
+            if( !car || !norm || ( body.activity && body.activity.id() != casting_activity ) || body.is_mounted() || body.has_flag( cannot_move ) ||
                 core.time().action_time < remote.move_ready ||
                 !guest_step_allowed( body, core.time().action_time, remote.move_ready ) ) {
                 continue;
@@ -5498,6 +5601,11 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                                  std::remainder( intent.heading_degrees, 360.0 ) * pi / 180.0;
             const double dx = ( mx * std::cos( angle ) - my * std::sin( angle ) ) / norm;
             const double dy = ( mx * std::sin( angle ) + my * std::cos( angle ) ) / norm;
+            if( !remote.boarding && dismount_cycle( area, body, *car, dx, dy ) ) {
+                core.set_position( remote.entity, saved_position( body ) );
+                actor_pose_changed = true;
+                continue;
+            }
             if( !remote.boarding && !vehicle_in_motion( *car ) && !cabin_stride( *car, body, dx, dy ) ) {
                 // A guest used to run only the cabin solver, which deliberately
                 // stops at the last boardable mount even when the edge is open.
@@ -5540,7 +5648,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             continue;
         }
         const bool furniture = body.activity.id() == furniture_activity;
-        if( ( !furniture && ( norm == 0 || body.activity ) ) || body.is_mounted() ||
+        if( ( !furniture && ( norm == 0 || ( body.activity && body.activity.id() != casting_activity ) ) ) || body.is_mounted() ||
             body.has_flag( cannot_move ) || core.time().action_time < remote.move_ready ) {
             continue;
         }
@@ -5551,8 +5659,9 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                              std::remainder( intent.heading_degrees, 360.0 ) * pi / 180.0 : 0.;
         double dx = mx * std::cos( angle ) - my * std::sin( angle );
         double dy = mx * std::sin( angle ) + my * std::cos( angle );
-        const bool grabbing = furniture || body.get_grab_type() == object_type::FURNITURE;
-        if( grabbing ) {
+        const bool cart = body.get_grab_type() == object_type::VEHICLE;
+        const bool grabbing = cart || furniture || body.get_grab_type() == object_type::FURNITURE;
+        if( grabbing && !cart ) {
             if( !furniture_step_for( owner, area, body, previous, dx, dy, core.time().action_time,
                                      remote.move_ready, remote.work_credit ) ) {
                 continue;
@@ -5579,7 +5688,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                                  !remote.loot && !remote.approach && !remote.boarding && remote.trip.empty() &&
                                  !grabbing && !body.activity && !body.is_hauling() &&
                                  open_drop( area, area.get_bub( remote.route.front() ) );
-        if( manual_swim && !swimming && walk_into_angled_door( area, body, dx * distance, dy * distance ) ) {
+        if( manual_swim && !swimming && walk_onto_vehicle( area, body, dx * distance, dy * distance ) ) {
+            remote.saddle.boarded( area, body, intent );
             core.set_position( remote.entity, saved_position( body ) );
             actor_pose_changed = true;
             continue;
@@ -5645,6 +5755,10 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 actor_pose_changed = true;
                 continue;
             }
+            if( cart && !cart_step( area, body, tile ) ) {
+                core.set_position( remote.entity, previous );
+                continue;
+            }
             // Transfer to the passenger solver on the first open mount, not
             // just at the destination. Never walk through the car as a free actor.
             if( area.inbounds( tile ) && area.veh_at( tile ) ) {
@@ -5660,7 +5774,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                     board_realtime_passenger( area, body, entry->vehicle(), p ) ) {
                     // Keep the actual stride at the threshold. The mount
                     // centre may still be half a tile ahead of the rider.
-                    if( body.pos_abs() == tile ) {
+                    remote.saddle.boarded( area, body, intent );
+                    if( body.pos_abs() == tile && !cycle_saddle( entry->vehicle(), entry->part_index() ) ) {
                         save_position( body, *next );
                     }
                     remote.route.clear();
@@ -8145,6 +8260,9 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
         core.set_position( actor_id, previous );
     }
     const player_state input = core.player_input( player ).value();
+    if( local_saddle.held( actor, input.movement, elapsed ) ) {
+        return;
+    }
     double move_x = input.movement.x;
     double move_y = input.movement.y;
     double heading = input.movement.heading_degrees;
@@ -8318,7 +8436,7 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
     if( actor.is_dead_state() || actor.in_sleep_state() || actor.controlling_vehicle ||
         ( actor.in_vehicle && !cabin ) ||
         activity_move_credit < 0 ||
-        ( actor.activity && actor.activity.id() != furniture_activity &&
+        ( actor.activity && actor.activity.id() != furniture_activity && actor.activity.id() != casting_activity &&
           ( actor.activity.id() != reload_activity || actor.is_hauling() ||
             actor.get_grab_type() != object_type::NONE ) ) ) {
         return;
@@ -8338,7 +8456,8 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
             core.set_position( mount_id, previous );
         }
     }
-    const bool furniture_step = actor.get_grab_type() != object_type::NONE ||
+    const bool cart = actor.get_grab_type() == object_type::VEHICLE;
+    const bool furniture_step = ( !cart && actor.get_grab_type() != object_type::NONE ) ||
                                 actor.activity.id() == furniture_activity;
     if( furniture_step ) {
         const double yaw = std::remainder( heading, 360.0 ) * pi / 180.0;
@@ -8399,6 +8518,12 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
     const double unit_y = ( move_x * std::sin( angle ) + move_y * std::cos( angle ) ) / norm;
     const tripoint_bub_ms current = here.get_bub( previous_tile );
     if( cabin && !cabin_step && travel_route.empty() ) {
+        if( dismount_cycle( here, actor, *cabin, unit_x, unit_y ) ) {
+            core.set_position( actor_id, saved_position( actor ) );
+            owner.update_map( actor );
+            actor_pose_changed = true;
+            return;
+        }
         cabin_step = cabin_stride( *cabin, actor, unit_x, unit_y );
     }
     const int base_cost = 50 * ( cabin_step ?
@@ -8456,7 +8581,8 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
         next = saved_position( actor );
         core.set_position( actor_id, *next );
     } else if( travel_route.empty() && !actor.activity && !swimming &&
-               walk_into_angled_door( here, actor, unit_x * distance, unit_y * distance ) ) {
+               walk_onto_vehicle( here, actor, unit_x * distance, unit_y * distance ) ) {
+        local_saddle.boarded( here, actor, input.movement );
         cabin_step = true;
         next = saved_position( actor );
         core.set_position( actor_id, *next );
@@ -8478,6 +8604,10 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
             core.set_position( mount_id, previous );
         }
     };
+    if( cart && tile != previous_tile && !cart_step( here, actor, tile ) ) {
+        reject_step();
+        return;
+    }
     if( !cabin_step && tile != previous_tile ) {
         if( const int dz = ramp_step( here, tile ) ) {
             next->z += dz;
@@ -8553,6 +8683,9 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
             }
         } else {
             owner.place_player( here.get_bub( tile ), true );
+            if( !cabin && actor.in_vehicle ) {
+                local_saddle.boarded( here, actor, input.movement );
+            }
         }
         if( actor.pos_abs() != previous_tile ) {
             if( !swim_step ) {
@@ -8665,7 +8798,7 @@ void native_player_simulation::update_activity( const combat_intent &input,
     }
     const bool moving_to_interrupt = actor.activity && !actor.in_sleep_state() &&
                                      !instant_driver_start( actor ) &&
-                                     actor.activity.id() != reload_activity &&
+                                     actor.activity.id() != reload_activity && actor.activity.id() != casting_activity &&
                                      actor.activity.id() != furniture_activity &&
                                      !( actor.activity.id() == move_items_activity &&
                                         actor.activity.get_str_value( 0 ) == "realtime_haul" ) &&
@@ -8700,10 +8833,11 @@ void native_player_simulation::update_activity( const combat_intent &input,
             return;
         }
         const item_location weapon = actor.get_wielded_item();
-        if( !weapon || !weapon->is_gun() ) {
+        if( !weapon || ( !weapon->is_gun() && !mana_wand( *weapon->type ) &&
+                         !mana_crystal( *weapon->type ) ) ) {
             return;
         }
-        const gun_mode mode = weapon->gun_current_mode();
+        const gun_mode mode = weapon->is_gun() ? weapon->gun_current_mode() : gun_mode();
         const item_location reloadable = mode && !mode.melee() && mode.target != &*weapon ?
                                          item_location( weapon, mode.target ) : weapon;
         std::vector<item::reload_option> options;

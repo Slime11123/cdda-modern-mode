@@ -41,6 +41,16 @@ if (ENABLE_FP3D)
     # Enable modern ImGui mod manager in both mod_manager_ui.cpp and worldfactory.cpp
     set_property(SOURCE mod_manager_ui.cpp worldfactory.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS ENABLE_FP3D)
+    # The minimap uses the same simulation generation as the realtime tile renderer.
+    set_property(SOURCE pixel_minimap.cpp APPEND PROPERTY COMPILE_DEFINITIONS ENABLE_FP3D)
+    # Keep the small-memory MinGW release build for the rest of the game, but
+    # allow inlining and vectorization in the measured frame-critical loops.
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_FLAGS_RELEASE MATCHES "(^| )-O1( |$)")
+        set_property(SOURCE lightmap.cpp map.cpp cata_tiles.cpp pixel_minimap.cpp
+            fp3d_snapshot.cpp fp3d_compositor.cpp fp3d_iris_block_light.cpp
+            fp3d_peer_view.cpp fp3d_peer_scene.cpp fp3d_admission.cpp sdltiles.cpp
+            APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>")
+    endif()
     # The native screens only need the optional menu adapter, not the 3D simulation.
     set_property(SOURCE advanced_inv.cpp armor_layers.cpp auto_note.cpp auto_pickup.cpp
         bodygraph.cpp character.cpp color.cpp computer_session.cpp diary_ui.cpp

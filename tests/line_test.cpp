@@ -466,6 +466,30 @@ TEST_CASE( "coord_point_line_to_consistency", "[point][coords][line]" )
     }
 }
 
+TEST_CASE( "realtime_open_rectangles_preserve_fractional_rays", "[line][realtime][nogame]" )
+{
+    constexpr double air = 0.04;
+    for( int barrier : { -1, 0, 1, 3, 6 } ) {
+        const auto extinction = [&]( int x, int y ) {
+            return x != barrier || y == 2 ? air : y < 2 ? 0.0 : 0.4;
+        };
+        for( double eye : { 0.01, 1.0, 2.5, 4.97 } ) {
+            const auto open = [&]( int x, int y ) { return extinction( x, y ) == air; };
+            const planar_visibility::clear_rectangles region( 7, 5, eye, 2.5, open );
+            CHECK( region.contains( 6, 2 ) );
+            for( int x = 0; x < 7; ++x ) {
+                for( int y = 0; y < 5; ++y ) {
+                    if( region.contains( x, y ) ) {
+                        CHECK( planar_visibility::optical_depth( eye, 2.5, x + 0.5, y + 0.5, 1.0, air,
+                                extinction ) == air );
+                        CHECK( planar_visibility::clear_between( eye, 2.5, x + 0.5, y + 0.5, open ) );
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE( "realtime_optical_depth_tracks_fractional_paths", "[line][realtime][nogame]" )
 {
     using planar_visibility::optical_depth;

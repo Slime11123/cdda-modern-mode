@@ -274,10 +274,17 @@ std::unordered_set<tripoint_abs_ms> monster_cutaway_walls(
         // in front of an already-visible monster are shortened.
         const float end = length * std::min( 1.f,
                           ( level + fp3d_camera::floor_height - body ) / ( eye.height - body ) );
+        auto previous = monster.position;
         for( float distance = .25f; distance < std::min( end, 6.f ); distance += .25f ) {
             const auto position = monster.position + tripoint_rel_ms(
                                       static_cast<int>( std::lround( dx * distance / length ) ),
                                       static_cast<int>( std::lround( dz * distance / length ) ), 0 );
+            // Preserve all quarter-tile samples and rounding at corners. A
+            // second sample of the same wall cannot change the cutaway set.
+            if( position == previous ) {
+                continue;
+            }
+            previous = position;
             const auto *tile = cell_at( position );
             if( position != monster.position && tile && tile->kind == fp3d_snapshot::terrain_kind::wall ) {
                 walls.insert( position );

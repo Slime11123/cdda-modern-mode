@@ -805,7 +805,13 @@ static void write_atlas( JsonOut &out, const inventory_session &session, const a
         out.write( p );
         out.write( terrain.id().str() );
         out.write( note );
-        if( vision != om_vision_level::full ) {
+        const auto vehicles = fp3d_map::tracked_vehicles( p );
+        if( !vehicles.empty() ) {
+            out.write( route.count( p ) != 0 );
+            out.write( static_cast<int>( vision ) );
+            out.write( vehicles );
+            bytes += vehicles.size() * 6;
+        } else if( vision != om_vision_level::full ) {
             out.write( route.count( p ) != 0 );
             out.write( static_cast<int>( vision ) );
         } else if( route.count( p ) ) {
@@ -1457,7 +1463,8 @@ static std::optional<inventory_session::operation_offer> operation_for(
     return plan;
 }
 
-static int corpse_actions( avatar &viewer, const item_location &loc )
+static int corpse_actions( avatar &viewer, const item_location &loc,
+                           std::vector<std::string> *preview = nullptr )
 {
     using detail = inventory_snapshot::detail;
     if( !loc->is_corpse() || loc.where() != item_location::type::map || viewer.in_vehicle ||
@@ -1471,7 +1478,7 @@ static int corpse_actions( avatar &viewer, const item_location &loc )
     }
     static_assert( static_cast<int>( butcher_type::NUM_TYPES ) == 8 );
     return ( loc->can_revive() ? detail::pulp : 0 ) |
-           ( realtime::butchery_options( viewer, *loc ) * detail::butcher );
+           ( realtime::butchery_options( viewer, *loc, preview ) * detail::butcher );
 }
 
 static std::shared_ptr<deployment_offer> offer_deployment( avatar &who, map &here,
@@ -5059,6 +5066,39 @@ static void write_item_choices( JsonOut &out, avatar &viewer, map &here,
     out.end_array();
     out.member( "item_choices" );
     out.start_array();
+    // list_ammo scans the entire pile. Invert its results once per carried
+    // device instead of repeating that scan for each stack (including sinew).
+    std::vector<std::vector<int>> reloads( items.size() );
+    if( std::any_of( items.begin(), items.end(), []( const item_location &it ) {
+        return it->is_ammo() || it->is_magazine();
+    } ) ) {
+        for( const auto &dest : viewer.all_items_loc() ) {
+            const auto row = indices.find( dest.get_item() );
+            if( row == indices.end() || !( dest->is_magazine() || dest->is_gun() || dest->is_tool() ) ||
+                !dest.held_by( viewer ) || !dest->is_owned_by( viewer, true ) ||
+                !fp3d_inventory::accessible( dest, viewer, here ) ) {
+                continue;
+            }
+            std::vector<item::reload_option> choices;
+            viewer.list_ammo( dest, choices, true );
+            for( const auto &choice : choices ) {
+                if( !choice || !choice.ammo || choice.ammo == dest ) {
+                    continue;
+                }
+                const auto source = indices.find( choice.ammo.get_item() );
+                if( source == indices.end() || !( choice.ammo->is_ammo() || choice.ammo->is_magazine() ) ||
+                    !choice.ammo->is_owned_by( viewer, true ) ||
+                    !fp3d_inventory::accessible( choice.ammo, viewer, here ) ||
+                    !fp3d_inventory::accessible( choice.target, viewer, here ) ) {
+                    continue;
+                }
+                auto &targets = reloads[source->second];
+                if( targets.empty() || targets.back() != row->second ) {
+                    targets.push_back( row->second );
+                }
+            }
+        }
+    }
     size_t reload_budget = 2048;
     for( size_t i = 0; i < items.size(); ++i ) {
         const auto &loc = items[i];
@@ -5075,16 +5115,12 @@ static void write_item_choices( JsonOut &out, avatar &viewer, map &here,
         out.write( loc->damage_indicator() + loc->degradation_symbol() );
         out.end_array();
         out.start_array();
-        if( reload_budget && ( loc->is_ammo() || loc->is_magazine() ) ) {
-            for( const auto &dest : fp3d_inventory::realtime_reload_targets( loc, viewer, here ) ) {
-                const auto target = indices.find( dest.get_item() );
-                if( target != indices.end() ) {
-                    out.write( target->second );
-                    if( --reload_budget == 0 ) {
-                        break;
-                    }
-                }
+        for( int target : reloads[i] ) {
+            if( !reload_budget ) {
+                break;
             }
+            out.write( target );
+            --reload_budget;
         }
         out.end_array();
         if( get_creature_tracker().continuous_projection() && loc->is_container() &&
@@ -5168,6 +5204,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
     std::map<const item *, int> ids;
     std::vector<int> lights;
     std::vector<std::pair<int, int>> disassembly_steps;
+    std::vector<std::pair<int, std::vector<std::string>>> butcher_info;
     std::vector<int> busy_corpses;
     std::vector<int> activatable_rows;
     // Keep selected stacks on screen with their pocket chains. Use the current
@@ -5323,7 +5360,11 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 disassembly_steps.emplace_back( static_cast<int>( items.size() - 1 ), step );
             }
         }
-        const int corpse = corpse_actions( viewer, loc );
+        std::vector<std::string> preview;
+        const int corpse = corpse_actions( viewer, loc, &preview );
+        if( !preview.empty() ) {
+            butcher_info.emplace_back( static_cast<int>( items.size() - 1 ), std::move( preview ) );
+        }
         out.write( actions | corpse |
                    zone_actions( viewer, loc ) |
                    ( outfits.count( static_cast<int>( items.size() - 1 ) ) ? inventory_snapshot::detail::outfit : 0 ) |
@@ -5356,6 +5397,9 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.end_array();
     }
     out.end_array();
+    if( !butcher_info.empty() ) {
+        out.member( "butcher_info", butcher_info );
+    }
     out.member( "activatable_rows", activatable_rows );
     out.member( "stamina", fp3d_hud::stamina_text( viewer ) );
     if( !selected_rows.empty() ) {
@@ -9877,6 +9921,26 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
             details[index].haulable = true;
         }
     }
+    if( obj.has_member( "butcher_info" ) ) {
+        for( JsonArray row : obj.get_array( "butcher_info" ) ) {
+            if( row.size() != 2 ) {
+                return false;
+            }
+            const int index = row.get_int( 0 );
+            const JsonArray info = row.get_array( 1 );
+            if( index < 0 || static_cast<size_t>( index ) >= details.size() ||
+                !view.entries[index].nearby || details[index].sprite != "corpse" ||
+                !details[index].butcher_info.empty() || info.size() != realtime::butchery_preview_size ) {
+                return false;
+            }
+            for( const std::string str : info ) {
+                if( str.size() > 8192 ) {
+                    return false;
+                }
+                details[index].butcher_info.push_back( str );
+            }
+        }
+    }
     if( obj.has_member( "busy_corpses" ) ) {
         const auto rows = obj.get_array( "busy_corpses" );
         if( rows.size() > details.size() ) {
@@ -10771,7 +10835,7 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
     const auto survey = obj.has_member( "survey" ) ? obj.get_member( "survey" ).get_uint64() : 0;
     for( const JsonArray row : obj.get_array( "atlas" ) ) {
         fp3d_map::cell cell;
-        if( ( row.size() < 3 || row.size() > 5 ) || atlas.size() >= 512 || !row.read( 0, cell.position ) ||
+        if( ( row.size() < 3 || row.size() > 6 ) || atlas.size() >= 512 || !row.read( 0, cell.position ) ||
             !atlas_bounds( cell.position, radius ) || cell.position.z() != center.z() || row.get_string( 2 ).size() > 512 ) {
             return false;
         }
@@ -10786,7 +10850,7 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
             return false;
         }
         terrain_ids.emplace( cell.position, terrain.id() );
-        const int level = row.size() == 5 ? row.get_int( 4 ) : static_cast<int>( om_vision_level::full );
+        const int level = row.size() >= 5 ? row.get_int( 4 ) : static_cast<int>( om_vision_level::full );
         if( level <= 0 || level >= static_cast<int>( om_vision_level::last ) ) {
             return false;
         }
@@ -10798,6 +10862,12 @@ static bool read_atlas_rows( const JsonObject &obj, inventory_snapshot &target,
         cell.tileset_id = terrain->get_tileset_id( vision );
         cell.color = terrain->get_color( vision );
         cell.route = row.size() >= 4 && row[3].get_bool();
+        if( row.size() == 6 ) {
+            cell.vehicles = row.get_string( 5 );
+            if( cell.vehicles.size() > 1024 ) {
+                return false;
+            }
+        }
         cell.note_text = row.get_string( 2 );
         cell.note = fp3d_map::marker_label( cell.note_text );
         if( !atlas.emplace( cell.position, cell ).second ) {

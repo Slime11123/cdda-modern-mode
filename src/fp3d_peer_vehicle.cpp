@@ -30,6 +30,9 @@
 #include "map.h"
 #include "output.h"
 #include "realtime_vehicle.h"
+#include "realtime_work_display.h"
+#include "skill.h"
+#include "cata_utility.h"
 #include "veh_utils.h"
 #include "veh_type.h"
 #include "vehicle.h"
@@ -810,6 +813,13 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
     const tripoint_abs_ms site( obj.get_int( "x" ), obj.get_int( "y" ), obj.get_int( "z" ) );
     garage = std::make_shared<vehicle_work_offer>();
     job_page window( obj );
+    const bool workbench = obj.get_bool( "workbench", false );
+    const std::string search = workbench ? obj.get_string( "search", "" ) : "";
+    const std::string section = workbench ? obj.get_string( "section", "" ) : "";
+    if( search.size() >= 128 || ( !section.empty() && section != "i" && section != "r" && section != "o" ) ) {
+        return {};
+    }
+    std::vector<std::string> details;
     out.member( "offer", ++garage_revision );
     out.member( "rows" );
     out.start_array();
@@ -907,6 +917,33 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
                 return;
             }
             const bool enabled = check_peer_vehicle_job( viewer, here, job, true );
+            if( workbench ) {
+                const auto &part = car.part( idx );
+                const bool replace = op == 'i' || ( op == 'r' && part.is_broken() );
+                const auto &skills = replace ? info.install_skills :
+                                     op == 'o' ? info.removal_skills : info.repair_skills;
+                const auto req = replace ? info.install_requirements() :
+                                 op == 'o' ? info.removal_requirements() :
+                                 info.repair_requirements() * part.get_base().repairable_levels();
+                std::string note = realtime::work_time_text( job.moves_total, viewer.get_speed() );
+                for( const auto &skill : skills ) {
+                    note += "\n" + colorize( skill.first->name() + " " + std::to_string( skill.second ),
+                                             viewer.get_knowledge_level( skill.first ) >= skill.second ? c_green : c_red );
+                }
+                req.can_make_with_inventory( inv, is_crafting_component, 1, craft_flags::none, false );
+                for( const auto &line : req.get_folded_tools_list( 46, c_white, inv ) ) {
+                    note += "\n" + line;
+                }
+                for( const auto &line : req.get_folded_components_list( 46, c_white, inv, is_crafting_component ) ) {
+                    note += "\n" + line;
+                }
+                if( !enabled && ( op == 'i' || op == 'o' || ( replace && info.has_flag( "NEEDS_JACKING" ) ) ) &&
+                    !lift_available( viewer, here, car, info, here.get_bub( op == 'i' ? job.coords.front() : site ) ) ) {
+                    note += "\n" + colorize( fp3d_ui::text( "Insufficient lifting capacity.", "起重能力不足。" ), c_red );
+                }
+                details.resize( garage->jobs.size() );
+                details.emplace_back( std::move( note ) );
+            }
             out.start_array();
             out.write( std::string( 1, op ) );
             out.write( info.id.str() );
@@ -931,7 +968,9 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
             }
             add( 'o', idx, info, info.removal_time( viewer ), mount );
         }
-        // Enumerate only on demand, and only include bases in reach.
+        // Keep usable parts and adjacent frame extensions on the first pages.
+        // Missing parts are still inspectable in the full workshop.
+        std::vector<const vpart_info *> missing;
         int support = -1;
         for( const int idx : car.parts_at_relative( mount, true ) ) {
             const auto &part = car.part( idx );
@@ -943,7 +982,13 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
         std::vector<const vpart_info *> frames;
         for( const auto &info : vehicles::parts::get_all() ) {
             if( info.has_flag( "NO_INSTALL_HIDDEN" ) || info.has_flag( VPFLAG_APPLIANCE ) ||
-                !inv.has_amount( info.base_item, 1, false ) ) {
+                ( !search.empty() && !lcmatch( info.name(), search ) ) ) {
+                continue;
+            }
+            if( !inv.has_amount( info.base_item, 1, false ) ) {
+                if( workbench ) {
+                    missing.push_back( &info );
+                }
                 continue;
             }
             if( car.can_mount( mount, info ).success() ) {
@@ -970,9 +1015,17 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
                 }
             }
         }
+        for( const auto *info : missing ) {
+            if( window.full() ) {
+                break;
+            }
+            if( car.can_mount( mount, *info ).success() ) {
+                add( 'i', vp->part_index(), *info, info->install_time( viewer ), mount );
+            }
+        }
     }
     out.end_array();
-    if( available && obj.get_bool( "workbench", false ) ) {
+    if( available && workbench ) {
         const auto vp = here.veh_at( site );
         const auto &car = vp->vehicle();
         vehicle_workbench view;
@@ -1014,6 +1067,10 @@ std::string inventory_session::vehicle_work( avatar &viewer, map &here, const Js
                 out.end_array();
             }
             out.end_array();
+            details.resize( garage->jobs.size() );
+            out.member( "work_details", details );
+            out.member( "search", search );
+            out.member( "section", section );
             out.member( "targets" );
             out.start_array();
             for( const auto &job : garage->jobs ) {

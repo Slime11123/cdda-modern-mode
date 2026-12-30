@@ -102,6 +102,24 @@ const char *marker_color_name( int index )
 {
     return colors[std::clamp( index, 0, marker_palette_size - 1 )].name();
 }
+std::string tracked_vehicles( const tripoint_abs_omt &position )
+{
+    std::string names;
+    for( const auto &car : overmap_buffer.get_vehicle( position ) ) {
+        if( car.p.z() != position.z() ) {
+            continue;
+        }
+        if( !names.empty() ) {
+            names += ", ";
+        }
+        names += remove_color_tags( car.name );
+        if( names.size() > 512 ) {
+            return utf8_truncate( names, 120 ) + "…";
+        }
+    }
+    return names;
+}
+
 int marker_color_index( std::string_view note )
 {
     const nc_color native_color = std::get<1>( overmap_ui::get_note_display_info( note ) );
@@ -217,6 +235,7 @@ model capture( const avatar &you, const tripoint_abs_omt &center, int radius )
                 const auto terrain = overmap_buffer.ter_existing( row.position );
                 if( terrain != oter_id() ) {
                     row.known = true;
+                    row.vehicles = tracked_vehicles( row.position );
                     row.name = remove_color_tags( terrain->get_name( vision ) );
                     row.symbol = terrain->get_symbol( vision );
                     row.tileset_id = terrain->get_tileset_id( vision );

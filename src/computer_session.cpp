@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "avatar.h"
+#include "item_pocket.h"
 #include "calendar.h"
 #include "character.h"
 #include "character_id.h"
@@ -169,13 +170,27 @@ Character &computer_session::operator_character() const
 
 std::vector<std::string> computer_session::visitor_options()
 {
-    if( !visitor || !comp.eocs.empty() || calendar::turn < comp.next_attempt ) {
+    if( !visitor || calendar::turn < comp.next_attempt ) {
+        return {};
+    }
+    // The shelter uses an open_dialogue EOC rather than ordinary menu options.
+    // Only map its known commands. Never open a local dialogue on the host.
+    if( !comp.eocs.empty() && ( !visitor->as_avatar() || comp.eocs.size() != 1 ||
+                               comp.eocs.front().str() != "EOC_REFUGEE_CENTER_COMPUTER" ||
+                               comp.chat_topics.size() != 1 || comp.chat_topics.front() != "COMP_REFUGEE_CENTER_MAIN" ) ) {
         return {};
     }
     if( comp.security > 0 ) {
         return { _( "Bypass security?" ) };
     }
-    // Commands with secondary local prompts or personal map changes cannot run on the host.
+    if( !comp.eocs.empty() ) {
+        std::vector<std::string> options{ _( "Emergency Message." ), _( "Contact Us" ) };
+        if( visitor->as_avatar()->has_mission_id( mission_MISSION_OLD_GUARD_NEC_COMMO_2 ) ) {
+            options.emplace_back( _( "Disable External Power" ) );
+        }
+        return options;
+    }
+    // Commands with secondary local prompts must never run on the host.
     static constexpr computer_action supported[] = {
         COMPACT_OPEN, COMPACT_OPEN_DISARM, COMPACT_OPEN_GATE, COMPACT_CLOSE_GATE,
         COMPACT_LOCK, COMPACT_UNLOCK, COMPACT_UNLOCK_DISARM, COMPACT_SHUTTERS,
@@ -187,8 +202,12 @@ std::vector<std::string> computer_session::visitor_options()
     };
     std::vector<std::string> result;
     for( const auto &opt : comp.options ) {
-        if( std::find( std::begin( supported ), std::end( supported ), opt.action ) ==
-            std::end( supported ) || !can_activate( opt.action ) ) {
+        const bool personal = visitor->as_avatar() &&
+                              ( opt.action == COMPACT_COMPLETE_DISABLE_EXTERNAL_POWER ||
+                                opt.action == COMPACT_REPEATER_MOD || opt.action == COMPACT_EMERG_REF_CENTER ||
+                                opt.action == COMPACT_DOWNLOAD_SOFTWARE || opt.action == COMPACT_BLOOD_ANAL );
+        if( ( !personal && std::find( std::begin( supported ), std::end( supported ), opt.action ) ==
+              std::end( supported ) ) || !can_activate( opt.action ) ) {
             // Keep the original command visible while disabling local-only prompts.
             result.push_back( "\t" + opt.name );
         } else {
@@ -206,8 +225,10 @@ std::string computer_session::visitor_command( int choice, const std::string &ex
         expected.empty() || expected.front() == '\t' || options[choice] != expected ) {
         return _( "Unavailable" );
     }
+    reset_terminal();
     const bool login = comp.security > 0;
-    const int security = login ? comp.security : comp.options[choice].security;
+    const bool shelter = !comp.eocs.empty();
+    const int security = login ? comp.security : shelter ? 0 : comp.options[choice].security;
     if( ( login || security + comp.alerts > 0 ) && !hack_attempt( *visitor, security ) ) {
         if( !login || !comp.failures.empty() ) {
             activate_random_failure();
@@ -218,8 +239,13 @@ std::string computer_session::visitor_command( int choice, const std::string &ex
         comp.security = 0;
         return _( "Login successful." );
     }
-    comp.options[choice].security = 0;
-    activate_function( comp.options[choice].action );
+    if( shelter ) {
+        activate_function( choice == 0 ? COMPACT_EMERG_MESS :
+                           choice == 1 ? COMPACT_EMERG_REF_CENTER : COMPACT_COMPLETE_DISABLE_EXTERNAL_POWER );
+    } else {
+        comp.options[choice].security = 0;
+        activate_function( comp.options[choice].action );
+    }
     std::string output;
     for( const auto &line : lines ) {
         output += line.second + "\n";
@@ -368,12 +394,33 @@ bool computer_session::hack_attempt( Character &you, int Security ) const
     return successful_attempt;
 }
 
-static item *pick_estorage( units::ememory can_hold_ememory )
+static item *pick_estorage( units::ememory can_hold_ememory, Character *visitor )
 {
     auto filter = [&can_hold_ememory]( const item & it ) {
         return it.is_estorage() && it.remaining_ememory() >= can_hold_ememory;
     };
 
+    if( visitor ) {
+        // Turning in the software consumes its storage device. Never silently
+        // hand over a phone, laptop or a drive holding other files.
+        for( item_location loc : visitor->all_items_loc() ) {
+            if( loc->typeId() != itype_id( "usb_drive" ) || !filter( *loc ) ||
+                !loc->all_items_top( pocket_type::E_FILE_STORAGE ).empty() ) {
+                continue;
+            }
+            item_location parent = loc;
+            while( parent && parent->is_owned_by( *visitor, true ) ) {
+                if( !parent.has_parent() ) {
+                    return loc.get_item();
+                }
+                if( !parent.parent_pocket() || parent.parent_pocket()->sealed() ) {
+                    break;
+                }
+                parent = parent.parent_item();
+            }
+        }
+        return nullptr;
+    }
     item_location loc = game_menus::inv::titled_filter_menu( filter, get_avatar(),
                         _( "Choose device:" ) );
     if( loc ) {
@@ -1040,7 +1087,7 @@ void computer_session::action_amigara_start()
 
 void computer_session::action_complete_disable_external_power()
 {
-    for( mission *miss : get_avatar().get_active_missions() ) {
+    for( mission *miss : operator_character().as_avatar()->get_active_missions() ) {
         static const mission_type_id commo_2 = mission_MISSION_OLD_GUARD_NEC_COMMO_2;
         if( miss->mission_id() == commo_2 ) {
             print_error( _( "--ACCESS GRANTED--" ) );
@@ -1056,7 +1103,7 @@ void computer_session::action_complete_disable_external_power()
 
 void computer_session::action_repeater_mod()
 {
-    avatar &pc = get_avatar();
+    avatar &pc = *operator_character().as_avatar();
     static const mission_type_id commo_3 = mission_MISSION_OLD_GUARD_NEC_COMMO_3;
     static const mission_type_id commo_4 = mission_MISSION_OLD_GUARD_NEC_COMMO_4;
     static const mission_type_id repeat = mission_MISSION_OLD_GUARD_REPEATER;
@@ -1099,7 +1146,12 @@ void computer_session::action_repeater_mod()
 
 void computer_session::action_download_software()
 {
-    mission *miss = mission::find( comp.mission_id );
+    mission *miss = mission::find( comp.mission_id, true );
+    if( visitor && ( !miss || !miss->in_progress() || miss->get_assigned_player_id() != visitor->getID() ||
+                     miss->get_type().goal != MGOAL_FIND_ANY_ITEM || visitor->has_mission_item( comp.mission_id ) ) ) {
+        print_error( _( "ACCESS DENIED" ) );
+        return;
+    }
     if( miss == nullptr ) {
         debugmsg( _( "Computer couldn't find its mission!" ) );
         return;
@@ -1107,11 +1159,17 @@ void computer_session::action_download_software()
     item software( miss->get_item_id(), calendar::turn_zero );
     units::ememory downloaded_size = software.ememory_size();
 
-    if( item *const estorage = pick_estorage( downloaded_size ) ) {
+    if( item *const estorage = pick_estorage( downloaded_size, visitor ) ) {
         operator_character().mod_moves( -to_moves<int>( 1_seconds ) * 0.3 );
         software.mission_id = comp.mission_id;
-        estorage->put_in( software, pocket_type::E_FILE_STORAGE );
+        const auto saved = estorage->put_in( software, pocket_type::E_FILE_STORAGE );
+        if( !saved.success() ) {
+            print_error( "%s", saved.str() );
+            return;
+        }
         print_line( string_format( _( "%s downloaded." ), software.tname() ) );
+    } else if( visitor ) {
+        print_error( _( "An empty USB drive is required." ) );
     } else {
         print_error( string_format( _( "Electronic storage device with %s free required!" ),
                                     units::display( downloaded_size ) ) );
@@ -1152,11 +1210,16 @@ void computer_session::action_blood_anal()
                     print_line( _( "Pathogen bonded to erythrocytes and leukocytes." ) );
                     item software( itype_software_blood_data, calendar::turn_zero );
                     units::ememory downloaded_size = software.ememory_size();
-                    if( query_bool( _( "Download data?" ) ) ) {
-                        if( item *const estorage = pick_estorage( downloaded_size ) ) {
-                            item software( itype_software_blood_data, calendar::turn_zero );
-                            estorage->put_in( software, pocket_type::E_FILE_STORAGE );
+                    if( visitor || query_bool( _( "Download data?" ) ) ) {
+                        if( item *const estorage = pick_estorage( downloaded_size, visitor ) ) {
+                            const auto saved = estorage->put_in( software, pocket_type::E_FILE_STORAGE );
+                            if( !saved.success() ) {
+                                print_error( "%s", saved.str() );
+                                return;
+                            }
                             print_line( string_format( _( "%s downloaded." ), software.tname() ) );
+                        } else if( visitor ) {
+                            print_error( _( "An empty USB drive is required." ) );
                         } else {
                             print_error( string_format( _( "Electronic storage device with %s free required!" ),
                                                         units::display( downloaded_size ) ) );
@@ -1851,7 +1914,7 @@ void computer_session::action_emerg_ref_center()
     print_line( _( "SEARCHING FOR NEAREST REFUGEE CENTER, PLEASE WAIT…" ) );
 
     tripoint_abs_omt mission_target;
-    avatar &player_character = get_avatar();
+    avatar &player_character = *operator_character().as_avatar();
     // Check completed missions too, so people can't repeatedly get the mission.
     const std::vector<mission *> completed_missions = player_character.get_completed_missions();
     std::vector<mission *> missions = player_character.get_active_missions();
@@ -1888,8 +1951,10 @@ void computer_session::action_emerg_ref_center()
                 direction_name_short(
                     direction_from( player_character.pos_abs_omt(), mission_target ) ) );
 
-    query_any( _( "Press any key to continue…" ) );
-    reset_terminal();
+    if( !visitor ) {
+        query_any( _( "Press any key to continue…" ) );
+        reset_terminal();
+    }
 }
 
 template<typename ...Args>

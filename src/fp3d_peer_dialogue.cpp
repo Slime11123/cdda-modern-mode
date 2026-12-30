@@ -966,7 +966,17 @@ struct peer_conversation {
         if( ( !introduction && !peer_topic_supported( topic.id ) ) || topic.id == "TALK_MIND_CONTROL" ) {
             return false;
         }
+        talk_effect_t::update_missions( d );
         d.actor( true )->update_missions( d.missions_assigned );
+        if( topic.id == "TALK_MISSION_INQUIRE" &&
+            std::find( d.missions_assigned.begin(), d.missions_assigned.end(),
+                       speaker->chatbin.mission_selected ) == d.missions_assigned.end() ) {
+            if( d.missions_assigned.size() != 1 ) {
+                topic = talk_topic( "TALK_MISSION_LIST_ASSIGNED" );
+            } else {
+                d.actor( true )->select_mission( d.missions_assigned.front() );
+            }
+        }
         const mission *m = speaker->chatbin.mission_selected;
         if( topic.id == "TALK_MISSION_INQUIRE" && m && !m->in_progress() && !m->has_failed() &&
             m->get_assigned_player_id() == you.getID() ) {

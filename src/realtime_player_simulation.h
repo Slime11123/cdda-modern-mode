@@ -336,6 +336,15 @@ class native_player_simulation : public simulation
             cabin_destination destination;
             vehicle_pose pose;
         };
+        // A held approach key must not double as a dismount on the next tick.
+        struct saddle_input {
+            point direction = point::zero;
+            std::optional<std::chrono::milliseconds> crossing;
+            bool held( const avatar &rider, const movement_intent &intent,
+                       std::chrono::milliseconds elapsed );
+            void boarded( map &area, const avatar &rider, const movement_intent &intent );
+        };
+        saddle_input local_saddle;
         struct guest_actor {
             avatar *body;
             entity_id entity;
@@ -345,6 +354,7 @@ class native_player_simulation : public simulation
             std::uint64_t sequence = 0;
             std::chrono::milliseconds last_input{};
             std::chrono::milliseconds move_ready{};
+            saddle_input saddle{};
             combat_state action = {};
             std::chrono::milliseconds work_time{};
             std::int64_t work_credit = 0;

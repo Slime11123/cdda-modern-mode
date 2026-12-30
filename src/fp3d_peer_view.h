@@ -85,6 +85,7 @@ struct peer_tile {
     int intensity = 0;
     bool cargo = false;
     bool vehicle_bench = false;
+    std::uint64_t cart = 0;
     // Host-only identity for a distant cargo offer. The client sees only availability.
     std::uint64_t cargo_part = 0;
     std::uint64_t controls = 0;
@@ -148,7 +149,7 @@ struct peer_tile {
                ground_actions == other.ground_actions &&
                rotation == other.rotation && remembered == other.remembered &&
                trap_id == other.trap_id && field_id == other.field_id && intensity == other.intensity && cargo == other.cargo &&
-               vehicle_bench == other.vehicle_bench &&
+               vehicle_bench == other.vehicle_bench && cart == other.cart &&
                controls == other.controls && other_fields == other.other_fields &&
                chassis == other.chassis && seat == other.seat && exit_seat == other.exit_seat &&
                door_part == other.door_part && cargo_part == other.cargo_part &&
@@ -206,6 +207,10 @@ struct peer_map {
     void publish_payment( avatar &viewer, JsonOut &out );
     static std::map<std::string, int> aimed_options( const avatar &viewer );
     visible_map cells;
+    // Client-local identity of terrain, ground sprites and roof coverage.
+    // Vehicle-only updates retain it. A full packet always starts a new
+    // identity even when two sessions have the same wire revision.
+    std::uint64_t received_map_serial = 0;
     // Other floors are visual only: never use this for collision or interact requests.
     peer_storeys storeys;
     std::chrono::steady_clock::time_point next_storeys{};

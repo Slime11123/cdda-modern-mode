@@ -45,6 +45,7 @@
 #include "messages.h"
 #include "units.h"
 #include "itype.h"
+#include "realtime_mana.h"
 #include "iuse.h"
 #include "inventory.h"
 #include "iuse_actor.h"
@@ -56,8 +57,12 @@ namespace
 item_location active_target( avatar &you )
 {
     const auto held = you.get_wielded_item();
-    if( !held || !held->is_gun() || you.activity || you.is_dead_state() || you.in_sleep_state() ) {
+    if( !held || you.activity || you.is_dead_state() || you.in_sleep_state() ) {
         return {};
+    }
+    if( !held->is_gun() ) {
+        return realtime::mana_wand( *held->type ) || realtime::mana_crystal( *held->type ) ?
+               held : item_location();
     }
     const gun_mode mode = held->gun_current_mode();
     return mode && !mode.melee() && mode.target != held.get_item() ?
@@ -367,7 +372,8 @@ bool removable_cell( const item_location &device, avatar &who, const map &here )
         return false;
     }
     const item *cell = device->magazine_current();
-    return cell && cell->is_battery() && !cell->is_irremovable();
+    return cell && !cell->is_irremovable() &&
+           ( cell->is_battery() || realtime::mana_crystal( *cell->type ) );
 }
 
 bool remove_cell( item_location device, avatar &who, const map &here )

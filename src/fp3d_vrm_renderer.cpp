@@ -22,6 +22,7 @@
 #include <variant>
 
 #include "fp3d_iris_layout.h"
+#include "fp3d_held_tools.h"
 #include "fp3d_iris_tangents.h"
 #include "fp3d_mmd_actions.h"
 #include "fp3d_player_model_loader.h"
@@ -62,6 +63,11 @@ struct draw_range {
     Uint32 distant_first_index = 0;
     Uint32 distant_count = 0;
     float sort_depth = 0.f; // Recomputed for each native transparent view.
+    struct subset {
+        Uint32 first = 0;
+        Uint32 count = 0;
+    };
+    std::array<subset, 2> hands{};
 };
 
 // The complete compute input that can vary without changing the pose buffers.
@@ -118,6 +124,11 @@ struct held_prop {
     };
     std::string id;
     entry selected{};
+    fp3d_held_tools::family tool = fp3d_held_tools::family::none;
+    float tool_height = 0.f;
+    float string_depth = 0.f;
+    float limb_length = 0.f;
+    float backstrap_offset = 0.f;
     fp3d_geometry::mesh mesh;
     // HPM1 stores the body first, then the detachable group, then any
     // recessed geometry visible only in motion. Old files have tag zero.
@@ -189,6 +200,20 @@ struct held_prop {
         id = next;
         mesh = {};
         part = {};
+        selected = {};
+        tool_height = 0.f;
+        string_depth = limb_length = 0.f;
+        backstrap_offset = 0.f;
+        tool = fp3d_held_tools::builder( mesh ).make( id );
+        if( tool != fp3d_held_tools::family::none ) {
+            for( const auto &vertex : mesh.vertices ) {
+                tool_height = std::max( tool_height, vertex.position[1] );
+            }
+            selected.type = kind::sidearm;
+            part.idle_vertices = mesh.vertices.size();
+            part.idle_indices = mesh.indices.size();
+            return;
+        }
         if( id.empty() ) {
             return;
         }
@@ -275,6 +300,35 @@ struct held_prop {
         }
         if( part.body_indices % 3 || part.idle_indices % 3 ) {
             return;
+        }
+        if( selected.type == kind::sidearm || selected.type == kind::long_arm ) {
+            // Sample the grip at the middle finger. A long sloping face can
+            // span every finger without a single vertex at grip height.
+            constexpr float cut = -.014f;
+            float rear = .04f;
+            float front = -.07f;
+            for( std::size_t i = 0; i < part.body_indices; ++i ) {
+                const auto &a = decoded.vertices[decoded.indices[i]].position;
+                const auto &b = decoded.vertices[decoded.indices[i % 3 == 2 ? i - 2 : i + 1]].position;
+                if( ( a[1] < cut ) == ( b[1] < cut ) ) {
+                    continue;
+                }
+                const float t = ( cut - a[1] ) / ( b[1] - a[1] );
+                const float x = a[0] + t * ( b[0] - a[0] );
+                const float side = a[2] + t * ( b[2] - a[2] );
+                if( x > -.064f && x < .040f && std::abs( side ) < .034f ) {
+                    rear = std::min( rear, x );
+                    front = std::max( front, x );
+                }
+            }
+            if( front - rear > .016f && front - rear < .080f ) {
+                backstrap_offset = std::clamp( -.5f * ( front + rear ) - .004f, -.006f, .033f );
+            }
+        } else if( selected.type == kind::bow ) {
+            for( const auto &vertex : decoded.vertices ) {
+                string_depth = std::max( string_depth, -vertex.position[0] );
+                limb_length = std::max( limb_length, std::abs( vertex.position[1] ) );
+            }
         }
         if( selected.type == kind::long_arm ) {
             // The gallery marker is approximate. Sample the underside near
@@ -385,6 +439,39 @@ struct camera_bounds {
     }
 };
 
+enum class grip_pose : unsigned { free, slim, handle, thick, drill, pistol, rifle, bow, count };
+constexpr unsigned grip_count = static_cast<unsigned>( grip_pose::count );
+
+grip_pose select_grip( const held_prop &prop )
+{
+    using family = fp3d_held_tools::family;
+    if( prop.tool == family::drill || prop.id == "welder" || prop.id == "welder_crude" ) {
+        return grip_pose::drill;
+    }
+    if( prop.tool != family::none ) {
+        if( prop.id == "wrench_48" || prop.id == "propane_torch" || prop.id == "wrench_large" ) {
+            return grip_pose::thick;
+        }
+        if( prop.id == "heavy_crowbar" || prop.id == "halligan" ) {
+            return grip_pose::handle;
+        }
+        return prop.tool == family::wrench || prop.tool == family::bar ? grip_pose::slim : grip_pose::handle;
+    }
+    if( !prop.mesh.vertices.empty() ) {
+        switch( prop.selected.type ) {
+            case held_prop::kind::bow:
+                return grip_pose::bow;
+            case held_prop::kind::long_arm:
+                return grip_pose::rifle;
+            case held_prop::kind::sidearm:
+                return grip_pose::pistol;
+            case held_prop::kind::other:
+                return grip_pose::handle;
+        }
+    }
+    return prop.id.empty() ? grip_pose::free : grip_pose::handle;
+}
+
 struct render_model {
     std::shared_ptr<const model> resource;
     std::string cache_key;
@@ -399,6 +486,7 @@ struct render_model {
     std::vector<std::uint32_t> indices;
     std::vector<pose_joint> bindings;
     std::vector<skin_matrices> palette;
+    std::array<std::vector<skin_matrices>, grip_count> hand_palette;
     vec3 model_offset{};
     float height = 0.f;
     camera_bounds bounds;
@@ -496,6 +584,8 @@ void append_distant_indices( render_model &mesh, draw_range &range,
         mesh.indices.push_back( range.first_vertex + simplified[i] );
     }
 }
+
+void prepare_hands( render_model &mesh, const model &resource, const std::vector<matrix4> &nodes );
 
 render_model prepare_model( std::shared_ptr<const model> shared,
                             const std::function<void()> &checkpoint )
@@ -728,6 +818,7 @@ render_model prepare_model( std::shared_ptr<const model> shared,
     for( auto &range : result.ranges ) {
         range.center[1] -= feet;
     }
+    prepare_hands( result, resource, nodes );
     result.secondary.initialize( resource );
     result.resource = std::move( shared );
     return result;
@@ -1414,6 +1505,319 @@ void move_segment( skin_matrices &joint, const vec4 &rotation, const vec3 &from,
     }
 }
 
+// Reuse the original skin, UVs and materials. Only the index subsets and a
+// grip-space pose differ from the full avatar. Never expose the head, hair
+// or torso, even for a model with a single combined body mesh.
+void prepare_hands( render_model &mesh, const model &resource, const std::vector<matrix4> &nodes )
+{
+    const auto point = [&]( unsigned node ) -> vec3 {
+        const auto &m = nodes[node];
+        return { mesh.model_offset[0] - m[12], mesh.model_offset[1] + m[13], mesh.model_offset[2] - m[14] };
+    };
+    // PMX stores finger names in the bone table, outside the locomotion
+    // roles. Map them locally, leaving the animation and disk cache intact.
+    auto roles = resource.humanoid;
+    if( resource.pmx_rig ) {
+        std::map<std::string, unsigned> bones;
+        for( unsigned i = 0; i < resource.nodes.size(); ++i ) {
+            bones.emplace( resource.nodes[i].name, i );
+        }
+        constexpr std::array<const char *, 5> digits{ "親指", "人指", "中指", "薬指", "小指" };
+        constexpr std::array<const char *, 5> fingers{ "Thumb", "Index", "Middle", "Ring", "Little" };
+        constexpr std::array<const char *, 4> numbers{ "０", "１", "２", "３" };
+        for( bool left : { false, true } ) {
+            for( unsigned i = 0; i < digits.size(); ++i ) {
+                const std::string stem = std::string( left ? "左" : "右" ) + digits[i];
+                const std::string prefix = std::string( left ? "left" : "right" ) + fingers[i];
+                for( unsigned j = 0; j < 3; ++j ) {
+                    const unsigned n = i == 0 ? j : j + 1;
+                    auto match = bones.find( stem + numbers[n] );
+                    if( match == bones.end() ) {
+                        match = bones.find( stem + std::to_string( n ) );
+                    }
+                    if( match != bones.end() ) {
+                        const char *joint = j == 2 ? "Distal" : n == 0 ? "Metacarpal" :
+                                            n == 1 ? "Proximal" : "Intermediate";
+                        roles.emplace( prefix + joint, match->second );
+                    }
+                }
+            }
+        }
+    }
+    mesh.hand_palette.fill( mesh.palette );
+    std::vector<unsigned char> membership( mesh.vertices.size() );
+    for( const auto side : { avatar_hand::right, avatar_hand::left } ) {
+        const bool left = side == avatar_hand::left;
+        const float sign = left ? -1.f : 1.f;
+        const std::string prefix = left ? "left" : "right";
+        const auto bone = [&]( const std::string &suffix ) -> std::optional<unsigned> {
+            const auto it = roles.find( prefix + suffix );
+            return it == roles.end() ? std::nullopt : std::optional<unsigned>( it->second );
+        };
+        const auto shoulder = bone( "UpperArm" );
+        const auto elbow = bone( "LowerArm" );
+        const auto hand = bone( "Hand" );
+        if( !hand || !elbow ) {
+            mesh.hand_palette = {};
+            return;
+        }
+        const vec3 wrist = point( *hand );
+        const vec3 arm = difference( wrist, point( *elbow ) );
+        const float length = radius_of( arm );
+        if( length < .01f ) {
+            mesh.hand_palette = {};
+            return;
+        }
+        const auto middle = bone( "MiddleProximal" );
+        const auto index = bone( "IndexProximal" );
+        const auto little = bone( "LittleProximal" );
+        const auto along = middle ? difference( point( *middle ), wrist ) : arm;
+        const auto across = index && little ? difference( point( *index ), point( *little ) ) :
+                            vec3{ 0.f, 0.f, -1.f };
+        const auto forward = align_segment( along, { 0.f, 0.f, -1.f } );
+        const auto span = rotate_vector( forward, across );
+        const float roll = .5f * std::atan2( span[0], span[1] );
+        const auto palm = compose_rotation( { 0.f, 0.f, std::sin( roll ), std::cos( roll ) }, forward );
+        const float scale = std::clamp( .235f / length, .25f, 4.f );
+        struct segment {
+            unsigned char part = 0;
+            vec4 bend = identity_rotation;
+            vec4 rotation = identity_rotation;
+            vec3 origin{};
+        };
+        std::vector<segment> pose( nodes.size() );
+        // Work in palm coordinates, in metres. Keep each original phalanx
+        // length and pivot. Left and right hands mirror about the grip axis.
+        const auto local = [&]( unsigned node ) {
+            auto v = rotate_vector( palm, difference( point( node ), wrist ) );
+            for( float &a : v ) {
+                a *= scale;
+            }
+            return v;
+        };
+        const float palm_length = middle ? std::clamp( radius_of( local( *middle ) ), .05f, .10f ) : .075f;
+        const float spacing = index && little ? std::clamp( radius_of( difference(
+                                  local( *index ), local( *little ) ) ) / 3.f, .010f, .019f ) : .015f;
+        // VRM and PMX do not require end bones. Infer the last segment's
+        // direction from the distal skin so a pre-bent thumb is not bent twice.
+        const auto thumb = bone( "ThumbMetacarpal" );
+        const auto proximal = bone( "ThumbProximal" );
+        const auto distal = bone( "ThumbDistal" );
+        vec3 thumb_tip{};
+        if( distal ) {
+            float total = 0.f;
+            for( const auto &v : mesh.vertices ) {
+                for( size_t j = 0; j < v.weights.size(); ++j ) {
+                    if( v.weights[j] < .65f || mesh.bindings[v.joints[j]].node != *distal ) {
+                        continue;
+                    }
+                    const auto axis = difference( skin_position( v, mesh.palette ), point( *distal ) );
+                    const float distance = radius_of( axis ) * scale;
+                    if( distance > .006f && distance < .038f ) {
+                        const float weight = std::pow( distance / .02f, 5.f );
+                        add_scaled( thumb_tip, rotate_vector( palm, axis ), weight * scale );
+                        total += weight;
+                    }
+                }
+            }
+            if( total > 0.f ) {
+                for( float &v : thumb_tip ) {
+                    v /= total;
+                }
+            }
+        }
+        for( unsigned slot = 0; slot < grip_count; ++slot ) {
+            std::fill( pose.begin(), pose.end(), segment{} );
+            const auto type = static_cast<grip_pose>( slot );
+            const bool support = left && type == grip_pose::rifle;
+            const bool steady = left && type == grip_pose::pistol;
+            const bool string = !left && type == grip_pose::bow;
+            const bool gun = !left && ( type == grip_pose::rifle || type == grip_pose::pistol );
+            const bool trigger = gun || ( !left && type == grip_pose::drill );
+            const bool relaxed = type == grip_pose::free || ( left && !support && !steady && type != grip_pose::bow );
+            const vec3 elbow_axis = left && type == grip_pose::bow ? vec3{ -.18f, .91f, -.36f } :
+                                    support ? vec3{ .10f, .87f, -.48f } :
+                                    vec3{ -.40f * sign, .71f, -.60f };
+            const float radius = gun ? ( type == grip_pose::pistol ? .027f : .023f ) :
+                                 string ? .012f : type == grip_pose::slim ? .011f :
+                                 type == grip_pose::thick || support ? .026f :
+                                 type == grip_pose::bow || type == grip_pose::pistol ? .023f :
+                                 trigger ? .018f : .015f;
+            const float pad = .34f * spacing;
+            const float wrist_depth = palm_length - radius - ( string ? .001f : .012f );
+            const vec3 base{ sign * ( radius + .009f ), type == grip_pose::drill ? .010f :
+                             trigger ? -.008f : .001f, wrist_depth };
+            vec3 grip{};
+            add_scaled( grip, base, 1.f / scale );
+            // Turn the palm up under the fore-end. The sleeve still runs to
+            // the elbow and the trigger hand remains on a vertical grip.
+            vec4 rotation = identity_rotation;
+            if( support ) {
+                rotation = compose_rotation( { 0.f, 0.f, std::sin( 1.055f ), std::cos( 1.055f ) },
+                                              { -.70710678f, 0.f, 0.f, .70710678f } );
+            } else if( string ) {
+                rotation = { 0.f, 0.f, std::sin( -.368f ), std::cos( -.368f ) };
+            } else if( gun ) {
+                // Follow the rake of the grip below the trigger guard.
+                rotation = compose_rotation( { -.116f, 0.f, 0.f, .99325f },
+                                              { 0.f, .211f, 0.f, .97749f } );
+            } else if( trigger ) {
+                rotation = { 0.f, std::sin( .265f ), 0.f, std::cos( .265f ) };
+            } else if( !left && !relaxed && !trigger ) {
+                rotation = compose_rotation( { 0.f, 0.f, .106f, .99437f },
+                                              { -.1741f, 0.f, 0.f, .98473f } );
+            }
+            // Keep the authored forearm twist. The cuff has its own silhouette
+            // and must not spin with the palm when the grip changes.
+            const auto sleeve = align_segment( arm, elbow_axis );
+            const auto direct = [&]( unsigned node, const vec3 &axis, const vec3 &desired,
+                                     vec4 &basis ) {
+                auto &bend = pose[node].bend;
+                bend = align_segment( rotate_vector( basis, axis ), desired );
+                basis = compose_rotation( bend, basis );
+            };
+            unsigned digit = 0;
+            for( const std::string finger : { "Index", "Middle", "Ring", "Little" } ) {
+                const auto a = bone( finger + "Proximal" );
+                const auto b = bone( finger + "Intermediate" );
+                const auto c = bone( finger + "Distal" );
+                const unsigned f = digit++;
+                if( !a || !b || !c ) {
+                    continue;
+                }
+                const vec3 first = difference( local( *b ), local( *a ) );
+                const vec3 second = difference( local( *c ), local( *b ) );
+                vec3 pivot = base;
+                add_scaled( pivot, local( *a ), 1.f );
+                vec4 basis = identity_rotation;
+                float angle = 0.f;
+                unsigned joint = 0;
+                for( unsigned node : { *a, *b, *c } ) {
+                    const auto &axis = joint == 0 ? first : second;
+                    const float bone_length = std::max( radius_of( axis ), .001f );
+                    const float row = ( 1.18f - f ) * spacing * .87f + base[1];
+                    float lift = std::clamp( ( row - pivot[1] ) / bone_length, -.34f, .34f );
+                    if( relaxed ) {
+                        angle += ( joint == 0 ? .96f : joint == 1 ? 1.16f : .78f ) + .05f * f;
+                    } else if( trigger && f == 0 ) {
+                        const bool drill = type == grip_pose::drill;
+                        angle = drill ? ( joint == 0 ? 1.07f : joint == 1 ? 1.93f : 2.94f ) :
+                                ( joint == 0 ? .25f : joint == 1 ? 1.48f : 2.55f );
+                        lift = std::clamp( ( ( drill ? .034f : .019f ) - pivot[1] ) / bone_length, -.28f, .36f );
+                    } else if( string ) {
+                        // Three fingers hook the string. The little finger folds clear.
+                        angle = joint == 0 ? .94f : joint == 1 ? 2.52f : 3.68f;
+                        if( f == 3 ) {
+                            angle += .32f;
+                        }
+                    } else {
+                        // Each segment approaches the tangent to the handle,
+                        // with a small allowance for the pad of the finger.
+                        const float d = std::hypot( pivot[0], pivot[2] );
+                        const float tangent = std::atan2( -pivot[2], sign * pivot[0] ) +
+                                              std::acos( std::min( 1.f, ( radius + pad ) / std::max( d, .001f ) ) );
+                        const float target = tangent < 0.f && joint ? tangent + 6.2831853f : tangent;
+                        angle = std::clamp( target, angle + .20f, angle + ( joint == 2 ? 1.26f : 1.78f ) );
+                    }
+                    const float planar = std::sqrt( 1.f - lift * lift );
+                    const vec3 direction{ -sign * std::sin( angle ) * planar, lift, -std::cos( angle ) * planar };
+                    direct( node, axis, direction, basis );
+                    add_scaled( pivot, direction, bone_length );
+                    ++joint;
+                }
+            }
+            if( proximal && distal ) {
+                vec4 basis = identity_rotation;
+                vec3 pivot = base;
+                add_scaled( pivot, local( thumb.value_or( *proximal ) ), 1.f );
+                const auto reach = [&]( unsigned node, const vec3 &axis, vec3 target ) {
+                    target[0] *= sign;
+                    const auto direction = difference( target, pivot );
+                    direct( node, axis, direction, basis );
+                    add_scaled( pivot, rotate_vector( basis, axis ), 1.f );
+                };
+                const float high = gun ? .013f : string ? .023f : trigger ? .022f : .019f;
+                const float back = radius + pad + ( gun ? .015f : trigger ? .010f : 0.f );
+                if( thumb ) {
+                    reach( *thumb, difference( local( *proximal ), local( *thumb ) ),
+                           steady ? vec3{ .024f, .028f, .002f } : vec3{ -.006f, high + .011f, back } );
+                }
+                const vec3 second = difference( local( *distal ), local( *proximal ) );
+                reach( *proximal, second, steady ? vec3{ .022f, .029f, -.020f } :
+                       vec3{ -radius - pad, high, back * ( gun ? .80f : .43f ) } );
+                reach( *distal, radius_of( thumb_tip ) > .005f ? thumb_tip : second,
+                       steady ? vec3{ .020f, .022f, -.044f } :
+                       gun ? vec3{ -radius - .018f, high, .007f } :
+                       vec3{ -radius - .002f, high - .011f, relaxed ? -.019f : -.006f } );
+            }
+            for( const auto node : resource.node_order ) {
+                const auto parent = resource.nodes[node].parent;
+                auto &part = pose[node];
+                if( node == *elbow || node == *hand || node == shoulder ) {
+                    part.part = node == *hand ? 2 : 1;
+                    part.rotation = node == *hand ? palm : sleeve;
+                    part.origin = grip;
+                } else if( parent && pose[*parent].part ) {
+                    const auto bend = part.bend;
+                    part = pose[*parent];
+                    if( bend != identity_rotation ) {
+                        const vec3 pivot = difference( point( node ), wrist );
+                        add_scaled( part.origin, rotate_vector( part.rotation, pivot ), 1.f );
+                        part.rotation = compose_rotation( bend, part.rotation );
+                        add_scaled( part.origin, rotate_vector( part.rotation, pivot ), -1.f );
+                    }
+                }
+            }
+            for( std::size_t j = 0; j < mesh.bindings.size(); ++j ) {
+                const auto &part = pose[mesh.bindings[j].node];
+                if( !part.part ) {
+                    continue;
+                }
+                auto &joint = mesh.hand_palette[slot][j];
+                const auto basis = part.part == 2 ? rotation : identity_rotation;
+                move_segment( joint, compose_rotation( basis, part.rotation ), wrist,
+                              rotate_vector( rotation, part.origin ) );
+                for( auto &row : joint.position ) {
+                    for( auto &v : row ) {
+                        v *= scale;
+                    }
+                }
+            }
+        }
+        const unsigned hand_index = static_cast<unsigned>( side );
+        for( std::size_t i = 0; i < mesh.vertices.size(); ++i ) {
+            const auto &v = mesh.vertices[i];
+            float weight = 0.f;
+            for( std::size_t j = 0; j < v.weights.size(); ++j ) {
+                if( v.weights[j] > 0 && pose[mesh.bindings[v.joints[j]].node].part ) {
+                    weight += v.weights[j];
+                }
+            }
+            if( weight > .995f ) {
+                membership[i] = hand_index + 1;
+            }
+        }
+        Uint32 total = 0;
+        for( auto &range : mesh.ranges ) {
+            auto &part = range.hands[hand_index];
+            part.first = static_cast<Uint32>( mesh.indices.size() );
+            for( Uint32 i = range.first_index; i < range.first_index + range.count; i += 3 ) {
+                const auto a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+                if( membership[a] == hand_index + 1 && membership[b] == membership[a] &&
+                    membership[c] == membership[a] ) {
+                    mesh.indices.insert( mesh.indices.end(), { a, b, c } );
+                }
+            }
+            part.count = static_cast<Uint32>( mesh.indices.size() ) - part.first;
+            total += part.count;
+        }
+        if( !total ) {
+            mesh.hand_palette = {};
+            return;
+        }
+    }
+}
+
 struct gpu_model {
     explicit gpu_model( SDL_GPUDevice *device, std::shared_ptr<gpu_model_assets> assets ) :
         device( device ), assets( std::move( assets ) ) {}
@@ -1426,9 +1830,11 @@ struct gpu_model {
                 SDL_ReleaseGPUTexture( device, image );
             }
         }
-        for( auto *buffer : iris_streams ) {
-            if( buffer ) {
-                SDL_ReleaseGPUBuffer( device, buffer );
+        for( const auto *streams : { &iris_streams, &iris_hand_streams } ) {
+            for( auto *buffer : *streams ) {
+                if( buffer ) {
+                    SDL_ReleaseGPUBuffer( device, buffer );
+                }
             }
         }
     }
@@ -1449,12 +1855,27 @@ struct gpu_model {
             !morph_buffer.stage( value.morph_weights.data(), weight_bytes ) ) {
             return false;
         }
+        for( unsigned i = 0; i < grip_count; ++i ) {
+            if( !value.hand_palette[i].empty() &&
+                ( !hand_buffers[i].initialize( device, pose_bytes, shader_reads ) ||
+                  !hand_buffers[i].stage( value.hand_palette[i].data(), pose_bytes ) ) ) {
+                return false;
+            }
+        }
         if( !submit_model_copy( device, [&]( SDL_GPUCopyPass *copy ) {
+            for( auto &buffer : hand_buffers ) {
+                if( buffer.get() && !buffer.record( copy ) ) {
+                    return false;
+                }
+            }
             return instances.record( copy ) && pose_buffer.record( copy ) && morph_buffer.record( copy );
         } ) ) {
             return false;
         }
         instances.release_transfer();
+        for( auto &buffer : hand_buffers ) {
+            buffer.release_transfer();
+        }
         return true;
     }
 
@@ -1782,14 +2203,20 @@ struct gpu_model {
     bool distant_view_mesh = false;
 
     bool draw_geometry( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass, const model &resource,
-                        const draw_range &range, const material_uniforms &uniforms, bool distant = false ) const {
+                        const draw_range &range, const material_uniforms &uniforms, bool distant = false,
+                        std::optional<avatar_hand> hand = std::nullopt ) const {
         const SDL_GPUTextureSamplerBinding vertex_textures[] = { texture( resource, range, width_slot ),
             texture( resource, range, animation_slot ) };
         SDL_BindGPUVertexSamplers( pass, 0, vertex_textures, std::size( vertex_textures ) );
         SDL_PushGPUVertexUniformData( commands, 1, &uniforms, sizeof( uniforms ) );
         SDL_PushGPUFragmentUniformData( commands, 1, &uniforms, sizeof( uniforms ) );
-        SDL_GPUBuffer *deformation[] = { pose_buffer.get(), assets->morph_deltas.get(), morph_buffer.get() };
+        SDL_GPUBuffer *deformation[] = { hand ? hand_buffer() : pose_buffer.get(),
+                                         assets->morph_deltas.get(), morph_buffer.get() };
         SDL_BindGPUVertexStorageBuffers( pass, 0, deformation, std::size( deformation ) );
+        if( hand ) {
+            const auto &part = range.hands[static_cast<unsigned>( *hand )];
+            return assets->geometry.draw_range( pass, part.first, part.count, 1, range.instance );
+        }
         const bool reduced = distant && range.distant_count > 0;
         return assets->geometry.draw_range( pass, reduced ? range.distant_first_index : range.first_index,
                                             reduced ? range.distant_count : range.count, 1, range.instance );
@@ -1830,6 +2257,11 @@ struct gpu_model {
     std::shared_ptr<gpu_model_assets> assets;
     fp3d_gpu::upload_buffer instances;
     fp3d_gpu::upload_buffer pose_buffer;
+    std::array<fp3d_gpu::upload_buffer, grip_count> hand_buffers;
+    grip_pose grip = grip_pose::free;
+    SDL_GPUBuffer *hand_buffer() const {
+        return hand_buffers[static_cast<unsigned>( grip )].get();
+    }
     fp3d_gpu::upload_buffer morph_buffer;
     std::vector<pose_joint> bindings;
     std::vector<skin_matrices> pose_palette;
@@ -1890,6 +2322,8 @@ struct gpu_model {
     Uint32 vertex_count = 0;
     Uint32 instance_count = 0;
     std::array<SDL_GPUBuffer *, 3> iris_streams{};
+    // Body vertices may still be in use by the pack's shadow pass.
+    std::array<SDL_GPUBuffer *, 3> iris_hand_streams{};
     SDL_GPUTransferBuffer *iris_light_transfer = nullptr;
     bool iris_light_only_pending = false;
     vec3 iris_geometry_origin{};
@@ -2431,6 +2865,8 @@ struct player_renderer::state {
     player_playback playback;
     activity_playback activity_animation;
     held_prop held;
+    Uint64 last_grip_frame = 0;
+    float grip_raise = 0.f;
     std::optional<player_action> preview_action;
     std::optional<activity_action> preview_activity;
     std::uint64_t preview_started = 0;
@@ -2695,6 +3131,7 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
         }
     }
     auto &prop = s.gpu->prop;
+    s.gpu->grip = select_grip( s.held );
     prop = {};
     // Camera pitch is positive down. The mesh basis uses positive Y up.
     // Only the torso uses the reduced, clamped bend, never the held mesh.
@@ -2729,6 +3166,8 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
         prop.raised = raised;
         prop.yaw = -.20f * ( 1.f - raised );
         prop.pitch -= .38f * ( 1.f - raised ) * support;
+    } else if( s.held.tool != fp3d_held_tools::family::none ) {
+        prop.pitch -= s.held.tool_height > .30f ? .38f : .16f;
     } else if( s.held.selected.type == held_prop::kind::bow ) {
         prop.palm = .039f;
         prop.pitch -= .52f * lowered;
@@ -3033,13 +3472,150 @@ void player_renderer::select_held_item( const std::string &id )
         if( state_->held.id != id ) {
             state_->activity_animation.change_held_item();
             state_->held.select( id );
+            state_->last_grip_frame = 0;
         }
     } catch( const std::exception &error ) {
         SDL_LogWarn( SDL_LOG_CATEGORY_APPLICATION, "Held prop %s unavailable: %s", id.c_str(), error.what() );
     }
 }
 
-void player_renderer::append_held_mesh( fp3d_geometry::mesh &out ) const
+namespace
+{
+// The bow, string and nock share one local frame. Roll about the arrow axis
+// so that tilting the limbs never changes the direction of aim.
+struct grip_axes {
+    vec3 forward;
+    vec3 up;
+    vec3 side;
+
+    grip_axes( float yaw, float pitch, float roll ) {
+        const float c = std::cos( yaw ), s = std::sin( yaw );
+        const float ct = std::cos( pitch ), st = std::sin( pitch );
+        const float cr = std::cos( roll ), sr = std::sin( roll );
+        forward = { s * ct, st, -c * ct };
+        up = { -s * st * cr + c * sr, ct * cr, c * st * cr + s * sr };
+        side = { s * st * sr + c * cr, -ct * sr, -c * st * sr + s * cr };
+    }
+
+    vec3 orient( const vec3 &v ) const {
+        vec3 result{};
+        add_scaled( result, forward, v[0] );
+        add_scaled( result, up, v[1] );
+        add_scaled( result, side, v[2] );
+        return result;
+    }
+};
+
+constexpr float nock_height = .071f;
+constexpr float arrow_rest = .036f;
+} // namespace
+
+fp3d_gpu_camera_math::matrix4 hand_view::arm_projection( avatar_hand side ) const
+{
+    auto camera = projection;
+    if( side == avatar_hand::right && swing_pitch != 0.f ) {
+        // The palm turns with a raised handle about its side axis. Keep the
+        // view-space grip stationary on the same point through the swing.
+        const float half = .5f * swing_pitch;
+        const vec4 inverse{ -std::cos( yaw ) * std::sin( half ), 0.f,
+                            -std::sin( yaw ) * std::sin( half ), std::cos( half ) };
+        auto &m = camera.elements;
+        for( unsigned row = 0; row < 16; row += 4 ) {
+            const auto v = rotate_vector( inverse, { m[row], m[row+1], m[row+2] } );
+            for( unsigned j = 0; j < 3; ++j ) {
+                m[row+3] += ( m[row+j] - v[j] ) * right[j];
+                m[row+j] = v[j];
+            }
+        }
+    }
+    if( side == avatar_hand::left && support_roll != 0.f ) {
+        // Rotate the sleeve around the support grip, keeping the grip fixed.
+        const float c = std::cos( support_roll ), s = std::sin( support_roll );
+        auto &m = camera.elements;
+        for( unsigned row = 0; row < 16; row += 4 ) {
+            const float x = m[row], y = m[row + 1];
+            m[row] = x * c + y * s;
+            m[row + 1] = y * c - x * s;
+            m[row + 3] += ( x - m[row] ) * left[0] + ( y - m[row + 1] ) * left[1];
+        }
+    }
+    return camera;
+}
+
+std::optional<hand_view> player_renderer::first_person_hands( float aspect, float strike, bool thrust,
+        bool aiming, bool moving, Uint64 now ) const
+{
+    if( !state_->gpu || !state_->gpu->hand_buffer() || !selection_ready() ) {
+        return std::nullopt;
+    }
+    // Fixed vertical field of view keeps the grips below the reticle even
+    // when the world camera zooms in or the player looks straight down.
+    const auto camera = fp3d_gpu_camera_math::clip_from_world( { 0.f, 0.f, aspect, 0.f, 0.f, 0.f,
+                        114.59156f * std::atan( .56f * std::max( aspect, 1.f ) ), .02f, 5.f } );
+    if( !camera ) {
+        return std::nullopt;
+    }
+    const auto &held = state_->held;
+    using family = fp3d_held_tools::family;
+    const bool empty = held.id.empty();
+    const bool long_arm = held.selected.type == held_prop::kind::long_arm;
+    const bool pistol = held.selected.type == held_prop::kind::sidearm &&
+                        held.tool == family::none && !held.mesh.vertices.empty();
+    const bool upright = held.tool == family::bar || held.tool == family::wrench ||
+                         held.tool == family::hammer;
+    const float phase = ( now % 60000 ) * ( 6.2831853f / 60000.f );
+    const float bob = .003f * std::sin( phase * 21.f ) + ( moving ? .009f * std::sin( phase * 124.f ) : 0.f );
+    const float sway = moving ? .008f * std::sin( phase * 62.f ) : 0.f;
+    const float reach = std::clamp( strike, 0.f, 1.f );
+    const float target = aiming && !empty ? 1.f : 0.f;
+    auto &last = state_->last_grip_frame;
+    const float step = last && now >= last ? std::min( 1.f, ( now - last ) / 160.f ) : 1.f;
+    last = now;
+    auto &progress = state_->grip_raise;
+    progress += std::clamp( target - progress, -step, step );
+    const float raise = progress * progress * ( 3.f - 2.f * progress );
+    hand_view frame;
+    frame.projection = *camera;
+    frame.left_grip = held.selected.type == held_prop::kind::bow;
+    frame.prop = !held.mesh.vertices.empty();
+    const float tilt = .42f + std::clamp( ( held.tool_height - .36f ) * 1.45f, 0.f, .48f );
+    frame.pitch = upright ? -tilt - ( ( thrust ? .74f : 1.16f ) - tilt ) * reach : .08f - .05f * reach;
+    frame.swing_pitch = upright ? frame.pitch + .42f : 0.f;
+    frame.yaw = -.53f * ( 1.f - .80f * raise ) + .16f * reach;
+    frame.right = { .154f + sway - .095f * raise - .105f * reach,
+                    -.114f + bob + .026f * raise + .066f * reach,
+                    -.36f - ( thrust || empty ? .14f : .085f ) * reach };
+    frame.left = { -.16f + sway, -.134f - bob, -.37f };
+    if( frame.left_grip ) {
+        frame.left = { -.162f + .104f * raise + sway, -.143f + .093f * raise + bob, -.56f - .22f * raise };
+        frame.yaw = -.51f + .40f * raise;
+        frame.pitch = .17f - .034f * raise;
+        frame.roll = .85f - .14f * raise;
+        frame.support_roll = -frame.roll;
+        frame.bow_draw = raise;
+        const grip_axes axes( frame.yaw, frame.pitch, frame.roll );
+        const float pull = held.string_depth + ( .586f - held.string_depth ) * raise;
+        frame.right = frame.left;
+        add_scaled( frame.right, axes.orient( { -pull, nock_height, 0.f } ), 1.f );
+    } else if( long_arm || pistol ) {
+        // Shoulder stock to the lower right, muzzle clear of the reticle.
+        // The HPM1 support marker follows the fore-end even on a wide crossbow.
+        frame.yaw = ( pistol ? -.35f : -.21f ) * ( 1.f - .75f * raise );
+        frame.pitch = ( pistol ? .012f : .065f ) * ( 1.f - .78f * raise );
+        frame.support_roll = pistol ? -.44f : -.62f;
+        frame.right = { ( pistol ? .137f : .184f ) * ( 1.f - .77f * raise ) + sway,
+                        ( pistol ? -.147f : -.179f ) + ( pistol ? .010f : .033f ) * raise + bob,
+                        ( pistol ? -.424f : -.437f ) - .045f * raise - .075f * reach };
+        const auto support = pistol ? vec3{ -.006f, -.019f, -.015f } : held.selected.support;
+        frame.left = frame.right;
+        add_scaled( frame.left, grip_axes( frame.yaw, frame.pitch, 0.f ).orient( support ), 1.f );
+    } else if( !empty ) {
+        frame.left[1] -= .019f;
+    }
+    return frame;
+}
+
+void player_renderer::append_held_mesh( fp3d_geometry::mesh &out, const hand_view *view ) const
 {
     const auto &prop = state_->held;
     if( prop.mesh.vertices.empty() || !state_->gpu ) {
@@ -3047,32 +3623,30 @@ void player_renderer::append_held_mesh( fp3d_geometry::mesh &out ) const
     }
     const auto &gpu = *state_->gpu;
     const bool bow = prop.selected.type == held_prop::kind::bow;
-    const auto wrist = hand_attachment( bow ? avatar_hand::left : avatar_hand::right );
-    if( !wrist ) {
-        return;
+    vec3 pivot{};
+    if( !view ) {
+        const auto wrist = hand_attachment( bow ? avatar_hand::left : avatar_hand::right );
+        if( !wrist ) {
+            return;
+        }
+        pivot = { ( *wrist )[12], ( *wrist )[13], ( *wrist )[14] };
     }
-    const vec3 pivot{ ( *wrist )[12], ( *wrist )[13], ( *wrist )[14] };
-    const float tilt = gpu.prop.pitch;
-    const float angle = gpu.placement.heading * .01745329252f + gpu.prop.yaw;
-    const float c = std::cos( angle );
-    const float s = std::sin( angle );
-    const float ct = std::cos( tilt );
-    const float st = std::sin( tilt );
-    const vec3 forward{ s * ct, st, -c * ct };
-    const vec3 up{ -s * st, ct, c * st };
-    const vec3 side{ c, 0.f, s };
-    const auto orient = [&]( const vec3 &v ) {
-        vec3 result{};
-        add_scaled( result, forward, v[0] );
-        add_scaled( result, up, v[1] );
-        add_scaled( result, side, v[2] );
-        return result;
-    };
-    vec3 origin = gpu.placement.offset;
-    const float scale = gpu.display.scale;
-    add_scaled( origin, { pivot[0] * gpu.facing_cosine - pivot[2] * gpu.facing_sine, pivot[1],
-                          pivot[0] * gpu.facing_sine + pivot[2] * gpu.facing_cosine }, scale );
-    add_scaled( origin, forward, gpu.prop.palm * scale );
+    const float tilt = view ? view->pitch : gpu.prop.pitch;
+    const float angle = view ? view->yaw : gpu.placement.heading * .01745329252f + gpu.prop.yaw;
+    const grip_axes axes( angle, tilt, view ? view->roll : 0.f );
+    const auto &forward = axes.forward;
+    const auto &up = axes.up;
+    const auto orient = [&]( const vec3 &v ) { return axes.orient( v ); };
+    vec3 origin = view ? ( bow ? view->left : view->right ) : gpu.placement.offset;
+    const float scale = view ? 1.f : gpu.display.scale;
+    if( !view ) {
+        add_scaled( origin, { pivot[0] * gpu.facing_cosine - pivot[2] * gpu.facing_sine, pivot[1],
+                              pivot[0] * gpu.facing_sine + pivot[2] * gpu.facing_cosine }, scale );
+        add_scaled( origin, forward, gpu.prop.palm * scale );
+    } else if( gpu.grip == grip_pose::pistol || gpu.grip == grip_pose::rifle ) {
+        // HPM1 firearm mounts sit ahead of the centre of the backstrap.
+        add_scaled( origin, forward, prop.backstrap_offset );
+    }
     const auto base = static_cast<std::uint32_t>( out.vertices.size() );
     const auto &part = prop.part;
     const bool hidden = part.tag && gpu.prop.hidden;
@@ -3086,7 +3660,11 @@ void player_renderer::append_held_mesh( fp3d_geometry::mesh &out ) const
         if( part.tag == 3 ) {
             add_scaled( shift, forward, -.23f * distance );
         }
-        if( gpu.prop.hand_weight > 0.f ) {
+        if( view && gpu.prop.hand_weight > 0.f ) {
+            auto target = difference( view->left, origin );
+            add_scaled( target, orient( part.center ), -1.f );
+            add_scaled( shift, difference( target, shift ), gpu.prop.hand_weight );
+        } else if( gpu.prop.hand_weight > 0.f ) {
             if( const auto left = hand_attachment( avatar_hand::left ) ) {
                 const auto delta = difference( { ( *left )[12], ( *left )[13], ( *left )[14] }, pivot );
                 vec3 target{ delta[0] * gpu.facing_cosine - delta[2] * gpu.facing_sine, delta[1],
@@ -3099,10 +3677,16 @@ void player_renderer::append_held_mesh( fp3d_geometry::mesh &out ) const
             }
         }
     }
+    const bool draw_bow = view && bow && view->bow_draw > 0.f && prop.limb_length > .1f;
     out.vertices.reserve( out.vertices.size() + vertices );
     out.indices.reserve( out.indices.size() + indices );
     for( std::size_t i = 0; i < vertices; ++i ) {
         auto v = prop.mesh.vertices[i];
+        if( draw_bow && v.position[0] < -.7f * prop.string_depth ) {
+            const float span = .94f * prop.limb_length - std::copysign( nock_height, v.position[1] - nock_height );
+            const float weight = std::max( 0.f, 1.f - std::abs( v.position[1] - nock_height ) / span );
+            v.position[0] -= weight * view->bow_draw * ( .586f - prop.string_depth );
+        }
         auto position = origin;
         if( moving && i >= part.body_vertices ) {
             add_scaled( position, shift, 1.f );
@@ -3114,6 +3698,18 @@ void player_renderer::append_held_mesh( fp3d_geometry::mesh &out ) const
     }
     for( std::size_t i = 0; i < indices; ++i ) {
         out.indices.push_back( base + prop.mesh.indices[i] );
+    }
+    if( draw_bow ) {
+        const auto first = out.vertices.size();
+        fp3d_held_tools::builder( out ).nocked_arrow();
+        for( size_t i = first; i < out.vertices.size(); ++i ) {
+            auto &v = out.vertices[i];
+            const auto local = v.position;
+            v.position = view->right;
+            add_scaled( v.position, orient( local ), 1.f );
+            add_scaled( v.position, axes.side, local[0] * arrow_rest / .586f );
+            v.normal = orient( v.normal );
+        }
     }
 }
 
@@ -3351,7 +3947,7 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
                             const vec3 &position, const bool transparent,
                             const std::function<bool( float )> &draw_world_behind,
                             SDL_GPUTextureFormat color_format, bool outline_only, float opacity,
-                            bool replay_opaque, bool linear_iris_color )
+                            bool replay_opaque, bool linear_iris_color, std::optional<avatar_hand> hand )
 {
     auto &s = *state_;
     auto &gpu = *s.gpu;
@@ -3363,7 +3959,9 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
     }
     auto &ranges = transparent ? gpu.transparent : gpu.opaque;
     auto render_origin = position;
-    add_scaled( render_origin, gpu.placement.offset, 1.f );
+    if( !hand ) {
+        add_scaled( render_origin, gpu.placement.offset, 1.f );
+    }
     const auto depth = [&]( const draw_range &draw ) {
         const auto x = draw.center[0] * gpu.facing_cosine - draw.center[2] * gpu.facing_sine;
         const auto z = draw.center[0] * gpu.facing_sine + draw.center[2] * gpu.facing_cosine;
@@ -3389,6 +3987,9 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
     const float seconds = gpu.appearance_time;
     const bool distant = gpu.use_distant_mesh();
     const auto draw = [&]( const draw_range &range, bool outline ) {
+        if( hand && ( outline || !range.hands[static_cast<unsigned>( *hand )].count ) ) {
+            return true;
+        }
         if( outline ) {
             const auto &info = gpu.expression_materials[range.material].outline_mode_width_distance_pass;
             if( !gpu.display.outline || info[0] == 0 || info[1] <= 0 ) {
@@ -3396,6 +3997,11 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
             }
         }
         auto uniforms = gpu.draw_uniforms( range, seconds, outline );
+        if( hand ) {
+            uniforms.flags[2] = 1.f;
+            uniforms.flags[3] = 0.f;
+            uniforms.display[0] = 1.f;
+        }
         uniforms.display[1] = opacity;
         uniforms.display[2] = linear_iris_color ? 1.f : 0.f;
         const auto texture = [&]( const texture_slot slot ) -> SDL_GPUTextureSamplerBinding {
@@ -3414,7 +4020,7 @@ bool player_renderer::draw( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *p
             texture( shift_slot ), texture( emission_slot ), texture( matcap_slot ), texture( rim_slot ),
             texture( animation_slot ) };
         SDL_BindGPUFragmentSamplers( pass, 5, fragment_textures, std::size( fragment_textures ) );
-        return gpu.draw_geometry( commands, pass, model, range, uniforms, distant );
+        return gpu.draw_geometry( commands, pass, model, range, uniforms, distant, hand );
     };
     if( fading ) {
         // Route every material through the normal alpha blend pipeline with
@@ -3522,6 +4128,9 @@ bool player_renderer::draw_shadow( SDL_GPUCommandBuffer *commands, SDL_GPURender
     }
     return true;
 }
+
+static bool dispatch_iris_skin( SDL_GPUCommandBuffer *commands, SDL_GPUComputePipeline *pipeline,
+                                gpu_model &gpu, bool hands );
 
 bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, const vec3 &position,
         Uint32 packed_light )
@@ -3632,13 +4241,54 @@ bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, con
     // Cycling the streams may select fresh backing storage even when the
     // command is later canceled. Only a successful submission validates it.
     gpu.iris_geometry_ready = false;
+    if( !dispatch_iris_skin( commands, pipeline, gpu, false ) ) {
+        return false;
+    }
+    gpu.iris_geometry_inputs.swap( inputs );
+    return true;
+}
+
+bool player_renderer::prepare_iris_hands( SDL_GPUCommandBuffer *commands, Uint32 packed_light )
+{
+    auto &s = *state_;
+    if( !commands || !s.gpu || !s.gpu->hand_buffer() ) {
+        return false;
+    }
+    auto *pipeline = s.pipelines->iris();
+    if( !pipeline ) {
+        return false;
+    }
+    auto &gpu = *s.gpu;
+    auto &inputs = gpu.iris_frame_inputs;
+    inputs.clear();
+    for( const auto *ranges : { &gpu.opaque, &gpu.transparent } ) {
+        for( const auto &range : *ranges ) {
+            if( !range.hands[0].count && !range.hands[1].count ) {
+                continue;
+            }
+            const auto &material = gpu.expression_materials[range.material];
+            const auto &uv = material.texture_transform[base_slot];
+            const auto channel = static_cast<Uint32>( uv.rotation_coord_strength_enabled[1] );
+            inputs.push_back( { { range.first_vertex, range.vertex_count, channel, material.flags[0] == 0.f },
+                { 0.f, 0.f, 0.f, uv.rotation_coord_strength_enabled[0] }, uv.offset_scale,
+                material.base, { 1.f, 0.f, 1.f, 0.f }, { packed_light, range.instance, 0, 0 }
+            } );
+        }
+    }
+    return !inputs.empty() && dispatch_iris_skin( commands, pipeline, gpu, true );
+}
+
+static bool dispatch_iris_skin( SDL_GPUCommandBuffer *commands, SDL_GPUComputePipeline *pipeline,
+                                gpu_model &gpu, bool hands )
+{
+    auto &streams = hands ? gpu.iris_hand_streams : gpu.iris_streams;
     static const std::array<image_rgba, 2> neutral{ {
             { 1, 1, { 127, 127, 255, 255 } }, { 1, 1, { 0, 0, 0, 0 } }
         } };
     for( size_t i = 0; i < gpu.iris_neutral_pbr.size(); ++i ) {
         auto &texture = gpu.iris_neutral_pbr[i];
         if( !texture ) {
-            texture = upload_image( s.device, neutral[i] );
+            texture = upload_image( gpu.device, neutral[i] );
             if( !texture ) {
                 return false;
             }
@@ -3651,12 +4301,12 @@ bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, con
                                      gpu.vertex_count * 4, gpu.instance_count * 8 };
     std::array<SDL_GPUStorageBufferReadWriteBinding, 3> writes{};
     for( unsigned i = 0; i < writes.size(); ++i ) {
-        auto &buffer = gpu.iris_streams[i];
+        auto &buffer = streams[i];
         if( !buffer ) {
             SDL_GPUBufferCreateInfo info{};
             info.usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_VERTEX;
             info.size = sizes[i];
-            buffer = SDL_CreateGPUBuffer( s.device, &info );
+            buffer = SDL_CreateGPUBuffer( gpu.device, &info );
             if( !buffer ) {
                 return false;
             }
@@ -3669,15 +4319,15 @@ bool player_renderer::prepare_iris_geometry( SDL_GPUCommandBuffer *commands, con
         return false;
     }
     SDL_BindGPUComputePipeline( pass, pipeline );
-    SDL_GPUBuffer *buffers[] = { gpu.assets->geometry.vertex_buffer(), gpu.pose_buffer.get(),
+    SDL_GPUBuffer *buffers[] = { gpu.assets->geometry.vertex_buffer(),
+                                 hands ? gpu.hand_buffer() : gpu.pose_buffer.get(),
                                  gpu.assets->morph_deltas.get(), gpu.morph_buffer.get() };
     SDL_BindGPUComputeStorageBuffers( pass, 0, buffers, std::size( buffers ) );
-    for( const auto &data : inputs ) {
+    for( const auto &data : gpu.iris_frame_inputs ) {
         SDL_PushGPUComputeUniformData( commands, 0, &data, sizeof( data ) );
         SDL_DispatchGPUCompute( pass, ( data.vertex_range_uv_and_color[1] + 63 ) / 64, 1, 1 );
     }
     SDL_EndGPUComputePass( pass );
-    gpu.iris_geometry_inputs.swap( inputs );
     return true;
 }
 
@@ -3694,14 +4344,19 @@ void player_renderer::iris_geometry_submitted()
 }
 
 std::vector<iris_draw> player_renderer::iris_draws( bool transparent,
-        const fp3d_gpu_camera_math::matrix4 *camera, const vec3 &position ) const
+        const fp3d_gpu_camera_math::matrix4 *camera, const vec3 &position,
+        std::optional<avatar_hand> hand ) const
 {
     const auto &s = *state_;
     std::vector<iris_draw> result;
-    if( !s.gpu || !s.gpu->iris_streams[2] ) {
+    if( !s.gpu ) {
         return result;
     }
     const auto &gpu = *s.gpu;
+    const auto &streams = hand ? gpu.iris_hand_streams : gpu.iris_streams;
+    if( !streams[2] ) {
+        return result;
+    }
     const auto &resource = *s.models.active()->resource();
     const auto &ranges = transparent ? gpu.transparent : gpu.opaque;
     const bool distant = gpu.use_distant_mesh();
@@ -3738,10 +4393,18 @@ std::vector<iris_draw> player_renderer::iris_draws( bool transparent,
         const auto &range = camera ? *sorted[i].range : ranges[i];
         fp3d_gpu::indexed_draw draw( &gpu.assets->geometry, range.first_index, range.count, range.instance, 1,
                                      gpu.instances.get() );
-        draw.vertex_override = gpu.iris_streams[0];
+        if( hand ) {
+            const auto &part = range.hands[static_cast<unsigned>( *hand )];
+            if( !part.count ) {
+                continue;
+            }
+            draw.first_index = part.first;
+            draw.index_count = part.count;
+        }
+        draw.vertex_override = streams[0];
         draw.vertex_override_bytes = gpu.vertex_count * sizeof( fp3d_geometry::vertex );
-        draw.tangent_override = gpu.iris_streams[1];
-        draw.instance_light = gpu.iris_streams[2];
+        draw.tangent_override = streams[1];
+        draw.instance_light = streams[2];
         const auto cutoff = transparent ? ( camera ? 0.f : .5f ) :
                             range.mask ? gpu.expression_materials[range.material].rim_power_lift_cutoff_alpha[2] : 0.f;
         const auto &uv = gpu.expression_materials[range.material].texture_transform;
@@ -3756,8 +4419,8 @@ std::vector<iris_draw> player_renderer::iris_draws( bool transparent,
         result.push_back( { draw, gpu.texture( resource, range, base_slot ),
                             matching_normal_uv ? gpu.texture( resource, range, normal_slot ) : neutral_normal,
                             neutral_specular, cutoff, range.distant_first_index,
-                            gpu.reduced_mesh_allowed() ? range.distant_count : 0, distant,
-                            gpu.iris_draw_anchor } );
+                            !hand && gpu.reduced_mesh_allowed() ? range.distant_count : 0, distant,
+                            hand ? position : gpu.iris_draw_anchor } );
         const auto &material = gpu.expression_materials[range.material];
         if( material.flags[0] == 1.f && !transparent ) {
             auto &toon = result.back().toon;

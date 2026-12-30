@@ -34,7 +34,9 @@ struct cell {
     bool known = false;
     bool route = false;
     bool objective = false;
+    std::string vehicles;
 };
+std::string tracked_vehicles( const tripoint_abs_omt &position );
 struct model {
     struct city_label {
         tripoint_abs_omt position;

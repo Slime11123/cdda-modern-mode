@@ -275,6 +275,8 @@ struct weapon_wheel_state {
         const auto *overlay = peer ? source->visible_spell_overlay() :
                               ( fp3d_spell_mode::overlay ? &*fp3d_spell_mode::overlay : nullptr );
         const std::string hint = magic == &turn_cast ? "" :
+                                 magic && magic->layer_aim ? std::string( text( "  PgUp/PgDn Z ", "  PgUp/PgDn 层差 " ) ) +
+                                 ( magic->layer > 0 ? "+" : "" ) + std::to_string( magic->layer ) + text( "  [X] Cancel", "  [X] 取消" ) :
                                  magic && overlay && !overlay->valid ? text( " · Invalid target", " · 目标无效" ) :
                                  magic && overlay && overlay->variable && magic->id == "druid_summon_brambles" ?
                                  text( " · Arc / line", " · 弧形或直线" ) :

@@ -799,9 +799,10 @@ static void grab( const std::optional<tripoint_bub_ms> &target = std::nullopt )
     }
     tripoint_bub_ms grabp = *grabp_;
     if( live && ( realtime::modal_input_interrupted() || origin != you.pos_abs() ||
-                  you.is_hauling() || you.in_vehicle || you.activity || here.veh_at( grabp ) ||
+                  you.is_hauling() || you.in_vehicle || you.activity ||
                   grabp.z() != you.posz() || square_dist( you.pos_bub(), grabp ) > 1 ||
-                  !here.has_furn( grabp ) ) ) {
+                  ( here.veh_at( grabp ) ? !realtime::hand_cart( here.veh_at( grabp )->vehicle() ) :
+                   !here.has_furn( grabp ) ) ) ) {
         add_msg( m_info, _( "You can't do that right now." ) );
         return;
     }

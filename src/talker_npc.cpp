@@ -137,21 +137,23 @@ std::vector<std::string> talker_npc::get_topics_for( avatar &player_character,
             most_difficult_mission = type.difficulty;
         }
     }
-    most_difficult_mission = 0;
-    bool chosen_urgent = false;
-    for( mission *&mission : me_npc->chatbin.missions_assigned ) {
-        if( mission->get_assigned_player_id() != player_character.getID() ) {
-            // Not assigned to the player that is currently talking to the npc
+    // Only consider the speaker's own assignments. Picking the hardest job
+    // unconditionally made easier (including difficulty zero) turn-ins unreachable.
+    mission *assigned = nullptr;
+    bool multiple = false;
+    for( mission *job : me_npc->chatbin.missions_assigned ) {
+        if( !job || job->get_assigned_player_id() != player_character.getID() ) {
             continue;
         }
-        const mission_type &type = mission->get_type();
-        if( ( type.urgent && !chosen_urgent ) || ( type.difficulty > most_difficult_mission &&
-                ( type.urgent || !chosen_urgent ) ) ) {
-            chosen_urgent = type.urgent;
-            add_topics.emplace_back( "TALK_MISSION_INQUIRE" );
-            me_npc->chatbin.mission_selected = mission;
-            most_difficult_mission = type.difficulty;
+        if( assigned ) {
+            multiple = true;
+            break;
         }
+        assigned = job;
+    }
+    if( assigned ) {
+        me_npc->chatbin.mission_selected = assigned;
+        add_topics.emplace_back( multiple ? "TALK_MISSION_LIST_ASSIGNED" : "TALK_MISSION_INQUIRE" );
     }
 
     // Needs

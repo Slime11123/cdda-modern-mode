@@ -8567,14 +8567,16 @@ void map::shift( const point_rel_sm &sp )
 #if defined(TILES) && defined(ENABLE_FP3D)
     shift_probe.stage( "map_shift_edge_load" );
 #endif
+    // Adjacent edge submaps share a 2x2 overmap column. This proof is
+    // local to one synchronous shift, never shared with another bubble.
+    std::optional<tripoint_abs_omt> checked_column;
     for( int gridx = x_start; gridx != x_stop; gridx += x_step ) {
         for( int gridy = y_start; gridy != y_stop; gridy += y_step ) {
             if( gridx + sp.x() != x_stop && gridy + sp.y() != y_stop ) {
                 for( int gridz = zmin; gridz <= zmax; gridz++ ) {
                     const tripoint_rel_sm grid( gridx, gridy, gridz );
 
-                    copy_grid( grid, grid + sp );
-                    submap *const cur_submap = get_submap_at_grid( grid );
+                    submap *const cur_submap = copy_grid( grid, grid + sp );
                     if( cur_submap == nullptr ) {
                         debugmsg( "Tried to update vehicle list at %s but the submap is not loaded", grid.to_string() );
                         continue;
@@ -8584,7 +8586,7 @@ void map::shift( const point_rel_sm &sp )
                     }
                 }
             } else {
-                loadn( { gridx, gridy }, true );
+                loadn( { gridx, gridy }, true, live ? &checked_column : nullptr );
 
                 for( int gridz = zmin; gridz <= zmax; gridz++ ) {
                     loaded_grids.emplace_back( gridx, gridy, gridz );
@@ -8712,7 +8714,8 @@ bool generate_uniform_omt( const tripoint_abs_sm &p, const oter_id &terrain_type
     return ret;
 }
 
-void map::loadn( const point_bub_sm &grid, bool update_vehicles )
+void map::loadn( const point_bub_sm &grid, bool update_vehicles,
+                 std::optional<tripoint_abs_omt> *checked_column )
 {
     dbg( D_INFO ) << "map::loadn(game[" << g.get() << "], worldx[" << abs_sub.x()
                   << "], worldy[" << abs_sub.y() << "], grid " << grid << ")";
@@ -8728,16 +8731,27 @@ void map::loadn( const point_bub_sm &grid, bool update_vehicles )
     bool const main_inbounds =
         this != &bubble_map && bubble_map.inbounds( project_to<coords::ms>( grid_abs_sub ) );
 
-    // It might be possible to just check the (0, 0) submap as we should never have
-    // a case where only one submap is missing from an OMT level.
-    for( int gridx = 0; gridx <= 1; gridx++ ) {
-        for( int gridy = 0; gridy <= 1; gridy++ ) {
-            for( int gridz = -OVERMAP_DEPTH; gridz <= OVERMAP_HEIGHT; gridz++ ) {
-                const tripoint grid_pos( gridx, gridy, gridz );
-                if( !MAPBUFFER.submap_exists( grid_sm_base.xy() + grid_pos ) ) {
-                    map_incomplete = true;
-                    break;
+    // Only skip a repeated existence scan after all four submaps on
+    // every level have been loaded. A partial column or map generation
+    // invalidates the proof. Installation and actualization still run for
+    // each incoming submap, in the original order.
+    if( !checked_column || *checked_column != grid_abs_omt ) {
+        for( int gridx = 0; gridx <= 1; gridx++ ) {
+            for( int gridy = 0; gridy <= 1; gridy++ ) {
+                for( int gridz = -OVERMAP_DEPTH; gridz <= OVERMAP_HEIGHT; gridz++ ) {
+                    const tripoint grid_pos( gridx, gridy, gridz );
+                    if( !MAPBUFFER.submap_exists( grid_sm_base.xy() + grid_pos ) ) {
+                        map_incomplete = true;
+                        break;
+                    }
                 }
+            }
+        }
+        if( checked_column ) {
+            if( map_incomplete ) {
+                checked_column->reset();
+            } else {
+                *checked_column = grid_abs_omt;
             }
         }
     }
@@ -9480,18 +9494,19 @@ void map::add_tree_tops( const tripoint_rel_sm &grid )
     }
 }
 
-void map::copy_grid( const tripoint_rel_sm &to, const tripoint_rel_sm &from )
+submap *map::copy_grid( const tripoint_rel_sm &to, const tripoint_rel_sm &from )
 {
     submap *smap = get_submap_at_grid( from );
     if( smap == nullptr ) {
         debugmsg( "Tried to copy grid from (%d,%d,%d) but the submap is not loaded", from.x(), from.y(),
                   from.z() );
-        return;
+        return get_submap_at_grid( to );
     }
     setsubmap( get_nonant( to ), smap );
     for( auto &it : smap->vehicles ) {
         it->sm_pos = abs_sub.xy() + to;
     }
+    return smap;
 }
 
 void map::spawn_monsters_submap_group( const tripoint_rel_sm &gp, mongroup &group,

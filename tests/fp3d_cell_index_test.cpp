@@ -34,6 +34,8 @@
 #include "options.h"
 #include "options_helpers.h"
 #include "sdltiles.h"
+#include "sdl_wrappers.h"
+#include <SDL3_image/SDL_image.h>
 #include "weather_type.h"
 
 TEST_CASE( "shaderpack_selection_follows_the_local_profile", "[fp3d][mp_shader_profile]" )
@@ -65,6 +67,239 @@ TEST_CASE( "shaderpack_selection_follows_the_local_profile", "[fp3d][mp_shader_p
 }
 
 #ifdef _WIN32
+TEST_CASE( "first_person_uses_selected_avatar_skin_and_held_geometry", "[.][vrm_gpu][hands_gpu]" )
+{
+    namespace fs = std::filesystem;
+    using namespace fp3d_gpu_world_qa;
+    const auto *fixture = std::getenv( "CDDA_HANDS_TEST_MODEL" );
+    const auto *output = std::getenv( "CDDA_HANDS_TEST_OUTPUT" );
+    REQUIRE( fixture );
+    const auto *data = std::getenv( "CDDA_VRM_TEST_ANIMATION_DATA" );
+    REQUIRE( data );
+    const auto previous = PATH_INFO::datadir();
+    PATH_INFO::set_datadir( data );
+    on_out_of_scope restore_data( [&]() { PATH_INFO::set_datadir( previous ); } );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );
+    constexpr int w = 960, h = 540;
+    SDL_Window_Ptr window( SDL_CreateWindow( "Hand geometry test", w, h, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    auto *device = SDL_GetGPURendererDevice( renderer.get() );
+    REQUIRE( device );
+    const std::string folder = "hands-" + std::to_string( SDL_GetPerformanceCounter() );
+    const auto directory = fs::u8path( SDL_GetBasePath() ) / "playermodels" / folder;
+    const auto source = fs::u8path( fixture );
+    const auto name = "player" + source.extension().u8string();
+    const auto id = folder + "/" + name;
+    REQUIRE( fs::create_directories( directory ) );
+    on_out_of_scope cleanup( [&]() {
+        std::error_code error;
+        fs::remove( directory / name, error );
+        fs::remove( directory, error );
+    } );
+    REQUIRE( fs::copy_file( source, directory / name ) );
+    fp3d_player_model::player_renderer player( device );
+    CHECK_FALSE( player.first_person_hands( 1.f, 0, false, false, false, 0 ) );
+    const auto deadline = SDL_GetTicks() + 30000;
+    while( SDL_GetTicks() < deadline && !player.update( id, {}, {}, {}, {} ) ) {
+        SDL_Delay( 5 );
+    }
+    INFO( player.load_error() );
+    REQUIRE( player.selection_ready() );
+    resources r( device );
+    REQUIRE( r.target->initialize( renderer.get(), w, h ) );
+    r.vs = shader( device, fp3d_gpu_shader_bytes::base_vertex,
+                   sizeof( fp3d_gpu_shader_bytes::base_vertex ), true, 1, 0 );
+    r.fs = shader( device, fp3d_gpu_shader_bytes::base_fragment,
+                   sizeof( fp3d_gpu_shader_bytes::base_fragment ), false, 1, 6 );
+    REQUIRE( initialize_scene_pipelines( r.pipelines, device, r.vs, r.fs ) );
+    auto atlas = fp3d_iris::create_graph_texture( device, { r.target->color_format(), 1, 1 },
+                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER );
+    REQUIRE( atlas );
+    const auto render = [&]( const std::string &tool, float strike, bool body ) {
+        CAPTURE( tool, strike, body );
+        player.select_held_item( tool );
+        REQUIRE( player.update( id, {}, {}, {}, {} ) );
+        if( body ) {
+            SDL_Delay( 300 );
+            REQUIRE( player.update( id, {}, {}, {}, {} ) );
+        }
+        prepared_world world;
+        world.width = w;
+        world.height = h;
+        world.base_light = { { -.4f, .8f, .45f, .42f }, { .65f, 0.f, 0.f, 0.f } };
+        CHECK_FALSE( prepare_model_hands( world, player, {}, strike, false, false, false, 0 ) );
+        world.overhead = false;
+        world.vrm_player_visible = true;
+        CHECK_FALSE( prepare_model_hands( world, player, {}, strike, false, false, false, 0 ) );
+        world.vrm_player_visible = false;
+        if( !body ) {
+            REQUIRE( prepare_model_hands( world, player, {}, strike, false, false, false, 0 ) );
+            CHECK_FALSE( world.iris_hand );
+            REQUIRE( world.view_item.has_value() == !tool.empty() );
+        } else {
+            player.append_held_mesh( world.geometry );
+            world.instances.emplace_back().offset[3] = 1.f;
+        }
+        fp3d_gpu::indexed_mesh mesh;
+        fp3d_gpu::upload_buffer instances;
+        if( !tool.empty() ) {
+            REQUIRE( mesh.initialize( device, world.geometry ) );
+            REQUIRE( stage_instances( device, world.instances, instances, false ) );
+        }
+        auto *cmd = SDL_AcquireGPUCommandBuffer( device );
+        REQUIRE( cmd );
+        if( !tool.empty() ) {
+            auto *copy = SDL_BeginGPUCopyPass( cmd );
+            REQUIRE( copy );
+            REQUIRE( mesh.record( copy ) );
+            REQUIRE( instances.record( copy ) );
+            SDL_EndGPUCopyPass( copy );
+        }
+        if( !body ) {
+            fp3d_iris::uniform_values hand_frame;
+            iris_hand_camera( hand_frame, *world.model_hands );
+            const auto &projection = std::get<std::vector<float>>( hand_frame.at( "gbufferProjection" ) );
+            const auto &inverse = std::get<std::vector<float>>( hand_frame.at( "gbufferProjectionInverse" ) );
+            CHECK( projection[14] * inverse[11] == Approx( 1.f ) );
+            CHECK( std::abs( projection[10] ) < .13f );
+            // A full avatar still casts the shadow, independent of the camera-space arms.
+            REQUIRE( player.prepare_iris_geometry( cmd, {}, 0xf0u ) );
+            REQUIRE( player.prepare_iris_hands( cmd, 0xf0u ) );
+            using fp3d_player_model::avatar_hand;
+            for( auto side : { avatar_hand::left, avatar_hand::right } ) {
+                const auto &offset = side == avatar_hand::left ? world.model_hands->left : world.model_hands->right;
+                size_t triangles = 0;
+                for( bool blend : { false, true } ) {
+                    const auto shadow = player.iris_draws( blend );
+                    for( const auto &hand : player.iris_draws( blend, nullptr, offset, side ) ) {
+                        REQUIRE_FALSE( shadow.empty() );
+                        CHECK( hand.anchor == offset );
+                        CHECK( hand.geometry.vertex_override != shadow.front().geometry.vertex_override );
+                        CHECK( hand.albedo.texture != nullptr );
+                        triangles += hand.geometry.index_count / 3;
+                    }
+                }
+                CHECK( triangles > 0 );
+            }
+        }
+        SDL_GPUColorTargetInfo color{};
+        color.texture = r.target->native_color();
+        color.load_op = SDL_GPU_LOADOP_CLEAR;
+        color.store_op = SDL_GPU_STOREOP_STORE;
+        color.clear_color = { .16f, .22f, .29f, 1.f };
+        SDL_GPUDepthStencilTargetInfo depth{};
+        depth.texture = r.target->depth();
+        depth.load_op = SDL_GPU_LOADOP_CLEAR;
+        depth.clear_depth = 1.f;
+        depth.store_op = SDL_GPU_STOREOP_DONT_CARE;
+        auto *pass = SDL_BeginGPURenderPass( cmd, &color, 1, &depth );
+        REQUIRE( pass );
+        if( body ) {
+            const auto matrix = fp3d_gpu_camera_math::clip_from_world( { -141.f, 4.f, w / float( h ),
+                                .93f, 1.25f, -1.27f, 57.f, .02f, 5.f } );
+            REQUIRE( matrix );
+            REQUIRE( r.pipelines[0].bind( cmd, pass, atlas.get(), *matrix, instances.get(), world.base_light ) );
+            REQUIRE( mesh.draw( pass ) );
+            for( bool blend : { false, true } ) {
+                REQUIRE( player.draw( cmd, pass, *matrix, world.base_light, {}, {}, {}, blend ) );
+            }
+        }
+        SDL_EndGPURenderPass( pass );
+        if( !body ) {
+            const world_meshes meshes{ mesh, nullptr, {}, instances.get() };
+            REQUIRE( record_model_hands( cmd, *r.target, world, player, meshes, atlas.get(), r.pipelines[0] ) );
+        }
+        REQUIRE( SDL_SubmitGPUCommandBuffer( cmd ) );
+        if( !body ) {
+            player.iris_geometry_submitted();
+        }
+        REQUIRE( SDL_RenderTexture( renderer.get(), r.target->color(), nullptr, nullptr ) );
+        SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( pixels );
+        SDL_Surface_Ptr rgba( SDL_ConvertSurface( pixels.get(), SDL_PIXELFORMAT_RGBA32 ) );
+        REQUIRE( rgba );
+        if( output ) {
+            const auto file = fs::u8path( output ) / ( ( tool.empty() ? "empty" : tool ) +
+                              ( body ? "-body" : strike > 0 ? "-swing" : "" ) + ".png" );
+            REQUIRE( IMG_SavePNG( rgba.get(), file.u8string().c_str() ) );
+        }
+        int left = 0, right = 0, high = 0;
+        for( int y = 0; y < h; ++y ) {
+            const auto row = static_cast<const Uint8 *>( rgba->pixels ) + y * rgba->pitch;
+            for( int x = 0; x < w; ++x ) {
+                if( std::memcmp( row + x * 4, rgba->pixels, 3 ) != 0 ) {
+                    ++( x < w / 2 ? left : right );
+                    high += y < h / 2;
+                }
+            }
+        }
+        CAPTURE( left, right, high );
+        if( tool.empty() ) {
+            CHECK( left > 600 );
+            CHECK( right > 600 );
+            CHECK( high == 0 );
+        } else {
+            CHECK( right > 1000 );
+        }
+        return left + right;
+    };
+    const int empty = render( "", 0, false );
+    for( const auto *tool : { "cordless_drill", "wrench", "hammer", "welder", "crowbar" } ) {
+        CAPTURE( tool );
+        CHECK( render( tool, 0, false ) > empty / 2 );
+        CHECK( render( tool, 1, false ) > 1000 );
+        CHECK( render( tool, 0, true ) > 10000 );
+    }
+    for( const std::string item : { "scar_h", "glock_19", "crossbow", "hand_crossbow", "compbow", "longbow" } ) {
+        render( item, 0, false );
+        const auto idle = player.first_person_hands( 1.78f, 0, false, false, false, 100 );
+        const auto half = player.first_person_hands( 1.78f, 0, false, true, false, 180 );
+        const auto aim = player.first_person_hands( 1.78f, 0, false, true, false, 260 );
+        REQUIRE( idle );
+        REQUIRE( half );
+        REQUIRE( aim );
+        REQUIRE( aim->prop );
+        const auto &grip = aim->left;
+        const auto pivot = aim->projection.transform( grip[0], grip[1], grip[2] );
+        const auto arm = aim->arm_projection( fp3d_player_model::avatar_hand::left );
+        const auto rotated = arm.transform( grip[0], grip[1], grip[2] );
+        CHECK( rotated[0] == Approx( pivot[0] ).margin( .00001 ) );
+        CHECK( rotated[1] == Approx( pivot[1] ).margin( .00001 ) );
+        if( item == "compbow" || item == "longbow" ) {
+            CHECK( idle->left_grip );
+            CHECK( idle->roll > .6f );
+            CHECK( aim->roll > .6f );
+            CHECK( half->bow_draw == Approx( .5f ) );
+            CHECK( aim->bow_draw == Approx( 1.f ) );
+            fp3d_geometry::mesh low, drawn;
+            player.append_held_mesh( low, &*idle );
+            player.append_held_mesh( drawn, &*aim );
+            CHECK( drawn.indices.size() > low.indices.size() );
+        } else {
+            CHECK_FALSE( idle->left_grip );
+            CHECK( idle->yaw < 0.f );
+            CHECK( idle->right[0] > .1f );
+            CHECK( idle->right[1] < -.1f );
+            if( item == "crossbow" || item == "scar_h" ) {
+                CHECK( idle->left[2] < idle->right[2] );
+            } else {
+                CHECK( std::abs( idle->left[2] - idle->right[2] ) < .04f );
+            }
+            CHECK( aim->right[0] < idle->right[0] );
+        }
+    }
+    player.select_held_item( "apple" );
+    const auto missing = player.first_person_hands( 1.f, 0, false, false, false, 0 );
+    REQUIRE( missing );
+    CHECK_FALSE( missing->prop );
+    CHECK_FALSE( player.update( "", {}, {}, {}, {} ) );
+    CHECK_FALSE( player.first_person_hands( 1.f, 0, false, false, false, 0 ) );
+}
+
 TEST_CASE( "iris_replay_scratch_releases_unused_and_foreign_slots", "[fp3d][iris_replay]" )
 {
     fp3d_iris::replay_scratch scratch;

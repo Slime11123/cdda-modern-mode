@@ -2304,11 +2304,14 @@ void admission_client::service()
         *this = {};
         return;
     }
-    if( !admitted.id.empty() && fp3d_lan::hybrid( connection ) ) {
+    const auto receive_motion = [&]() {
         const double jitter = fp3d_lan::traffic_stats( connection ).jitter;
         while( const auto packet = fp3d_lan::receive_fast( connection ) ) {
             world_view.apply_fast( *packet, jitter );
         }
+    };
+    if( !admitted.id.empty() && fp3d_lan::hybrid( connection ) ) {
+        receive_motion();
         // Pump a recent held sample at network cadence, even between draw calls.
         world_view.flush_motion( connection );
     }
@@ -2350,8 +2353,16 @@ void admission_client::service()
             } else if( !admitted.id.empty() && ( msg->type == kind::snapshot || msg->type == kind::delta ) ) {
                 if( !world_view.apply_terrain( msg->payload, msg->type == kind::snapshot ) ) {
                     send_message( connection, kind::resync, world_id );
-                } else if( world_view.inventory ) {
-                    world_view.inventory->sightings = world_view.terrain.sightings;
+                } else {
+                    if( world_view.inventory ) {
+                        world_view.inventory->sightings = world_view.terrain.sightings;
+                    }
+                    // A reliable map can take most of a frame to decode. Apply
+                    // any newer motion that arrived during that work before
+                    // drawing, through the same tick and identity checks.
+                    if( fp3d_lan::hybrid( connection ) ) {
+                        receive_motion();
+                    }
                 }
             } else if( msg->type == kind::ready ) {
                 const JsonObject obj = json_loader::from_string( msg->payload ).get_object();
@@ -2388,6 +2399,7 @@ void admission_client::service()
                     return;
                 }
                 admitted = std::move( r );
+                fp3d_spell_mode::load_shortcuts( "guest/" + admitted.world + "/" + admitted.id );
                 chat::begin( connection, rejoining ? std::move( resume_chat ) : std::deque<std::string>{} );
                 rejoining = false;
                 remember_room();

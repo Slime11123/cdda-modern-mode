@@ -1575,6 +1575,32 @@ TEST_CASE( "workbench_draws_car_tiles_and_routes_mouse_to_mount", "[.][garage_ui
     CHECK( car.part( picked ).is_leaking() );
     CHECK( actions > 0 );
     CHECK( menu_part == picked );
+
+    io.AddMouseButtonEvent( 1, false );
+    frame();
+    // Exercise the actual guest dialog with a disabled but inspectable part.
+    fp3d_multiplayer::peer_view peer;
+    peer.terrain.version = 1;
+    peer.terrain.force_full = false;
+    peer.terrain.cells[{ 1, 1 }].changed_at = 1;
+    peer.job_menu_target.emplace();
+    peer.job_menu_target->x = peer.job_menu_target->y = 1;
+    peer.job_menu_target->revision = 1;
+    peer.job_menu_request = 1;
+    peer.inventory_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 2 );
+    peer.receive_job_menu( R"(garage:{"request":1,"offer":1,"car":"Tandem","mx":0,"my":0,)"
+                           R"("components":[[0,0,0,"xlframe","",90,false,false,0,0]],"targets":[-1],)"
+                           R"("rows":[["i","headlight",false]],"work_details":["Time: 2 min"],"section":"i"})" );
+    REQUIRE( peer.menu );
+    REQUIRE( peer.job_menu_rows.size() == 1 );
+    CHECK_FALSE( peer.job_menu_rows.front().enabled );
+    for( int i = 0; i < 2; ++i ) {
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        peer.menu->draw();
+        ImGui::Render();
+    }
+    CHECK( ImGui::GetDrawData()->TotalVtxCount > 0 );
 }
 
 // Needs the full graphics distribution. Render the actual wheel without a window.

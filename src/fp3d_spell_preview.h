@@ -12,6 +12,11 @@
 
 class avatar;
 class spell;
+namespace fp3d_compositor
+{
+// Unproject coordinates only. This must not query unseen geometry or actors.
+std::optional<tripoint_abs_ms> spell_floor_target( int range );
+}
 namespace fp3d_spell_mode
 {
 struct entry;

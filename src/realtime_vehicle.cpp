@@ -2204,6 +2204,13 @@ static bool open_passage( const vehicle &veh, const point_rel_ms &mount )
     return true;
 }
 
+bool cycle_saddle( const vehicle &veh, int seat )
+{
+    return seat >= 0 && seat < veh.part_count() && !veh.wheelcache.empty() &&
+           veh.part( seat ).info().base_item == itype_id( "saddle" ) &&
+           veh.part( seat ).info().has_flag( "SEAT" );
+}
+
 // A direct entry or exit grants one step, never a shortcut through another
 // mount. Ordinary walking still handles longer paths through the cabin.
 static bool passenger_step_clear( map &here, const avatar &you, const vehicle &car, int seat,
@@ -2249,6 +2256,8 @@ static bool passenger_step_clear( map &here, const avatar &you, const vehicle &c
         }
     }
     // A rotated corner can reach into a tile that has no entry in veh_at().
+    const bool saddle = cycle_saddle( car, seat );
+    const bool align = saddle || walking_through_door( car, seat, you );
     const auto blocked = [&]( const vehicle &veh ) {
         const auto pose = ground_vehicle_pose( veh );
         const auto r = axes( pose.heading );
@@ -2265,8 +2274,11 @@ static bool passenger_step_clear( map &here, const avatar &you, const vehicle &c
                 return { ( p.x - box.x ) * r.c + ( p.y - box.y ) * r.s,
                          ( p.y - box.y ) * r.c - ( p.x - box.x ) * r.s, p.z };
             };
-            const bool hit = &veh == &car && walking_through_door( car, seat, you ) ?
-                             step_hits_square( local( from ), local( to ), { 0, 0, { 1, 0 } } ) :
+            // A cycle's open mounts (wheels, frame and saddle) do not fill
+            // their whole tile. Solid parts and other vehicles keep full width.
+            const double width = saddle && !part.info().has_flag( VPFLAG_OBSTACLE ) ? .30 : .50;
+            const bool hit = &veh == &car && align ?
+                             step_hits_square( local( from ), local( to ), { 0, 0, { 1, 0 } }, width ) :
                              step_hits_square( from, to, box );
             if( hit && ( &veh != &car || !open_passage( veh, part.part().mount ) ) ) {
                 return true;
@@ -2400,10 +2412,16 @@ void place_disembarked_rider( map &here, avatar &you, const vehicle &veh, const 
 }
 
 static bool exit_clear_at_seat( map &here, const avatar &you, const vehicle &veh, int seat,
-                                const tripoint_bub_ms &tile )
+                                const tripoint_bub_ms &tile,
+                                const world_position *landing = nullptr )
 {
+    // At a fractional saddle position the adjacent grid cell can contain
+    // the saddle itself. Only sampled dismounts may look beyond it. The
+    // full sweep below still caps the actual step at 1.5 tiles.
+    const int grid_distance = square_dist( tile, you.pos_bub( here ) );
     if( !here.inbounds( tile ) || tile.z() != you.posz() ||
-        square_dist( tile, you.pos_bub( here ) ) != 1 || !here.passable( tile ) ||
+        grid_distance < 1 || grid_distance > ( landing && cycle_saddle( veh, seat ) ? 2 : 1 ) ||
+        !here.passable( tile ) ||
         here.has_flag( ter_furn_flag::TFLAG_SHARP, tile ) ||
         here.has_flag( ter_furn_flag::TFLAG_ROUGH, tile ) || here.can_see_trap_at( tile, you ) ||
         you.is_dangerous_fields( here.field_at( tile ) ) ) {
@@ -2415,10 +2433,88 @@ static bool exit_clear_at_seat( map &here, const avatar &you, const vehicle &veh
     }
     const auto center = mount_position( veh, seat );
     const auto r = axes( ground_vehicle_pose( veh ).heading );
-    const auto to = exit_landing( here, veh, tile );
+    const auto to = landing ? *landing : exit_landing( here, veh, tile );
     return rider_tile( to ) == here.get_abs( tile ) && center.z == to.z &&
            !overlaps( to.x - center.x, to.y - center.y, r, 0.30 ) &&
            passenger_step_clear( here, you, veh, seat, to );
+}
+
+bool hand_cart( const vehicle &veh )
+{
+    return !veh.wheelcache.empty() && veh.get_points().size() == 1 &&
+           !veh.is_appliance() && !veh.is_towed() && !veh.is_towing() &&
+           veh.boarded_parts().empty() && !vehicle_in_motion( veh ) &&
+           !veh.vertical_velocity && !veh.is_falling && !veh.is_flying_in_air();
+}
+
+// A narrow frame has no aisle. Rounding a rotated wheel into the rider's
+// requested square should not trap the rider on the saddle. Try the closest
+// safe direction on that side, with the same sweep as a driver's exit.
+bool dismount_cycle( map &here, avatar &rider, vehicle &veh, double dx, double dy )
+{
+    if( !rider.in_vehicle || rider.controlling_vehicle || vehicle_in_motion( veh ) ||
+        veh.vertical_velocity || veh.is_flying_in_air() || veh.wheelcache.empty() ||
+        !supports_continuous_ground_motion( veh ) || ( !dx && !dy ) ) {
+        return false;
+    }
+    const int seat = passenger_seat( veh, rider );
+    // A narrow aisle still uses the normal walking and door-exit rules.
+    if( seat < 0 || !veh.part( seat ).info().has_flag( "SEAT" ) ) {
+        return false;
+    }
+    // A side basket widens the bike without adding a walkable aisle.
+    // The swept step below still checks each basket on the chosen side.
+    const bool saddle = cycle_saddle( veh, seat );
+    if( !saddle ) {
+        for( const auto &part : veh.get_all_parts() ) {
+            if( !part.part().is_fake && part.mount_pos().y() != veh.part( seat ).mount.y() ) {
+                return false;
+            }
+        }
+    }
+    const auto origin = rider.pos_bub( here );
+    const auto &offset = rider.realtime_tile_position();
+    const double length = std::hypot( dx, dy );
+    const auto axis = axes( ground_vehicle_pose( veh ).heading );
+    double best = -2;
+    std::optional<world_position> exit;
+    for( const auto &tile : here.points_in_radius( origin, saddle ? 2 : 1, 0 ) ) {
+        if( tile == origin || here.veh_at( tile ) ) {
+            continue;
+        }
+        // A rider can be a fraction of a square off center. At an angle the
+        // center-to-center segment often clips a wheel, but a short side step
+        // clears it. Keep the entire body (half width .30) inside its tile.
+        const auto pos = here.get_abs( tile );
+        for( double u : { .5, .301, .699 } ) {
+            for( double v : { .5, .301, .699 } ) {
+                const double x = tile.x() - origin.x() + u - offset[0];
+                const double y = tile.y() - origin.y() + v - offset[1];
+                const double distance = std::hypot( x, y );
+                if( distance > 1.5 ) {
+                    continue;
+                }
+                // Stay alongside this saddle where possible, so a reverse
+                // step returns to the same seat on a tandem.
+                const double along = saddle ? std::abs( x * axis.c + y * axis.s ) : 0.;
+                const double score = ( dx * x + dy * y ) / ( length * distance ) -
+                                     .1 * std::hypot( u - .5, v - .5 ) - .35 * along;
+                const world_position candidate{ pos.x() + u, pos.y() + v, pos.z() };
+                if( score > best && exit_clear_at_seat( here, rider, veh, seat, tile, &candidate ) ) {
+                    best = score;
+                    exit = candidate;
+                }
+            }
+        }
+    }
+    if( !exit ) {
+        return false;
+    }
+    here.unboard_vehicle( vpart_reference( veh, seat ), &rider, false );
+    const auto dest = rider_tile( *exit );
+    rider.setpos( here, here.get_bub( dest ) );
+    rider.set_realtime_tile_position( exit->x - dest.x(), exit->y - dest.y() );
+    return true;
 }
 
 bool passenger_exit_clear( map &here, const avatar &you, const vehicle &veh,
@@ -2460,11 +2556,12 @@ bool can_reach_passenger_seat( map &here, const avatar &you, vehicle &veh, int i
     // The swept body check below limits the actual distance to 1.5 tiles.
     return here.inbounds( selected ) &&
            ( square_dist( selected, you.pos_bub( here ) ) <= 1 ||
-             walking_through_door( veh, index, you ) ) && here.passable( selected ) &&
+             cycle_saddle( veh, index ) || walking_through_door( veh, index, you ) ) &&
+           here.passable( selected ) &&
            passenger_step_clear( here, you, veh, index, mount_position( veh, index ) );
 }
 
-bool walk_into_angled_door( map &here, avatar &you, double dx, double dy )
+bool walk_onto_vehicle( map &here, avatar &you, double dx, double dy )
 {
     const double stride = std::hypot( dx, dy );
     if( you.in_vehicle || you.is_mounted() || you.is_underwater() || you.is_hauling() ||
@@ -2475,23 +2572,31 @@ bool walk_into_angled_door( map &here, avatar &you, double dx, double dy )
     const auto &offset = you.realtime_tile_position();
     const double x = you.pos_abs().x() + offset[0];
     const double y = you.pos_abs().y() + offset[1];
-    // Check only nearby doorways. An angled door can be clear in chassis
-    // space while the axis-aligned grid still blocks both feet on its posts.
+    // Two adjacent saddles may be in reach. Prefer the one the player is
+    // walking toward, independent of map iteration order.
+    std::optional<tripoint_bub_ms> best_saddle;
+    double best_error = std::numeric_limits<double>::infinity();
+    // A rotated door or saddle can be clear in chassis space while the
+    // rounded vehicle grid still blocks the approach.
     for( const auto &tile : here.points_in_radius( you.pos_bub( here ), 2, 0 ) ) {
         const auto part = here.veh_at( tile ).part_with_feature( VPFLAG_BOARDABLE, true );
-        if( !part || !open_passage( part->vehicle(), part->mount_pos() ) ) {
+        if( !part ) {
             continue;
         }
         vehicle &veh = part->vehicle();
         const int seat = part->part_index();
+        const bool saddle = cycle_saddle( veh, seat );
+        if( !saddle && !open_passage( veh, part->mount_pos() ) ) {
+            continue;
+        }
         const auto pose = ground_vehicle_pose( veh );
-        if( std::abs( std::remainder( pose.heading, 90.0 ) ) < .001 ) {
+        if( !saddle && std::abs( std::remainder( pose.heading, 90.0 ) ) < .001 ) {
             continue;
         }
         const auto center = mount_position( veh, seat );
         const double distance = std::hypot( center.x - x, center.y - y );
-        if( distance > 1.2 || distance < .001 ||
-            ( center.x - x ) * dx + ( center.y - y ) * dy < .7 * distance * stride ||
+        if( distance > ( saddle ? 1.5 : 1.2 ) || distance < .001 ||
+            ( center.x - x ) * dx + ( center.y - y ) * dy < ( saddle ? .8 : .7 ) * distance * stride ||
             !can_reach_passenger_seat( here, you, veh, seat ) ) {
             continue;
         }
@@ -2505,11 +2610,21 @@ bool walk_into_angled_door( map &here, avatar &you, double dx, double dy )
             !ensure_part_identity( veh, seat ) ) {
             continue;
         }
-        const double remaining = std::max( 0., 1. - stride / distance );
+        // Snap onto the actual saddle. Leaving the rider on the threshold
+        // can put them on the next mount after a turn.
+        const double remaining = saddle ? 0. : std::max( 0., 1. - stride / distance );
         const auto next = rider_position( veh, seat, pose, { forward * remaining, right * remaining }, center.z );
         const auto dest = here.get_bub( rider_tile( next ) );
         if( !here.inbounds( dest ) || here.can_see_trap_at( dest, you ) ||
             you.is_dangerous_fields( here.field_at( dest ) ) ) {
+            continue;
+        }
+        if( saddle ) {
+            const double error = std::hypot( center.x - x - dx / stride, center.y - y - dy / stride );
+            if( error < best_error ) {
+                best_error = error;
+                best_saddle = tile;
+            }
             continue;
         }
         here.board_vehicle( tile, &you );
@@ -2517,6 +2632,10 @@ bool walk_into_angled_door( map &here, avatar &you, double dx, double dy )
             project_rider( here, veh, seat, you, pose, { forward * remaining, right * remaining } );
             return true;
         }
+    }
+    if( best_saddle ) {
+        const auto vp = here.veh_at( *best_saddle );
+        return vp && board_realtime_passenger( here, you, vp->vehicle(), *best_saddle );
     }
     return false;
 }
@@ -2631,6 +2750,15 @@ bool interact_with_vehicle_controls( avatar &you, map &here, const tripoint_abs_
         }
         // A driver in the middle of a bus must be able to walk to a door.
         release_controls();
+        // A skewed bicycle may have no clear tile center. Use the same
+        // sub-tile clearance check as a passenger stepping off the saddle.
+        const auto axis = axes( ground_vehicle_pose( *veh ).heading );
+        if( dismount_cycle( here, you, *veh, -axis.s, axis.c ) ) {
+            if( &you == &get_avatar() ) {
+                g->update_map( you );
+            }
+            return true;
+        }
         add_msg( m_info, _( "There is no room to step out of this vehicle." ) );
         return true;
     }

@@ -4,6 +4,12 @@
 #include "fp3d_hud.h"
 #include "fp3d_menu_demo.h"
 #include "fp3d_peer_vehicle.h"
+#include "fp3d_peer_view.h"
+#include "fp3d_peer_inventory.h"
+#include "fp3d_map.h"
+#include "realtime_sight.h"
+#include "overmapbuffer.h"
+#include "map_scale_constants.h"
 #include "json_loader.h"
 #include "fp3d_vehicle_panel.h"
 #include "creature_tracker.h"
@@ -17,6 +23,7 @@
 #include "scent_map.h"
 #include "timed_event.h"
 #include "realtime_vehicle.h"
+#include "realtime_saved_seat.h"
 #include "realtime_aircraft_sight.h"
 #include "level_cache.h"
 #include "realtime_regions.h"
@@ -105,10 +112,10 @@ TEST_CASE( "walk_through_angled_passenger_door_after_stopping", "[mp_car_exit]" 
     rider.setpos( here, here.get_bub( outside ) );
     rider.set_realtime_tile_position( x - outside.x(), y - outside.y() );
     car->close( here, door );
-    CHECK_FALSE( walk_into_angled_door( here, rider, .1, -.1 ) );
+    CHECK_FALSE( walk_onto_vehicle( here, rider, .1, -.1 ) );
     car->open( here, door );
     car->velocity = 100;
-    CHECK_FALSE( walk_into_angled_door( here, rider, .1, -.1 ) );
+    CHECK_FALSE( walk_onto_vehicle( here, rider, .1, -.1 ) );
     car->velocity = 0;
     REQUIRE_FALSE( rider.in_vehicle );
     const player_id id = role == 2 ? player_id{ 2 } : player_id{ 1 };
@@ -234,6 +241,157 @@ TEST_CASE( "realtime_notification_and_spell_gestures_are_scoped", "[mp_spell][rt
         CHECK( input.aiming( true, true, false ) );
         input.sample( false, false, true );
         CHECK( input.aiming( true, false, false ) );
+    }
+}
+
+TEST_CASE( "hand_cart_and_angled_bicycle_for_each_player", "[realtime_handcart]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 );
+    const int angle = GENERATE( -1, 0, 30, 45, 75, 135 );
+    CAPTURE( role, angle );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81991 ) );
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    for( const auto &p : here.points_in_radius( tile, 9, 0 ) ) {
+        here.ter_set( p, ter_id( "t_pavement" ) );
+        here.furn_set( p, furn_id( "f_null" ) );
+    }
+    const auto away = tile + point( 0, 6 );
+    const auto start = angle == 0 ? tile + point::south : tile;
+    host.setpos( here, role == 2 ? away : start );
+    guest.setpos( here, role == 2 ? start : away );
+    auto &rider = role == 2 ? guest : host;
+    rider.set_realtime_tile_position( .5, .5 );
+    const auto site = angle < 0 ? tile + point::east : tile;
+    auto *car = here.add_vehicle( vproto_id( angle < 0 ? "shopping_cart" : "bicycle" ),
+                                 site, units::from_degrees( std::max( 0, angle ) ), 0, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] { here.destroy_vehicle( car ); } );
+    car->realtime_entity_id = 92817;
+    here.rebuild_vehicle_level_caches();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        rider.grab( object_type::NONE );
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    player_command cmd;
+    const auto move = [&]( int x, int y ) {
+        ++cmd.sequence;
+        cmd.movement.x = x;
+        cmd.movement.y = y;
+        sim.step( 50ms, { { player_id{ role == 2 ? 2u : 1u }, cmd } } );
+    };
+    if( angle == 0 ) {
+        move( 0, -1 );
+        REQUIRE( rider.in_vehicle );
+        move( 0, -1 );
+        CHECK( rider.in_vehicle );
+        for( int i = 0; i < 20 && rider.in_vehicle; ++i ) {
+            move( 0, -1 );
+        }
+        CHECK_FALSE( rider.in_vehicle );
+        CHECK( rider.pos_bub( here ) == tile + point::north );
+    } else if( angle < 0 ) {
+        REQUIRE( hand_cart( *car ) );
+        const auto pos = here.get_abs( site );
+        if( role == 2 ) {
+            fp3d_multiplayer::peer_map controls;
+            auto &cell = controls.cells[{ pos.x(), pos.y() }];
+            cell.first = here.ter( site ).id().str();
+            cell.cart = car->realtime_entity_id;
+            std::ostringstream data;
+            JsonOut out( data );
+            out.start_object();
+            out.member( "base", 0 );
+            out.member( "version", 1 );
+            out.member( "z", 0 );
+            controls.write_cells( out, controls.cells, true );
+            ++controls.version;
+            out.end_object();
+            fp3d_multiplayer::peer_view client;
+            REQUIRE( client.apply_terrain( data.str(), true ) );
+            CHECK( client.terrain.cells.at( { pos.x(), pos.y() } ).cart == car->realtime_entity_id );
+            CHECK( here.sees( guest.pos_bub( here ), site, 2 ) );
+            CHECK( sees_tile( guest, here, site ) );
+            CHECK( car->is_owned_by( guest, true ) );
+            CHECK( get_creature_tracker().continuous_projection() );
+            CHECK( guest.get_grab_type() == object_type::NONE );
+            CHECK( here.veh_at( site ) );
+            REQUIRE( controls.interact( guest, R"({"sequence":1,"version":1,"grab":true,"token":0,"x":)" +
+                                        std::to_string( pos.x() ) + R"(,"y":)" + std::to_string( pos.y() ) + "}" ) );
+        } else {
+            rider.grab( object_type::VEHICLE, tripoint_rel_ms::east );
+        }
+        REQUIRE( rider.get_grab_type() == object_type::VEHICLE );
+        for( int i = 0; i < 20 && rider.pos_abs() != pos; ++i ) {
+            move( 1, 0 );
+        }
+        REQUIRE( rider.pos_abs() == pos );
+        REQUIRE( car->pos_abs() == pos + tripoint_rel_ms::east );
+        for( int i = 0; i < 20 && rider.pos_abs() == pos; ++i ) {
+            move( -1, 0 );
+        }
+        CHECK( rider.pos_abs() == pos - tripoint_rel_ms::east );
+        CHECK( car->pos_abs() == pos );
+        here.ter_set( site + point::east, ter_id( "t_wall" ) );
+        for( int i = 0; i < 10; ++i ) {
+            move( 1, 0 );
+        }
+        CHECK( car->pos_abs() == pos );
+        CHECK_FALSE( rider.in_vehicle );
+        overmap_buffer.add_vehicle( car );
+        const on_out_of_scope untrack( [&] { overmap_buffer.remove_vehicle( car ); } );
+        const auto omt = project_to<coords::omt>( pos );
+        CHECK( fp3d_map::tracked_vehicles( omt ).find( car->name ) != std::string::npos );
+        CHECK( fp3d_map::tracked_vehicles( omt + tripoint_rel_omt( 0, 0, 1 ) ).empty() );
+        if( role == 2 ) {
+            fp3d_multiplayer::inventory_session server;
+            fp3d_multiplayer::inventory_snapshot client;
+            REQUIRE( client.read( server.handle( guest, here, "open", { omt } ) ) );
+            REQUIRE( client.atlas.count( omt ) );
+            CHECK( client.atlas.at( omt ).vehicles.find( car->name ) != std::string::npos );
+        }
+    } else {
+        here.board_vehicle( tile, &rider );
+        REQUIRE( rider.in_vehicle );
+        car->realtime_pose = ground_vehicle_pose( *car );
+        car->realtime_pose->x += .34;
+        car->realtime_pose->y -= .25;
+        rider.set_realtime_tile_position( .84, .25 );
+        const bool driving = GENERATE( false, true );
+        CAPTURE( driving );
+        if( driving ) {
+            rider.controlling_vehicle = true;
+            REQUIRE( interact_with_vehicle_controls( rider, here, rider.pos_abs() ) );
+        } else {
+            move( 0, -1 );
+        }
+        CHECK_FALSE( rider.controlling_vehicle );
+        CHECK_FALSE( rider.in_vehicle );
+        CHECK( passenger_seat( *car, rider ) < 0 );
+        CHECK( rider.pos_bub( here ) != tile );
     }
 }
 
@@ -385,6 +543,151 @@ static fp3d_multiplayer::vehicle_dashboard transport_dashboard(
         CHECK( client.driving->flight_label( true ) == hud.driving->flight_label( true ) );
     }
     return view;
+}
+
+TEST_CASE( "tandem_saddles_with_side_baskets", "[tandem_entry]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 );
+    const int angle = GENERATE( 270, 245, 225 );
+    const bool front = GENERATE( false, true );
+    CAPTURE( role, angle, front );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81991 ) );
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    for( const auto &p : here.points_in_radius( tile, 9, 0 ) ) {
+        here.ter_set( p, ter_id( "t_pavement" ) );
+        here.furn_set( p, furn_id( "f_null" ) );
+    }
+    auto *car = here.add_vehicle( vproto_id( "tandem" ), tile, units::from_degrees( angle ), 0, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] { here.destroy_vehicle( car ); } );
+    car->realtime_entity_id = 92818;
+    car->is_locked = false;
+    REQUIRE( car->install_part( here, point_rel_ms( 1, 0 ), vpart_id( "basketlg" ) ) >= 0 );
+    REQUIRE( car->install_part( here, point_rel_ms( 0, 1 ), vpart_id( "basketsm_external" ) ) >= 0 );
+    REQUIRE( car->install_part( here, point_rel_ms( -1, 1 ), vpart_id( "basketlg_external" ) ) >= 0 );
+    const point_rel_ms back( -1, 0 );
+    const point_rel_ms driver( 0, 0 );
+    const int seat = car->part_with_feature( front ? driver : back, VPFLAG_BOARDABLE, true );
+    const int second = car->part_with_feature( front ? back : driver, VPFLAG_BOARDABLE, true );
+    REQUIRE( second >= 0 );
+    REQUIRE( seat >= 0 );
+    for( int i : car->parts_at_relative( back, true ) ) {
+        auto &p = car->part( i );
+        car->set_hp( p, p.info().durability * ( p.info().has_flag( "SEAT" ) ? 8 : 3 ) / 10, false );
+    }
+    here.rebuild_vehicle_level_caches();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    car->realtime_pose = ground_vehicle_pose( *car );
+    car->realtime_pose->heading = angle;
+    car->realtime_pose->x += .20;
+    car->realtime_pose->y -= .22;
+    auto &rider = role == 2 ? guest : host;
+    auto &other = role == 2 ? host : guest;
+    const auto center = mount_position( *car, seat );
+    const double x = center.x + std::sin( angle * 0.01745329252 ) * 1.05;
+    const double y = center.y - std::cos( angle * 0.01745329252 ) * 1.05;
+    const tripoint_abs_ms start( static_cast<int>( std::floor( x ) ), static_cast<int>( std::floor( y ) ), 0 );
+    rider.setpos( here, here.get_bub( start ) );
+    rider.set_realtime_tile_position( x - start.x(), y - start.y() );
+    const auto other_tile = car->bub_part_pos( here, second );
+    other.setpos( here, other_tile );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( other.in_vehicle ) {
+            here.unboard_passenger( other, other.pos_bub( here ) );
+        }
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    player_command cmd;
+    const auto move = [&]( int x, int y ) {
+        ++cmd.sequence;
+        cmd.movement.x = x;
+        cmd.movement.y = y;
+        sim.step( 50ms, { { player_id{ role == 2 ? 2u : 1u }, cmd } } );
+    };
+    if( role ) {
+        here.board_vehicle( other_tile, &other );
+        REQUIRE( other.in_vehicle );
+    }
+    REQUIRE( can_board_mount( here, *car, seat, 0 ) );
+    const auto landing = here.get_bub( tripoint_abs_ms( static_cast<int>( std::floor( center.x ) ),
+                                       static_cast<int>( std::floor( center.y ) ), 0 ) );
+    here.ter_set( landing, ter_id( "t_wall" ) );
+    CHECK_FALSE( can_reach_passenger_seat( here, rider, *car, seat ) );
+    here.ter_set( landing, ter_id( "t_pavement" ) );
+    CHECK( can_reach_passenger_seat( here, rider, *car, seat ) );
+    for( int i = 0; i < 9 && !rider.in_vehicle; ++i ) {
+        move( 1, angle == 225 ? -1 : 0 );
+    }
+    REQUIRE( rider.in_vehicle );
+    REQUIRE( passenger_seat( *car, rider ) == seat );
+    for( int i = 0; i < 12; ++i ) {
+        move( 1, angle == 225 ? -1 : 0 );
+    }
+    CHECK( passenger_seat( *car, rider ) == seat );
+    CHECK_FALSE( can_board_mount( here, *car, seat, 0 ) );
+    move( 0, 0 );
+    move( -1, 0 );
+    CHECK_FALSE( rider.in_vehicle );
+    CHECK( passenger_seat( *car, rider ) < 0 );
+    CHECK( other.in_vehicle == ( role != 0 ) );
+    const bool by_menu = GENERATE( true, false );
+    CAPTURE( by_menu );
+    if( by_menu ) {
+        REQUIRE( board_realtime_passenger( here, rider, *car, car->bub_part_pos( here, seat ) ) );
+    } else {
+        move( 0, 0 );
+        move( 1, angle == 225 ? -1 : 0 );
+        REQUIRE( passenger_seat( *car, rider ) == seat );
+    }
+    if( !front ) {
+        CHECK_FALSE( fp3d_hud::vehicle_status( rider, here ) );
+        return;
+    }
+    fp3d_multiplayer::vehicle_session server;
+    for( bool control : { true, false, true } ) {
+        for( int i = 0; i < 40 && rider.activity; ++i ) {
+            move( 0, 0 );
+        }
+        CAPTURE( control, rider.activity.id().str(), rider.controlling_vehicle, car->engine_on,
+                 car->is_locked, can_take_vehicle_controls( rider, here, *car ) );
+        REQUIRE( fp3d_hud::vehicle_status( rider, here ) );
+        if( role == 2 ) {
+            const auto view = transport_dashboard( server, rider, here, *car, !control );
+            REQUIRE( server.execute( rider, here, view.vehicle_id, view.revision, -1 ) );
+        } else {
+            const fp3d_interaction::vehicle_panel_target panel( rider, here, rider.pos_bub( here ), true );
+            if( control ) {
+                REQUIRE( panel.apply_driving_action( rider, here, fp3d_interaction::driving_action::take_control ) );
+            } else {
+                REQUIRE( panel.stop_driving( rider, here ) );
+            }
+        }
+        CHECK( rider.controlling_vehicle == control );
+        CHECK( passenger_seat( *car, rider ) == seat );
+    }
 }
 
 TEST_CASE( "continuous_driving_across_vehicle_types", "[realtime_transport]" )

@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <tuple>
 #include <unordered_set>
+#include <utility>
 
 #include "fp3d_cell_index.h"
 #include "fp3d_scene.h"
@@ -83,39 +85,63 @@ block_light_levels propagate( const block_light_topology &topology,
     return levels;
 }
 
+constexpr auto bit = []( light_face face ) { return static_cast<std::uint8_t>( face ); };
+constexpr auto horizontal = bit( light_face::east ) | bit( light_face::west ) |
+                            bit( light_face::south ) | bit( light_face::north );
+
+block_light_cell light_cell_for( const fp3d_snapshot::cell &tile )
+{
+    using kind = fp3d_snapshot::terrain_kind;
+    const bool opaque = tile.kind == kind::wall || tile.kind == kind::closed_door ||
+                        tile.kind == kind::damaged_door || tile.kind == kind::obstacle ||
+                        ( tile.kind == kind::window && tile.pane == fp3d_snapshot::window_pane::covered );
+    const bool glass = tile.kind == kind::glass || ( tile.kind == kind::window &&
+                       tile.pane == fp3d_snapshot::window_pane::glazed );
+    block_light_cell cell;
+    if( !opaque ) {
+        cell.open_faces = horizontal;
+        cell.glass_above = tile.glass_ceiling && !tile.cutaway_ceiling;
+        cell.glass_floor = tile.terrain.find( "glass" ) != std::string::npos &&
+                           fp3d_snapshot::is_glass_roof( tile.terrain );
+        if( !tile.ceiling_present && !tile.cutaway_ceiling ) {
+            cell.open_faces |= bit( light_face::up );
+        }
+        if( !tile.floor_present ) {
+            cell.open_faces |= bit( light_face::down );
+        }
+        // A pane spans a snapshotted tile and attenuates entry into it.
+        cell.attenuation = glass ? glass_light_loss : 1;
+    }
+    return cell;
+}
+
 block_light_topology scene_topology( const fp3d_snapshot::scene_snapshot &scene,
-        const block_light_topology &receiver_air )
+        const block_light_topology &receiver_air, bool *unique = nullptr )
 {
     block_light_topology topology;
     topology.reserve( scene.cells.size() + receiver_air.size() );
-    constexpr auto bit = []( light_face face ) { return static_cast<std::uint8_t>( face ); };
-    constexpr auto horizontal = bit( light_face::east ) | bit( light_face::west ) |
-                                bit( light_face::south ) | bit( light_face::north );
+    // Native camera grids use Z/Y/X and peer maps use X/Y on the current
+    // storey. Include remembered cells in the proof: they can become visible.
+    bool rows = true;
+    bool columns = true;
+    const tripoint_abs_ms *previous = nullptr;
     for( const auto &tile : scene.cells ) {
-        if( tile.known != fp3d_snapshot::knowledge::visible || tile.exterior_only ) {
+        if( tile.exterior_only ) {
             continue;
         }
-        using kind = fp3d_snapshot::terrain_kind;
-        const bool opaque = tile.kind == kind::wall || tile.kind == kind::closed_door ||
-                            tile.kind == kind::damaged_door || tile.kind == kind::obstacle ||
-                            ( tile.kind == kind::window && tile.pane == fp3d_snapshot::window_pane::covered );
-        const bool glass = tile.kind == kind::glass || ( tile.kind == kind::window &&
-                           tile.pane == fp3d_snapshot::window_pane::glazed );
-        block_light_cell cell;
-        if( !opaque ) {
-            cell.open_faces = horizontal;
-            cell.glass_above = tile.glass_ceiling && !tile.cutaway_ceiling;
-            cell.glass_floor = tile.terrain.find( "glass" ) != std::string::npos &&
-                               fp3d_snapshot::is_glass_roof( tile.terrain );
-            if( !tile.ceiling_present && !tile.cutaway_ceiling ) {
-                cell.open_faces |= bit( light_face::up );
+        if( unique ) {
+            const auto &p = tile.position;
+            if( previous ) {
+                const auto &q = *previous;
+                rows &= std::make_tuple( q.z(), q.y(), q.x() ) < std::make_tuple( p.z(), p.y(), p.x() );
+                columns &= std::make_tuple( q.z(), q.x(), q.y() ) < std::make_tuple( p.z(), p.x(), p.y() );
             }
-            if( !tile.floor_present ) {
-                cell.open_faces |= bit( light_face::down );
-            }
-            // A pane spans a snapshotted tile and attenuates entry into it.
-            cell.attenuation = glass ? glass_light_loss : 1;
+            previous = &p;
         }
+        if( tile.known != fp3d_snapshot::knowledge::visible ) {
+            continue;
+        }
+        const auto cell = light_cell_for( tile );
         auto [existing, inserted] = topology.try_emplace( tile.position, cell );
         if( !inserted ) {
             existing->second.open_faces &= cell.open_faces;
@@ -123,6 +149,9 @@ block_light_topology scene_topology( const fp3d_snapshot::scene_snapshot &scene,
             existing->second.glass_above &= cell.glass_above;
             existing->second.glass_floor &= cell.glass_floor;
         }
+    }
+    if( unique ) {
+        *unique = rows || columns;
     }
     for( const auto &[position, air] : receiver_air ) {
         topology.try_emplace( position, air );
@@ -149,6 +178,48 @@ block_light_topology scene_topology( const fp3d_snapshot::scene_snapshot &scene,
         }
     }
     return topology;
+}
+
+// A visibility change inserts or removes one physical cell. Glass joins
+// modify both ends of a vertical edge, and duplicate positions merge faces.
+// Retain the general solver for those layouts. Validate before any mutation.
+bool patch_visibility( const fp3d_snapshot::scene_snapshot &scene,
+                       const block_light_topology &air, block_light_topology &topology,
+                       std::unordered_set<tripoint_abs_ms> &changed )
+{
+    if( scene.visibility_changes.empty() ||
+        scene.visibility_changes.size() > std::max<size_t>( 128, topology.size() / 8 ) ) {
+        return false;
+    }
+    for( const size_t i : scene.visibility_changes ) {
+        const auto &tile = scene.cells[i];
+        if( tile.exterior_only ) {
+            continue;
+        }
+        const auto &p = tile.position;
+        const auto below = topology.find( p + tripoint_rel_ms::below );
+        const auto above = topology.find( p + tripoint_rel_ms::above );
+        const auto cell = light_cell_for( tile );
+        if( air.count( p ) || cell.glass_above || cell.glass_floor ||
+            ( below != topology.end() && below->second.glass_above ) ||
+            ( above != topology.end() && above->second.glass_floor ) ) {
+            return false;
+        }
+    }
+    changed.reserve( scene.visibility_changes.size() );
+    for( const size_t i : scene.visibility_changes ) {
+        const auto &tile = scene.cells[i];
+        if( tile.exterior_only ) {
+            continue;
+        }
+        if( tile.known == fp3d_snapshot::knowledge::visible ) {
+            topology.insert_or_assign( tile.position, light_cell_for( tile ) );
+        } else {
+            topology.erase( tile.position );
+        }
+        changed.insert( tile.position );
+    }
+    return true;
 }
 } // namespace
 
@@ -338,7 +409,7 @@ scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &
 
 const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_snapshot &scene,
         float full_level_emission, const block_light_topology &receiver_air,
-        std::vector<block_light_source> exposed )
+        const std::vector<block_light_source> &exposed )
 {
     const auto sources = scene_block_sources( scene, full_level_emission );
     last_update_ = {};
@@ -357,7 +428,8 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     // Both seed maps depend on which cells can receive light. A different
     // air sample or a new door invalidates them even if all emitters match.
     const bool reuse_block = reuse_grid && block_inputs_ == sources;
-    const bool reuse_sky = reuse_grid && sky_inputs_ == exposed;
+    const bool same_sky_inputs = ready_ && geometry_generation_ && sky_inputs_ == exposed;
+    const bool reuse_sky = reuse_grid && same_sky_inputs;
     last_update_.topology_reused = reuse_grid;
     last_update_.block_inputs_reused = reuse_block;
     last_update_.sky_inputs_reused = reuse_sky;
@@ -365,25 +437,33 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
         last_update_.rebuilt = false;
         return lights_;
     }
+    std::unordered_set<tripoint_abs_ms> changed;
+    const bool patched = !reuse_grid && ready_ && unique_positions_ && scene.visibility_base &&
+                         geometry_generation_ == scene.visibility_base && receiver_air_ == receiver_air &&
+                         patch_visibility( scene, receiver_air, topology_, changed );
+    last_update_.topology_patched = patched;
     block_light_topology replacement;
-    if( !reuse_grid ) {
-        replacement = scene_topology( scene, receiver_air );
+    if( !reuse_grid && !patched ) {
+        replacement = scene_topology( scene, receiver_air, &unique_positions_ );
     }
-    const auto &next = reuse_grid ? topology_ : replacement;
+    const auto &next = reuse_grid || patched ? topology_ : replacement;
+    const bool patch_sky = patched && direct_sky_seeds_ && same_sky_inputs;
     geometry_generation_ = scene.geometry_generation;
     if( geometry_generation_ ) {
-        if( !reuse_grid ) {
+        if( !reuse_grid && !patched ) {
             receiver_air_ = receiver_air;
         }
         if( !reuse_block ) {
             block_inputs_ = sources;
         }
-        if( !reuse_sky ) {
-            sky_inputs_ = std::move( exposed );
+        if( !same_sky_inputs ) {
+            sky_inputs_ = exposed;
         }
     }
     const auto &sky_seeds = geometry_generation_ ? sky_inputs_ : exposed;
-    block_light_levels block_sources, sky_sources, outside;
+    block_light_levels block_sources, new_sky_sources, new_outside;
+    auto &sky_sources = patch_sky ? sky_sources_ : new_sky_sources;
+    auto &outside = patch_sky ? exposed_ : new_outside;
     const auto add_seed = []( block_light_levels &seeds, const block_light_source &source ) {
         const auto level = static_cast<std::uint8_t>( std::clamp( source.level, 0, max_block_light ) );
         if( level ) {
@@ -399,7 +479,20 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
             }
         }
     }
-    if( !reuse_sky ) {
+    if( patch_sky ) {
+        // The exposure vector is identical and contains one valid source
+        // per position. Only membership in the receiving grid has changed.
+        for( const auto &p : changed ) {
+            const auto source = outside.find( p );
+            const auto cell = next.find( p );
+            if( source != outside.end() && cell != next.end() && cell->second.open_faces ) {
+                sky_sources.insert_or_assign( p, source->second );
+            } else {
+                sky_sources.erase( p );
+            }
+        }
+    } else if( !reuse_sky ) {
+        direct_sky_seeds_ = true;
         sky_sources.reserve( sky_seeds.size() );
         outside.reserve( sky_seeds.size() );
         for( const auto &source : sky_seeds ) {
@@ -407,11 +500,11 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
             if( cell != next.end() && cell->second.open_faces ) {
                 add_seed( sky_sources, source );
             }
-            outside.try_emplace( source.position, source.level );
+            const bool inserted = outside.try_emplace( source.position, source.level ).second;
+            direct_sky_seeds_ &= inserted && source.level > 0 && source.level <= max_block_light;
         }
     }
 
-    std::unordered_set<tripoint_abs_ms> changed;
     const size_t dirty_limit = std::max<size_t>( 128, next.size() / 8 );
     const auto compare = [&]( const auto &before, const auto &after, const auto &equal ) {
         for( const auto &[position, value] : after ) {
@@ -441,14 +534,14 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
     };
     // Only topology changes couple the two propagation channels. A moving
     // torch cannot alter incoming sky, even if a full block solve is needed.
-    bool incremental = reuse_grid || ( ready_ && compare( topology_, next, same_cell ) );
+    bool incremental = reuse_grid || patched || ( ready_ && compare( topology_, next, same_cell ) );
     const bool same_topology = incremental && changed.empty();
     const bool solve_block = !reuse_block && ( !same_topology || block_sources_ != block_sources );
     const bool solve_sky = !reuse_sky && ( !same_topology || sky_sources_ != sky_sources ||
                                          exposed_ != outside );
     incremental = incremental &&
                        ( !solve_block || compare( block_sources_, block_sources, same_level ) ) &&
-                       ( !solve_sky || ( compare( sky_sources_, sky_sources, same_level ) &&
+                       ( !solve_sky || patch_sky || ( compare( sky_sources_, sky_sources, same_level ) &&
                                          compare( exposed_, outside, same_level ) ) );
     last_update_.changed_inputs = changed.size();
     if( incremental && changed.empty() ) {
@@ -551,13 +644,13 @@ const scene_light_levels &scene_light_cache::update( const fp3d_snapshot::scene_
         }
     }
     last_update_.rebuilt = !incremental;
-    if( !same_topology ) {
+    if( !same_topology && !patched ) {
         topology_ = std::move( replacement );
     }
     if( solve_block ) {
         block_sources_ = std::move( block_sources );
     }
-    if( solve_sky ) {
+    if( solve_sky && !patch_sky ) {
         sky_sources_ = std::move( sky_sources );
         exposed_ = std::move( outside );
     }

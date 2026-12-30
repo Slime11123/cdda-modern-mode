@@ -33,6 +33,9 @@
 #include "imgui/imgui_impl_sdlrenderer3.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_spell_mode.h"
+#include "fp3d_inventory.h"
+#include "fp3d_peer_inventory.h"
+#include "fp3d_reload_wheel.h"
 #include "game.h"
 #include "global_vars.h"
 #include "item.h"
@@ -553,6 +556,197 @@ TEST_CASE( "magiclysm_secondary_flame_footprint_follows_living_targets", "[.][mp
     sp.cast_all_effects( caster, center );
     CHECK( caster.has_effect( efftype_id( "onfire" ), bodypart_id( "torso" ) ) );
     CHECK_FALSE( other.has_effect( efftype_id( "onfire" ) ) );
+}
+
+TEST_CASE( "spell_shortcuts_reopen_for_the_same_character_only", "[.][modern_magic]" )
+{
+    using namespace fp3d_spell_mode;
+    load_shortcuts( "test/solo" );
+    selection key;
+    key.id = "dimension_door";
+    key.locked_monster = 19;
+    key.layer = 1;
+    shortcuts[4] = key;
+    REQUIRE( save_shortcuts() );
+    load_shortcuts( "test/guest" );
+    CHECK_FALSE( shortcuts[4] );
+    load_shortcuts( "test/solo" );
+    REQUIRE( shortcuts[4] );
+    CHECK( shortcuts[4]->id == key.id );
+    CHECK( shortcuts[4]->locked_monster == 0 );
+    CHECK( shortcuts[4]->layer == 0 );
+    shortcuts[4].reset();
+    REQUIRE( save_shortcuts() );
+    load_shortcuts( "test/solo" );
+    CHECK_FALSE( shortcuts[4] );
+    load_shortcuts( "" );
+}
+
+TEST_CASE( "modern_magic_movement_deck_and_crystal_loading", "[.][modern_magic]" )
+{
+    const int role = GENERATE( 0, 1, 2 );
+    const int scenario = GENERATE( 0, 1, 2, 3, 4 );
+    CAPTURE( role, scenario );
+    const isolated_spell_world world;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &primary = get_avatar();
+    avatar visitor;
+    auto &caster = role == 2 ? visitor : primary;
+    auto &other = role == 2 ? primary : visitor;
+    const tripoint_bub_ms origin( 64, 65, 0 );
+    if( role != 2 ) {
+        visitor.set_body();
+        visitor.normalize();
+        visitor.setID( character_id( 82996 ) );
+    }
+    other.setpos( here, origin + point( -12, 0 ) );
+    prepare_mage( caster, origin );
+    native_player_simulation sim( *g, here, primary, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, visitor, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    const scoped_crafter crafter( caster );
+    player_command cmd;
+    const auto tick = [&] {
+        ++cmd.sequence;
+        sim.step( 50ms, { { player_id{ role == 2 ? 2u : 1u }, cmd } } );
+    };
+    if( scenario < 2 ) {
+        using namespace fp3d_inventory;
+        item mana( itype_id( "crystallized_mana" ) );
+        mana.charges = 10;
+        auto ammo = caster.i_add( mana );
+        auto crystal = caster.i_add( item( itype_id( "small_mana_crystal" ) ) );
+        caster.set_wielded_item( item( itype_id( "wand_magic_missile_minor" ) ) );
+        auto wand = caster.get_wielded_item();
+        // A live admission server assigns identities when publishing inventory.
+        ammo->realtime_item_id = 85001;
+        crystal->realtime_item_id = 85002;
+        wand->realtime_item_id = 85003;
+        const auto reload = [&]( const item_location &from, const item_location &to ) {
+            const auto targets = realtime_reload_targets( from, caster, here );
+            REQUIRE( std::find( targets.begin(), targets.end(), to ) != targets.end() );
+            operation action;
+            action.kind = operation_kind::use;
+            action.use_method = reload_from_inventory;
+            action.items.emplace_back( from, 1 );
+            action.destination = to;
+            if( role == 2 ) {
+                fp3d_multiplayer::inventory_session server;
+                if( scenario == 1 && to == wand ) {
+                    server.handle( caster, here, "reload" );
+                } else {
+                    fp3d_multiplayer::inventory_snapshot client;
+                    REQUIRE( client.read( server.handle( caster, here, "open" ) ) );
+                    const auto index = [&]( const item_location &where ) {
+                        const auto it = std::find_if( client.details.begin(), client.details.end(),
+                        [&]( const auto &row ) { return row.id == where->realtime_item_id; } );
+                        REQUIRE( it != client.details.end() );
+                        return static_cast<int>( it - client.details.begin() );
+                    };
+                    const int src = index( from );
+                    const int dest = index( to );
+                    CAPTURE( src, dest, from->typeId().str(), to->typeId().str() );
+                    const auto &offer = client.details[src].reload_targets;
+                    REQUIRE( std::find( offer.begin(), offer.end(), dest ) != offer.end() );
+                    client.request( src, "load_into", dest );
+                    server.next_request = {};
+                    server.handle( caster, here, client.pending );
+                }
+                REQUIRE( caster.activity.id() == activity_id( "ACT_RELOAD" ) );
+            } else if( scenario == 1 && to == wand ) {
+                REQUIRE( fp3d_reload_wheel::quick_reload( caster, here, true ) );
+            } else {
+                REQUIRE( start_realtime_inventory_reload( action, caster, here ) );
+            }
+            for( int i = 0; i < 150 && caster.activity; ++i ) {
+                tick();
+            }
+            REQUIRE_FALSE( caster.activity );
+        };
+        reload( ammo, crystal );
+        REQUIRE( crystal->ammo_remaining() == 10 );
+        reload( crystal, wand );
+        REQUIRE( wand->magazine_current() );
+        CHECK( wand->ammo_remaining() == 10 );
+        return;
+    }
+    const bool summon = scenario == 4;
+    const spell_id id( summon ? "summon_bear" : "dimension_door" );
+    caster.magic->learn_spell( id, caster, true );
+    auto &known = caster.magic->get_spell( id );
+    known.set_level( caster, known.get_max_level( caster ) );
+    caster.set_skill_level( known.skill(), 20 );
+    const auto target = origin + tripoint_rel_ms( summon ? 4 : 7, 0, summon ? 0 : 1 );
+    for( const auto &pt : here.points_in_radius( target, 6, 0 ) ) {
+        here.ter_set( pt, ter_id( "t_floor" ) );
+    }
+    here.ter_set( origin + point::east, ter_id( "t_wall" ) );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    REQUIRE( free_ground_target( known ) );
+    CHECK_FALSE( pointer_spell_target( caster, known, origin + point( 25, 0 ) ) );
+    REQUIRE( pointer_spell_target( caster, known, target ) );
+    const auto start = [&] {
+        if( role == 2 ) {
+            fp3d_multiplayer::peer_map controls;
+            controls.version = 1;
+            controls.aimed_spells[id.str()] = known.range( caster );
+            const auto pos = here.get_abs( target );
+            REQUIRE( controls.interact( visitor,
+                                        R"({"sequence":1,"version":1,"ground_spell":")" + id.str() +
+                                        R"(","ground_z":)" + std::to_string( pos.z() ) + R"(,"token":0,"x":)" +
+                                        std::to_string( pos.x() ) + R"(,"y":)" + std::to_string( pos.y() ) + "}" ) );
+        } else {
+            REQUIRE( fp3d_spell_mode::begin_pointer_spell( caster, id.str(), target ) );
+        }
+        REQUIRE( caster.activity );
+    };
+    if( scenario == 2 ) {
+        auto *car = here.add_vehicle( vproto_id( "bicycle" ), origin, 90_degrees, 0, 0, false );
+        REQUIRE( car );
+        const on_out_of_scope cleanup( [&] {
+            if( caster.in_vehicle ) {
+                here.unboard_passenger( caster, caster.pos_bub( here ) );
+            }
+            here.destroy_vehicle( car );
+        } );
+        here.board_vehicle( origin, &caster );
+        REQUIRE( caster.in_vehicle );
+        start();
+        REQUIRE( valid_spell_cast( caster, caster.activity ) );
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK_FALSE( caster.in_vehicle );
+        CHECK( caster.posz() == 1 );
+    } else if( summon ) {
+        start();
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK( get_creature_tracker().creature_at<monster>( target ) );
+    } else {
+        start();
+        caster.activity.moves_left = caster.activity.moves_total = 5000;
+        cmd.movement.y = 1;
+        for( int i = 0; i < 10; ++i ) {
+            tick();
+        }
+        REQUIRE( caster.activity );
+        CHECK( caster.activity.moves_left < 5000 );
+        CHECK( caster.pos_bub( here ) != origin );
+        caster.activity.moves_left = 0;
+        finish_spell_cast( caster );
+        CHECK( caster.posz() == 1 );
+    }
 }
 
 TEST_CASE( "magiclysm_learned_spell_resolves_for_its_owner", "[.][mp_magiclysm][magic_cast_matrix]" )

@@ -50,6 +50,7 @@
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
 #include "fp3d_spell_fx.h"
+#include "fp3d_spell_preview.h"
 #include "realtime_sight.h"
 #include "fp3d_realtime_scene_motion.h"
 #include "fp3d_aim_reticle_sdl.h"
@@ -2863,6 +2864,37 @@ std::optional<fp3d_targeting::target> interaction_target()
     return frame ? interaction_target( frame->camera, frame->aspect, frame->pointer_reach, frame->structure_opacity ) : std::nullopt;
 }
 
+std::optional<tripoint_abs_ms> spell_floor_target( int range )
+{
+    if( !enabled || !latest_scene || !draw_permitted || range <= 0 ||
+        ( overhead_view && !pointer.inside ) ) {
+        return std::nullopt;
+    }
+    const auto frame = targeting_view();
+    if( !frame ) {
+        return std::nullopt;
+    }
+    const auto pose = !overhead_view && third_person_view ?
+                      fp3d_camera::third_person_aim_pose( frame->camera,
+                              third_camera_anchor( visual_camera( SDL_GetTicks() ) ) ) : frame->camera;
+    // Use the player's floor as an aiming plane. The chosen storey is applied
+    // afterwards, so changing floors doesn't make the cursor jump sideways.
+    const auto floor = fp3d_camera::pointer_floor( pose, frame->aspect,
+                       overhead_view ? pointer.ndc_x : 0.f, overhead_view ? pointer.ndc_y : 0.f );
+    if( floor && ( overhead_view || std::hypot( ( *floor )[0], ( *floor )[1] ) <= range ) ) {
+        return latest_scene->origin + tripoint_rel_ms(
+                   static_cast<int>( std::lround( ( *floor )[0] ) ),
+                   static_cast<int>( std::lround( ( *floor )[1] ) ), 0 );
+    }
+    if( overhead_view ) {
+        return std::nullopt;
+    }
+    // Above the horizon, aim at maximum range along the camera heading.
+    const float a = pose.yaw * 3.14159265358979323846f / 180.f;
+    return latest_scene->origin + tripoint_rel_ms( static_cast<int>( range * std::sin( a ) ),
+            -static_cast<int>( range * std::cos( a ) ), 0 );
+}
+
 std::optional<tripoint_abs_ms> firing_target( int range )
 {
     if( !enabled || !latest_scene || range <= 0 ) {
@@ -3105,6 +3137,7 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
     const auto actors = std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ?
                         view.creature_tick : 0;
     if( !latest_scene || last_tick != view.tick || terrain_revision != view.terrain.version ||
+        ( cut && latest_scene->peer_overhead_serial != view.terrain.received_map_serial ) ||
         actor_revision != actors || cut != visual_overhead() || latest_scene->origin.z() != self.z ) {
         actor_revision = actors;
         cut = visual_overhead();
@@ -3113,7 +3146,8 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
         set_viewport( 0, 0, 1, 1, 1, 1 );
         // Keep Iris sun angle and moon phase on the same clock as this snapshot's sky.
         peer_scene_turn = view.environment ? view.environment->turn : 0;
-        publish( fp3d_multiplayer::capture_peer_scene( view, display, cut ) );
+        publish( fp3d_multiplayer::capture_peer_scene( view, display, cut,
+                 latest_scene ? &*latest_scene : nullptr ) );
     } else if( fp3d_multiplayer::update_peer_offsets( *latest_scene, view, display ) ) {
         latest_scene->render_generation = ++published_generation;
     }
@@ -3157,16 +3191,28 @@ void publish( fp3d_snapshot::scene_snapshot scene )
     if( !latest_scene || latest_scene->origin != scene.origin ||
         latest_scene->visible != scene.visible || latest_scene->remembered != scene.remembered ||
         latest_scene->sprites.size() != scene.sprites.size() ) {
-        const auto count_kind = [&]( fp3d_snapshot::terrain_kind kind ) {
-            return std::count_if( scene.cells.begin(), scene.cells.end(), [&]( const auto & tile ) {
-                return tile.kind == kind;
-            } );
+        // A mask-only change cannot alter the terrain histogram.
+        const auto count_kinds = [&]() {
+            std::array<size_t, 3> counts{};
+            using kind = fp3d_snapshot::terrain_kind;
+            for( const auto &tile : scene.cells ) {
+                counts[0] += tile.kind == kind::wall;
+                counts[1] += tile.kind == kind::closed_door;
+                counts[2] += tile.kind == kind::open_door;
+            }
+            return counts;
         };
+        static unsigned counted_layout = 0;
+        static std::array<size_t, 3> counts{};
+        if( !scene.terrain_layout_generation || counted_layout != scene.terrain_layout_generation ) {
+            counts = count_kinds();
+            counted_layout = scene.terrain_layout_generation;
+        }
         DebugLog( D_INFO, D_MAIN ) << "fp3d: snapshot origin=" << scene.origin
                                    << ", visible=" << scene.visible << ", remembered=" << scene.remembered
-                                   << ", walls=" << count_kind( fp3d_snapshot::terrain_kind::wall )
-                                   << ", closed_doors=" << count_kind( fp3d_snapshot::terrain_kind::closed_door )
-                                   << ", open_doors=" << count_kind( fp3d_snapshot::terrain_kind::open_door )
+                                   << ", walls=" << counts[0]
+                                   << ", closed_doors=" << counts[1]
+                                   << ", open_doors=" << counts[2]
                                    << ", sprites=" << scene.sprites.size()
                                    << ", landscape_patches=" << scene.landscape.size()
                                    << ", z_range=" << scene.min_z << ".." << scene.max_z
@@ -4062,9 +4108,10 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
             }
         }
     }
+    const bool first_person = !overhead && !third_body;
+    const bool show_prop = !frame_motion.death && !face.sleeping && !trying_to_sleep &&
+                           !scene.player_blind && ( first_person || !frame_motion.activities.full_body );
     if( gpu_live_world ) {
-        const bool show_prop = !frame_motion.death && !frame_motion.activities.full_body &&
-                               !face.sleeping && !trying_to_sleep;
         gpu_live_world->avatar_renderer().select_held_item( show_prop ? scene.held_item_type : std::string{} );
     }
     const bool replace_avatar = gpu_live_world &&
@@ -4187,10 +4234,16 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
     }
     if( !gpu_world_qa_pending ) {
         DebugLog( D_WARNING, D_MAIN ) << "fp3d: GPU world has no eligible terrain geometry";
-    } else if( bindings.hand && !player_motion.death && !overhead && !third_body && scene.held_item ) {
-        const float strike = held_item_strike( SDL_GetTicks() );
-        fp3d_gpu_world_qa::prepare_iris_hand( *gpu_world_qa_pending, *scene.held_item, view,
-                                            strike, modern_reach::active() || ( thrust_swing && strike > 0.f ) );
+    } else if( first_person && !frame_motion.death ) {
+        const float strike = held_item_strike( now );
+        const bool thrust = modern_reach::active() || ( thrust_swing && strike > 0.f );
+        const bool hands = show_prop && replace_avatar && fp3d_gpu_world_qa::prepare_model_hands(
+                               *gpu_world_qa_pending, gpu_live_world->avatar_renderer(), scene.held_item,
+                               strike, thrust, camera_aim, !frame_motion.activities.stationary, now );
+        gpu_world_qa_pending->hide_hand = replace_avatar && !show_prop;
+        if( !hands && !gpu_world_qa_pending->hide_hand && bindings.hand && scene.held_item ) {
+            fp3d_gpu_world_qa::prepare_iris_hand( *gpu_world_qa_pending, *scene.held_item, view, strike, thrust );
+        }
     }
 }
 
@@ -4310,6 +4363,9 @@ void gpu_world_qa_after_present( bool presented )
                                                inputs.receiver_air, inputs.exposed );
                     }
                     const auto &update = lighting_cache.last_update();
+                    if( update.topology_patched ) {
+                        fp3d_regression::stage_sample( "iris_visibility_patch", 0 );
+                    }
                     const bool changed = update.block_changed || update.sky_changed;
                     // Packed volumes contain world-space levels. Retain their
                     // immutable storage across unrelated entity/HUD updates.
@@ -4317,13 +4373,17 @@ void gpu_world_qa_after_present( bool presented )
                         gpu_volume.reset();
                         volume_origin.reset();
                     }
-                    if( !surface_geometry || surface_geometry != latest_scene->geometry_generation ) {
+                    // Shutter receivers depend on physical wall and window
+                    // neighbours. Their light levels still follow every solve.
+                    const unsigned surface_layout = latest_scene->terrain_layout_generation ?
+                                                    latest_scene->terrain_layout_generation : latest_scene->geometry_generation;
+                    if( !surface_geometry || surface_geometry != surface_layout ) {
                         surface_cache.rebuild( *latest_scene );
                         surface_viewer.reset();
                     } else if( changed ) {
                         surface_viewer.reset();
                     }
-                    surface_geometry = latest_scene->geometry_generation;
+                    surface_geometry = surface_layout;
                     light_generation = light_inputs_generation;
                 }
                 if( iris_water ) {
@@ -7020,7 +7080,7 @@ void compose()
                 if( !fp3d_regression::vehicle_fixture_ready() ||
                     ( !std::getenv( "CDDA_FP3D_VEHICLE_QA_CARTS" ) &&
                       !std::getenv( "CDDA_FP3D_VEHICLE_QA_CABINS" ) ) ) {
-                    draw_gpu_hand_and_reticle( view, *frame, gpu_live_world->showing_iris_hand() );
+                    draw_gpu_hand_and_reticle( view, *frame, gpu_live_world->showing_world_hand() );
                 }
                 capture_iris_city_qa( *frame );
             }

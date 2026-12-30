@@ -38,6 +38,9 @@ struct selection : entry {
     std::string price;
     std::uint64_t locked_monster = 0;
 
+    int layer = 0;
+    bool layer_aim = false;
+
     bool instant() const {
         return moves <= 0;
     }
@@ -51,10 +54,13 @@ struct selection : entry {
     }
 };
 inline std::optional<selection> selected;
+void sample_layer( bool aiming, int z );
 
 // Local bindings never retain a monster from an earlier cast. Authority still
 // checks the caster, source, target and payment on every click.
 inline std::array<std::optional<selection>, 8> shortcuts;
+void load_shortcuts( const std::string &owner );
+bool save_shortcuts();
 inline bool select_shortcut( int index ) {
     if( index < 0 || index >= static_cast<int>( shortcuts.size() ) || !shortcuts[index] ) {
         return false;

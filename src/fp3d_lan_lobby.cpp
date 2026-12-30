@@ -384,10 +384,39 @@ static void sample_tcp( peer &p )
     }
 }
 
-bool encode_fragments( peer &p, int budget )
+bool flush_output( peer &p )
+{
+    if( !p.out.empty() ) {
+        const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
+        if( n > 0 ) {
+            p.fast->tcp_up += n;
+            p.out.erase( 0, n );
+        } else if( n == 0 || !blocked() ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool encode_fragments( peer &p, int budget, bool drain = false )
 {
     constexpr char digits[] = "0123456789abcdef";
-    for( int i = 0; i < budget && p.out.size() <= limit / 2; ++i ) {
+    for( int i = 0; i < budget; ++i ) {
+        // A full encoded fragment is almost 2 KiB. A slow render loop
+        // used to strand most of the eight-fragment budget behind a single
+        // half-buffer of output. Drain bounded batches on writable sockets.
+        // Stop at a partial write and never restart or reorder a fragment.
+        if( p.out.size() > limit / 2 ) {
+            if( !drain ) {
+                break;
+            }
+            if( !flush_output( p ) ) {
+                return false;
+            }
+            if( !p.out.empty() ) {
+                break;
+            }
+        }
         const auto packet = p.channel.next_packet();
         if( packet.empty() ) {
             break;
@@ -402,20 +431,6 @@ bool encode_fragments( peer &p, int budget )
             p.out += digits[byte & 15];
         }
         p.out += '\n';
-    }
-    return true;
-}
-
-bool flush_output( peer &p )
-{
-    if( !p.out.empty() ) {
-        const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
-        if( n > 0 ) {
-            p.fast->tcp_up += n;
-            p.out.erase( 0, n );
-        } else if( n == 0 || !blocked() ) {
-            return false;
-        }
     }
     return true;
 }
@@ -447,7 +462,7 @@ bool send_fragments( peer &p )
     if( !p.channel.heartbeat() ) {
         return false;
     }
-    return encode_fragments( p, 8 );
+    return encode_fragments( p, 8, true );
 }
 
 bool read_fragment( peer &p, const std::string &frame )

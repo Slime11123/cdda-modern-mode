@@ -8,6 +8,7 @@
 #include <numeric>
 
 #include "fp3d_daily_activity.h"
+#include "fp3d_held_tools.h"
 #include "fp3d_vrm_animation.h"
 #include "fp3d_vrm_loader.h"
 #include "fp3d_vrm_model.h"
@@ -51,6 +52,36 @@ fp3d_vrm::model model_with_pose( const char *hash, const float height )
 
 } // namespace
 
+TEST_CASE( "held_tools_have_valid_geometry_and_known_grips", "[fp3d][view_hands]" )
+{
+    using namespace fp3d_held_tools;
+    const auto verify = []( family expected, std::initializer_list<const char *> names ) {
+        for( const auto *id : names ) {
+            CAPTURE( id );
+            fp3d_geometry::mesh mesh;
+            REQUIRE( builder( mesh ).make( id ) == expected );
+            REQUIRE_FALSE( mesh.indices.empty() );
+            CHECK( mesh.indices.size() % 3 == 0 );
+            CHECK( *std::max_element( mesh.indices.begin(), mesh.indices.end() ) < mesh.vertices.size() );
+            CHECK( std::all_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &v ) {
+                return std::hypot( v.position[0], v.position[1], v.position[2] ) < 1.5f &&
+                       std::abs( std::hypot( v.normal[0], v.normal[1], v.normal[2] ) - 1.f ) < .001f;
+            } ) );
+        }
+    };
+    verify( family::drill, { "corded_powerdrill", "cordless_drill", "cordless_impact_wrench" } );
+    verify( family::wrench, { "wrench", "wrench_small", "wrench_large", "wrench_48", "lug_wrench",
+                             "socket_wrench_set" } );
+    verify( family::hammer, { "hammer", "hammer_bronze", "primitive_hammer", "makeshift_hammer",
+                             "hammer_sledge", "hammer_sledge_short", "hammer_sledge_engineer", "hammer_sledge_heavy" } );
+    verify( family::torch, { "welder", "welder_crude", "oxy_torch", "propane_torch" } );
+    verify( family::bar, { "crowbar", "heavy_crowbar", "makeshift_crowbar", "exodii_prybar",
+                          "halligan", "nail_puller_bronze" } );
+    fp3d_geometry::mesh other;
+    CHECK( builder( other ).make( "apple" ) == family::none );
+    CHECK( other.vertices.empty() );
+}
+
 TEST_CASE( "Small idle avatars publish a shared pose at a limited rate", "[fp3d][vrm]" )
 {
     fp3d_player_model::idle_pose_publication cadence;
@@ -76,6 +107,13 @@ TEST_CASE( "Player close fade blends actual model pixels on D3D12", "[.][avatar_
 {
     const char *fixture = std::getenv( "CDDA_VRM_TEST_FADE_MODEL" );
     REQUIRE( fixture );
+    // The first renderer in the process initializes the shared motion library.
+    // Use the same fixture as the gameplay and hand tests when run together.
+    const auto original_data = PATH_INFO::datadir();
+    if( const char *data = std::getenv( "CDDA_VRM_TEST_ANIMATION_DATA" ) ) {
+        PATH_INFO::set_datadir( data );
+    }
+    on_out_of_scope restore_data( [&]() { PATH_INFO::set_datadir( original_data ); } );
     REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
     on_out_of_scope quit_video( []() { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
     SDL_SetHintWithPriority( SDL_HINT_GPU_DRIVER, "direct3d12", SDL_HINT_OVERRIDE );

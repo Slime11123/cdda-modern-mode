@@ -32,7 +32,8 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
 
 // The client has no simulation map. All mutable contents must come from this viewer.
 fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
-        const std::vector<peer_pose> &display, bool overhead );
+        const std::vector<peer_pose> &display, bool overhead,
+        fp3d_snapshot::scene_snapshot *previous = nullptr );
 }
 
 namespace fp3d_compositor

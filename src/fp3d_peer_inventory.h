@@ -661,6 +661,7 @@ struct inventory_snapshot {
         enum { inner = 1, outer = 2, sided = 4, hidden = 8, sortable = 16 };
         int layer_options = 0;
         int butcher_warnings = 0;
+        std::vector<std::string> butcher_info = {};
         int implant_risk = -1;
         int implant_cost = 0;
         bool implant_program = false;

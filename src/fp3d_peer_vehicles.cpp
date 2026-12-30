@@ -336,9 +336,20 @@ void peer_view::project_vehicles( std::vector<peer_pose> &display,
         const auto *now = found == current_chassis.end() ? nullptr : &found->second;
         const realtime::vehicle_pose base{ car->origin.x() + .5 + car->root_offset[0],
                                            car->origin.y() + .5 + car->root_offset[1], car->angle_degrees };
-        const bool fresh = now && now->z == car->origin.z() && now->pivot_x == car->pivot_x &&
-                           now->pivot_y == car->pivot_y &&
-                           std::hypot( now->pose.x - base.x, now->pose.y - base.y ) <= 16;
+        // A driver can travel more than 16 tiles while a reliable map is
+        // still in flight. Falling back to that map would move the entire
+        // cabin backwards, then snap it forward on the next delta. Require
+        // the same occupied chassis and a newer, authoritative transform.
+        // Unversioned maps and unrelated vehicles keep the distance guard.
+        const bool matches = now && now->z == car->origin.z() && now->pivot_x == car->pivot_x &&
+                             now->pivot_y == car->pivot_y && now->stamp >= terrain.vehicle_tick;
+        const bool fresh = matches &&
+                           ( std::hypot( now->pose.x - base.x, now->pose.y - base.y ) <= 16 ||
+                             ( terrain.vehicle_tick && now->stamp > terrain.vehicle_tick &&
+                               std::any_of( players.begin(), players.end(), [&]( const peer_pose &rider ) {
+            return rider.chassis == id && rider.z == now->z &&
+                   rider.position_tick >= terrain.vehicle_tick;
+        } ) ) );
         const auto &native = fresh ? now->pose : base;
         auto visual = native;
         if( fresh ) {

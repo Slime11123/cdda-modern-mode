@@ -1858,7 +1858,8 @@ class map
 
     protected:
         void saven( const tripoint_bub_sm &grid );
-        void loadn( const point_bub_sm &grid, bool update_vehicles );
+        void loadn( const point_bub_sm &grid, bool update_vehicles,
+                    std::optional<tripoint_abs_omt> *checked_column = nullptr );
         /**
          * Fast forward a submap that has just been loading into this map.
          * This is used to rot and remove rotten items, grow plants, fill funnels etc.
@@ -1915,7 +1916,7 @@ class map
          */
         void shift_traps( const point_rel_sm &shift );
 
-        void copy_grid( const tripoint_rel_sm &to, const tripoint_rel_sm &from );
+        submap *copy_grid( const tripoint_rel_sm &to, const tripoint_rel_sm &from );
         void draw_map( mapgendata &dat );
 
         void draw_lab( mapgendata &dat );

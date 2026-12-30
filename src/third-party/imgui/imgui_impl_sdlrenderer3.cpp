@@ -52,6 +52,7 @@ struct ImGui_ImplSDLRenderer3_Data
     SDL_Renderer*           Renderer;       // Main viewport's renderer
     SDL_Texture*            FontTexture;
     ImVector<SDL_FColor>    ColorBuffer;
+    ImVector<ImDrawIdx>     LocalIndices;
 
     ImGui_ImplSDLRenderer3_Data()   { memset((void*)this, 0, sizeof(*this)); }
 };
@@ -114,8 +115,12 @@ void ImGui_ImplSDLRenderer3_NewFrame()
 }
 
 // https://github.com/libsdl-org/SDL/issues/9009
-static int SDL_RenderGeometryRaw8BitColor(SDL_Renderer* renderer, ImVector<SDL_FColor>& colors_out, SDL_Texture* texture, const float* xy, int xy_stride, const SDL_Color* color, int color_stride, const float* uv, int uv_stride, int num_vertices, const void* indices, int num_indices, int size_indices)
+// SDL3 needs float colors. A guest tile map can issue thousands of small
+// texture runs in one list. Convert its immutable vertices once, then apply
+// the same base vertex offset as the position and UV streams for each run.
+static void ConvertVertexColors(ImVector<SDL_FColor>& colors_out, const ImDrawVert* vertices, int num_vertices)
 {
+    const SDL_Color* color = (const SDL_Color*)(const void*)&vertices->col;
     const Uint8* color2 = (const Uint8*)color;
     colors_out.resize(num_vertices);
     SDL_FColor* color3 = colors_out.Data;
@@ -125,10 +130,9 @@ static int SDL_RenderGeometryRaw8BitColor(SDL_Renderer* renderer, ImVector<SDL_F
         color3[i].g = color->g / 255.0f;
         color3[i].b = color->b / 255.0f;
         color3[i].a = color->a / 255.0f;
-        color2 += color_stride;
+        color2 += sizeof(ImDrawVert);
         color = (const SDL_Color*)color2;
     }
-    return SDL_RenderGeometryRaw(renderer, texture, xy, xy_stride, color3, sizeof(*color3), uv, uv_stride, num_vertices, indices, num_indices, size_indices);
 }
 
 std::function<void(const ImFontGlyphToDraw &)> drawFallbackGlyphCallback;
@@ -192,6 +196,9 @@ void ImGui_ImplSDLRenderer3_RenderDrawData(ImDrawData* draw_data, SDL_Renderer* 
         const ImDrawVert* vtx_buffer = draw_list->VtxBuffer.Data;
         const ImDrawIdx* idx_buffer = draw_list->IdxBuffer.Data;
 
+        if (draw_list->VtxBuffer.Size > 0)
+            ConvertVertexColors(bd->ColorBuffer, vtx_buffer, draw_list->VtxBuffer.Size);
+
         for (int cmd_i = 0; cmd_i < draw_list->CmdBuffer.Size; cmd_i++)
         {
             const ImDrawCmd* pcmd = &draw_list->CmdBuffer[cmd_i];
@@ -219,18 +226,39 @@ void ImGui_ImplSDLRenderer3_RenderDrawData(ImDrawData* draw_data, SDL_Renderer* 
                 SDL_Rect r = { (int)(clip_min.x), (int)(clip_min.y), (int)(clip_max.x - clip_min.x), (int)(clip_max.y - clip_min.y) };
                 SDL_SetRenderClipRect(renderer, &r);
 
-                const float* xy = (const float*)(const void*)((const char*)(vtx_buffer + pcmd->VtxOffset) + offsetof(ImDrawVert, pos));
-                const float* uv = (const float*)(const void*)((const char*)(vtx_buffer + pcmd->VtxOffset) + offsetof(ImDrawVert, uv));
-                const SDL_Color* color = (const SDL_Color*)(const void*)((const char*)(vtx_buffer + pcmd->VtxOffset) + offsetof(ImDrawVert, col)); // SDL 2.0.19+
+                // SDL GPU stages the vertex range specified by num_vertices,
+                // even for a command that only references a single quad. Rebase
+                // the indices without changing triangle order or the draw list.
+                if (!pcmd->ElemCount)
+                    continue;
+                const ImDrawIdx* indices = idx_buffer + pcmd->IdxOffset;
+                ImDrawIdx first = indices[0], last = indices[0];
+                for (unsigned int i = 1; i < pcmd->ElemCount; ++i)
+                {
+                    if (indices[i] < first) first = indices[i];
+                    if (indices[i] > last) last = indices[i];
+                }
+                if (first)
+                {
+                    bd->LocalIndices.resize((int)pcmd->ElemCount);
+                    for (unsigned int i = 0; i < pcmd->ElemCount; ++i)
+                        bd->LocalIndices[i] = (ImDrawIdx)(indices[i] - first);
+                    indices = bd->LocalIndices.Data;
+                }
+                const unsigned int base = pcmd->VtxOffset + first;
+                IM_ASSERT(pcmd->VtxOffset + last < (unsigned int)draw_list->VtxBuffer.Size);
+                const float* xy = &vtx_buffer[base].pos.x;
+                const float* uv = &vtx_buffer[base].uv.x;
+                const SDL_FColor* color = bd->ColorBuffer.Data + base;
 
                 // Bind texture, Draw
 				SDL_Texture* tex = (SDL_Texture*)pcmd->GetTexID();
-                SDL_RenderGeometryRaw8BitColor(renderer, bd->ColorBuffer, tex,
+                SDL_RenderGeometryRaw(renderer, tex,
                     xy, (int)sizeof(ImDrawVert),
-                    color, (int)sizeof(ImDrawVert),
+                    color, (int)sizeof(SDL_FColor),
                     uv, (int)sizeof(ImDrawVert),
-                    draw_list->VtxBuffer.Size - pcmd->VtxOffset,
-                    idx_buffer + pcmd->IdxOffset, pcmd->ElemCount, sizeof(ImDrawIdx));
+                    (int)(last - first + 1),
+                    indices, pcmd->ElemCount, sizeof(ImDrawIdx));
             }
         }
         if(drawFallbackGlyphCallback)

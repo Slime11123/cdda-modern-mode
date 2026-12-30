@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <unordered_map>
+#include <utility>
 
 #include <climits>
 #include "cata_tiles.h"
@@ -92,6 +93,24 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
 {
     // Keep geometry and occlusion fixed between authoritative samples.
     bool changed = false;
+    // Private HUD updates can arrive between two pose samples. Reach is
+    // only a fallback for peers that have not received an item icon yet.
+    const auto &icon = view.hud.held_item_icon;
+    const auto &held_id = icon.id.empty() ? view.reach_weapon : icon.id;
+    if( display.empty() || ( display.front().flags & peer_pose::dead ) || held_id.empty() ) {
+        changed = scene.held_item.has_value();
+        scene.held_item.reset();
+        scene.held_item_type.clear();
+    } else if( !scene.held_item || scene.held_item_type != held_id ||
+               scene.held_item->variant != icon.variant ) {
+        scene.held_item_type = held_id;
+        auto &held = scene.held_item.emplace();
+        held.kind = fp3d_snapshot::sprite_kind::held_item;
+        held.position = scene.origin;
+        held.id = held_id;
+        held.variant = icon.variant;
+        changed = true;
+    }
     for( auto &car : scene.vehicles ) {
         changed |= update_chassis( car, view );
         if( scene.rider && !display.empty() && display.front().chassis == car.render_identity ) {
@@ -174,43 +193,10 @@ std::vector<fp3d_iris::block_light_source> peer_sky_exposure(
     return exposed;
 }
 
-fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
-        const std::vector<peer_pose> &display, bool overhead )
+static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const peer_map &terrain,
+                                  bool overhead )
 {
     using namespace fp3d_snapshot;
-    scene_snapshot scene;
-    const auto &terrain = view.terrain;
-    if( display.empty() || terrain.z != display.front().z ) {
-        return scene;
-    }
-    scene.origin = tile_of( display.front() );
-    scene.min_z = scene.max_z = terrain.z;
-    scene.player_crouching = display.front().flags & ( peer_pose::crouching | peer_pose::prone );
-    scene.player_night_vision = terrain.night_vision ? 1.f : 0.f;
-    if( !view.reach_weapon.empty() ) {
-        scene.held_item_type = view.reach_weapon;
-        auto &held = scene.held_item.emplace();
-        held.kind = sprite_kind::held_item;
-        held.position = scene.origin;
-        held.id = view.reach_weapon;
-    }
-    const auto at = [&]( const tripoint_abs_ms &p ) -> const peer_tile * {
-        const auto found = terrain.cells.find( { p.x(), p.y() } );
-        return p.z() == terrain.z && found != terrain.cells.end() && !found->second.remembered ?
-               &found->second : nullptr;
-    };
-    const auto *self = at( scene.origin );
-    const bool outdoors = terrain.z >= 0 && self && !self->covered;
-    if( view.environment ) {
-        const auto &env = *view.environment;
-        scene.season = static_cast<season_type>( env.season );
-        scene.sky = fp3d_sky::sample( time_point::from_turn( env.turn ), terrain.z >= 0 );
-        const weather_type_id weather( env.weather );
-        if( terrain.z >= 0 && weather.is_valid() ) {
-            scene.weather = fp3d_weather::sample( *weather, env.wind_speed, env.wind_direction,
-                                                  env.lightning, outdoors );
-        }
-    }
     std::unordered_map<std::string, cell> definitions;
     scene.cells.reserve( terrain.cells.size() + terrain.storeys.size() );
     const auto artwork = [&]( const std::string &id ) -> const cell & {
@@ -378,6 +364,66 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         }
     }
     connect_ground_terrain( scene );
+    connect_ground_fields( scene );
+    connect_stairs( scene );
+}
+
+fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
+        const std::vector<peer_pose> &display, bool overhead,
+        fp3d_snapshot::scene_snapshot *previous )
+{
+    using namespace fp3d_snapshot;
+    scene_snapshot scene;
+    const auto &terrain = view.terrain;
+    if( display.empty() || terrain.z != display.front().z ) {
+        return scene;
+    }
+    scene.origin = tile_of( display.front() );
+    scene.min_z = scene.max_z = terrain.z;
+    scene.player_crouching = display.front().flags & ( peer_pose::crouching | peer_pose::prone );
+    scene.player_night_vision = terrain.night_vision ? 1.f : 0.f;
+    const auto at = [&]( const tripoint_abs_ms &p ) -> const peer_tile * {
+        const auto found = terrain.cells.find( { p.x(), p.y() } );
+        return p.z() == terrain.z && found != terrain.cells.end() && !found->second.remembered ?
+               &found->second : nullptr;
+    };
+    const auto *self = at( scene.origin );
+    const bool outdoors = terrain.z >= 0 && self && !self->covered;
+    if( view.environment ) {
+        const auto &env = *view.environment;
+        scene.season = static_cast<season_type>( env.season );
+        scene.sky = fp3d_sky::sample( time_point::from_turn( env.turn ), terrain.z >= 0 );
+        const weather_type_id weather( env.weather );
+        if( terrain.z >= 0 && weather.is_valid() ) {
+            scene.weather = fp3d_weather::sample( *weather, env.wind_speed, env.wind_direction,
+                                                  env.lightning, outdoors );
+        }
+    }
+    scene.peer_overhead_serial = overhead ? terrain.received_map_serial : 0;
+    if( previous && scene.peer_overhead_serial &&
+        previous->peer_overhead_serial == scene.peer_overhead_serial &&
+        previous->geometry_generation && previous->origin.z() == scene.origin.z() &&
+        previous->weather.particles == scene.weather.particles &&
+        previous->sprites.size() >= previous->peer_ground_sprites ) {
+        // A pose packet contains no new terrain. Move the exact authorized
+        // grid and static item/field prefix, dropping all previous actors.
+        // Rebuild vehicles and seated poses from the latest transforms below.
+        scene.cells = std::move( previous->cells );
+        scene.geometry_generation = previous->geometry_generation;
+        scene.terrain_layout_generation = previous->terrain_layout_generation;
+        scene.stairs_connected = previous->stairs_connected;
+        scene.visible = previous->visible;
+        scene.remembered = previous->remembered;
+        scene.min_z = previous->min_z;
+        scene.max_z = previous->max_z;
+        scene.weather.columns = std::move( previous->weather.columns );
+        scene.lights = std::move( previous->lights );
+        scene.sprites = std::move( previous->sprites );
+        scene.sprites.resize( previous->peer_ground_sprites );
+    } else {
+        capture_peer_terrain( scene, terrain, overhead );
+    }
+    scene.peer_ground_sprites = scene.sprites.size();
     for( const auto &entry : terrain.vehicles ) {
         scene.vehicles.push_back( *entry.second );
         auto &car = scene.vehicles.back();
@@ -414,8 +460,6 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
             break;
         }
     }
-    connect_ground_fields( scene );
-    connect_stairs( scene );
     for( const auto &pose : display ) {
         const bool local = &pose == &display.front();
         const auto *floor = at( tile_of( pose ) );

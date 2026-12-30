@@ -460,7 +460,8 @@ std::set<tripoint_bub_ms> calculate_spell_effect_area( const spell &sp,
     tripoint_bub_ms epicenter( target );
 
     // stop short if we hit a wall, if the spell has a projectile
-    if( sp.shape() == spell_shape::blast && !sp.has_flag( spell_flag::NO_PROJECTILE ) ) {
+    if( sp.shape() == spell_shape::blast && !sp.has_flag( spell_flag::NO_PROJECTILE ) &&
+        !( get_creature_tracker().continuous_projection() && realtime::free_ground_target( sp ) ) ) {
         std::vector<tripoint_bub_ms> trajectory = line_to( caster.pos_bub(), target );
         for( std::vector<tripoint_bub_ms>::iterator iter = trajectory.begin(); iter != trajectory.end();
              iter++ ) {

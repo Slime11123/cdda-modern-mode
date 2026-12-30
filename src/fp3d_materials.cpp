@@ -1698,7 +1698,10 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
     static const fp3d_snapshot::cell *request_allocation = nullptr;
     static std::size_t request_cell_count = 0;
     static std::vector<const fp3d_snapshot::cell *> material_cells;
-    if( !scene.geometry_generation || request_geometry != scene.geometry_generation ||
+    // A visibility-only publication preserves every material input. The
+    // representative pointers still require the original cell allocation.
+    const bool mask_only = scene.visibility_base && request_geometry == scene.visibility_base;
+    if( !scene.geometry_generation || ( !mask_only && request_geometry != scene.geometry_generation ) ||
         request_allocation != scene.cells.data() || request_cell_count != scene.cells.size() ) {
         material_cells.clear();
         std::unordered_set<const fp3d_snapshot::cell *, material_cell_hash, material_cell_equal> unique;
@@ -1713,10 +1716,10 @@ static bool prepare_impl( const fp3d_snapshot::scene_snapshot &scene, const fp3d
             }
             previous = &tile;
         }
-        request_geometry = scene.geometry_generation;
         request_allocation = scene.cells.data();
         request_cell_count = scene.cells.size();
     }
+    request_geometry = scene.geometry_generation;
     struct request {
         std::string key;
         const fp3d_snapshot::sprite *image = nullptr;

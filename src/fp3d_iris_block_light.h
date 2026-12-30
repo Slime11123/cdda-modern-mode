@@ -152,6 +152,7 @@ scene_light_levels propagate_scene_lights( const fp3d_snapshot::scene_snapshot &
 
 struct scene_light_update {
     bool rebuilt = true;
+    bool topology_patched = false;
     bool topology_reused = false;
     bool block_inputs_reused = false;
     bool sky_inputs_reused = false;
@@ -168,7 +169,7 @@ class scene_light_cache
         const scene_light_levels &update( const fp3d_snapshot::scene_snapshot &scene,
                                          float full_level_emission,
                                          const block_light_topology &receiver_air,
-                                         std::vector<block_light_source> exposed );
+                                         const std::vector<block_light_source> &exposed );
         const scene_light_levels &lights() const {
             return lights_;
         }
@@ -178,6 +179,8 @@ class scene_light_cache
 
     private:
         bool ready_ = false;
+        bool unique_positions_ = false;
+        bool direct_sky_seeds_ = false;
         unsigned geometry_generation_ = 0;
         block_light_topology receiver_air_;
         std::vector<block_light_source> block_inputs_;

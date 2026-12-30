@@ -100,6 +100,8 @@ vehicle *passenger_vehicle( const map &here, const Character &you );
 int passenger_seat( const vehicle &veh, const Character &you );
 world_position mount_position( const vehicle &veh, int part );
 bool vehicle_in_motion( const vehicle &veh );
+bool hand_cart( const vehicle &veh );
+bool dismount_cycle( map &here, avatar &rider, vehicle &veh, double dx, double dy );
 bool can_board_mount( const map &here, vehicle &veh, int index, int z );
 // Use the same landing as passenger_exit_clear after unboarding.
 void place_disembarked_rider( map &here, avatar &you, const vehicle &veh, const tripoint_bub_ms &tile );
@@ -133,8 +135,9 @@ int next_cabin_seat( const map &here, vehicle &veh, const Character &who,
                      const std::vector<std::pair<int, int>> &priorities, int current_priority );
 bool cabin_stride( vehicle &veh, const Character &who, double dx, double dy );
 void walk_in_vehicle( map &here, vehicle &veh, Character &you, double dx, double dy );
-// Approach an angled, open entrance in chassis space, preserving the walking stride.
-bool walk_into_angled_door( map &here, avatar &you, double dx, double dy );
+// Approach a saddle or an angled open entrance in chassis space.
+bool cycle_saddle( const vehicle &veh, int seat );
+bool walk_onto_vehicle( map &here, avatar &you, double dx, double dy );
 // Shared eligibility after resolving the control mount. Boarding and taking
 // control still happen only in the simulation.
 bool can_take_vehicle_controls( const avatar &you, map &here, const vehicle &veh );

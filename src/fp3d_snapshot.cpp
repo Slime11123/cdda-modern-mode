@@ -241,13 +241,13 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
     const auto equal = []( const cell &a, const cell &b ) {
         if( !( a.water == b.water ) ||
             std::tie( a.position, a.terrain, a.roof_connections, a.ground_connections, a.wood_wall_tile,
-                     a.kind, a.known,
+                     a.kind,
                      a.vegetation, a.appliance, a.vegetation_height, a.pane, a.exterior_only,
                      a.ceiling_present, a.cutaway_ceiling, a.glass_ceiling, a.ceiling_surface, a.floor_present,
                      a.metal_deck_railing, a.open_structure_above, a.open_air, a.goes_up, a.goes_down, a.is_ramp,
                      a.ramp_delta, a.over_avatar_region ) !=
             std::tie( b.position, b.terrain, b.roof_connections, b.ground_connections, b.wood_wall_tile,
-                     b.kind, b.known,
+                     b.kind,
                      b.vegetation, b.appliance, b.vegetation_height, b.pane, b.exterior_only,
                      b.ceiling_present, b.cutaway_ceiling, b.glass_ceiling, b.ceiling_surface, b.floor_present,
                      b.metal_deck_railing, b.open_structure_above, b.open_air, b.goes_up, b.goes_down, b.is_ramp,
@@ -270,15 +270,34 @@ void reuse_geometry( scene_snapshot &scene, scene_snapshot *previous )
     if( !scene.terrain_layout_generation ) {
         scene.terrain_layout_generation = scene.render_generation;
     }
-    if( previous && previous->geometry_generation &&
-        scene.cells.size() == previous->cells.size() &&
-        std::equal( scene.cells.begin(), scene.cells.end(), previous->cells.begin(), equal ) ) {
-        scene.cells = std::move( previous->cells );
-        scene.geometry_generation = previous->geometry_generation;
-        if( previous->terrain_layout_generation ) {
-            scene.terrain_layout_generation = previous->terrain_layout_generation;
+    if( scene.visibility_base || !previous || !previous->geometry_generation ||
+        scene.cells.size() != previous->cells.size() ) {
+        return;
+    }
+    // Received maps can change exploration or lighting knowledge while
+    // retaining the exact physical cells. Compare the entire physical input
+    // before reusing anything, including stairs, furnishings and fields.
+    for( size_t i = 0; i < scene.cells.size(); ++i ) {
+        if( !equal( scene.cells[i], previous->cells[i] ) ) {
+            scene.visibility_changes.clear();
+            return;
+        }
+        if( scene.cells[i].known != previous->cells[i].known ) {
+            scene.visibility_changes.push_back( i );
         }
     }
+    if( previous->terrain_layout_generation ) {
+        scene.terrain_layout_generation = previous->terrain_layout_generation;
+    }
+    if( scene.visibility_changes.empty() ) {
+        scene.geometry_generation = previous->geometry_generation;
+    } else {
+        scene.visibility_base = previous->geometry_generation;
+        for( const size_t i : scene.visibility_changes ) {
+            previous->cells[i].known = scene.cells[i].known;
+        }
+    }
+    scene.cells = std::move( previous->cells );
 }
 
 std::vector<fp3d_furniture::part> climb_parts( const cell &tile )
@@ -3072,7 +3091,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                         } else if( retaining ) {
                             // Keep matching the overlapping suffix after the
                             // first change, moving owned cells into row order.
-                            result.cells.reserve( previous->cells.size() );
+                            // A new strip can be denser than the departing one.
+                            // Leave room for a submap edge rather than moving the
+                            // entire multi-storey grid a second time mid-shift.
+                            result.cells.reserve( previous->cells.size() +
+                                                  previous->cells.size() / 8 + SEEX * SEEY );
                             for( size_t i = 0; i < prefix; ++i ) {
                                 result.cells.push_back( std::move( previous->cells[i] ) );
                                 result.cells.back().known = knowledge::visible;
@@ -3486,6 +3509,9 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             result.terrain_layout_generation = previous->terrain_layout_generation;
             result.cells = std::move( previous->cells );
             result.geometry_generation = previous->geometry_generation;
+            if( cut_overhead ) {
+                result.overhead_mask = std::move( previous->overhead_mask );
+            }
             // Keep the previous overhead mask in place until the fresh LOS
             // pass can compare it directly. First person uses the live grid.
             if( !cut_overhead && reset_visibility ) {
@@ -3684,6 +3710,8 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     // A retained grid has identical positions, terrain and field contents. Its
     // neighbor masks are already valid, including connections across chunks.
     if( !result.geometry_generation ) {
+        result.terrain_layout_generation = 0;
+        result.overhead_mask = {};
         if( retained_overhead_mask ) {
             // Connections are computed for the live grid before orbit dimming.
             for( auto &tile : result.cells ) { tile.known = knowledge::visible; }
@@ -3780,7 +3808,6 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
     // memory. Only physical occlusion dims a column; darkness, exploration
     // state and the avatar's sight range must not erase the zoomed-out view.
     const int side = here.getmapsize() * SEEX;
-    std::vector<signed char> columns( side * side, -1 );
     static const bool legacy_overhead_los = std::getenv( "CDDA_FP3D_QA_LEGACY_OVERHEAD_LOS" );
     static const bool audit_overhead_los = std::getenv( "CDDA_FP3D_QA_AUDIT_OVERHEAD_LOS" );
     const bool local_los = !native_peek && !legacy_overhead_los;
@@ -3791,11 +3818,107 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
     const point_abs_ms map_origin = here.get_abs( tripoint_bub_ms::zero ).xy();
     const auto from = player.xy();
     const auto &eye = you.realtime_tile_position();
+    const auto transparent = [&]( int x, int y ) {
+        return transparency[x][y] > LIGHT_TRANSPARENCY_SOLID;
+    };
     unsigned audit_checked = 0;
     unsigned audit_mismatch = 0;
     scene.unknown.clear();
     scene.visible = 0;
     scene.remembered = 0;
+    const unsigned base = scene.geometry_generation;
+    const auto set_known = [&]( size_t i, knowledge value ) {
+        if( scene.cells[i].known == value ) {
+            return;
+        }
+        scene.cells[i].known = value;
+        scene.geometry_generation = 0;
+        if( base ) {
+            scene.visibility_base = base;
+            scene.visibility_changes.push_back( i );
+        }
+    };
+    auto &mask = scene.overhead_mask;
+    if( realtime && local_los && here.supports_zlevels() ) {
+        // Keep the compact XY classification across captures. A ray belongs
+        // to the fractional eye, not merely its containing tile. A door,
+        // smoke or a vehicle can change transparency even at a stationary eye.
+        const double eye_x = from.x() + eye[0];
+        const double eye_y = from.y() + eye[1];
+        const bool retained = mask.side == side && mask.origin == map_origin &&
+                              mask.next.size() == scene.cells.size();
+        if( !retained ) {
+            mask.origin = map_origin;
+            mask.side = side;
+            mask.rays.assign( side * side, {} );
+            mask.next.resize( scene.cells.size() );
+            mask.transparent.resize( side * side );
+            for( size_t i = 0; i < scene.cells.size(); ++i ) {
+                const auto &p = scene.cells[i].position;
+                const tripoint_bub_ms local( p.x() - map_origin.x(), p.y() - map_origin.y(), p.z() );
+                if( here.inbounds( local ) ) {
+                    auto &ray = mask.rays[local.x() * side + local.y()];
+                    mask.next[i] = ray.first;
+                    ray.first = static_cast<int>( i );
+                    ++ray.count;
+                }
+            }
+        }
+        bool reuse_rays = retained && mask.eye_x == eye_x && mask.eye_y == eye_y;
+        mask.eye_x = eye_x;
+        mask.eye_y = eye_y;
+        for( int x = 0; x < side; ++x ) {
+            for( int y = 0; y < side; ++y ) {
+                auto &old = mask.transparent[x * side + y];
+                const bool clear = transparent( x, y );
+                reuse_rays &= old == clear;
+                old = clear;
+            }
+        }
+        const planar_visibility::clear_rectangles open( reuse_rays ? 0 : side, side,
+                eye_x, eye_y, transparent );
+        for( int x = 0; x < side; ++x ) {
+            for( int y = 0; y < side; ++y ) {
+                auto &ray = mask.rays[x * side + y];
+                if( !ray.count ) {
+                    continue;
+                }
+                if( !reuse_rays ) {
+                    ray.clear = open.contains( x, y ) ||
+                                planar_visibility::clear_between( eye_x, eye_y, x + .5, y + .5, transparent );
+                }
+                // Facing, camera vision and clairvoyance are live inputs even
+                // when the physical ray was reused. Check each storey if needed.
+                const bool per_level = ray.clear &&
+                                       you.outside_realtime_view( x - from.x() + .5 - eye[0],
+                                               y - from.y() + .5 - eye[1] );
+                if( !per_level && ray.uniform == int( ray.clear ) ) {
+                    ( ray.clear ? scene.visible : scene.remembered ) += ray.count;
+                    continue;
+                }
+                int seen = 0;
+                for( int i = ray.first; i >= 0; i = mask.next[i] ) {
+                    bool visible = ray.clear;
+                    if( per_level ) {
+                        const tripoint_bub_ms p( x, y, scene.cells[i].position.z() );
+                        visible = here.get_cache_ref( p.z() ).camera_cache[x][y] > LIGHT_TRANSPARENCY_SOLID + .1f ||
+                                  ( vision.u_clairvoyance > 0 && rl_dist( p, player ) <= vision.u_clairvoyance ) ||
+                                  ( vision.clairvoyance_field && here.get_field( p, *vision.clairvoyance_field ) );
+                    }
+                    seen += visible;
+                    set_known( i, visible ? knowledge::visible : knowledge::remembered );
+                }
+                ray.uniform = seen == ray.count ? 1 : seen == 0 ? 0 : -1;
+                scene.visible += seen;
+                scene.remembered += ray.count - seen;
+            }
+        }
+        return;
+    }
+    mask = {};
+    const planar_visibility::clear_rectangles open( local_los && realtime ? side : 0, side,
+            from.x() + eye[0], from.y() + eye[1], transparent );
+    std::vector<signed char> columns( side * side, -1 );
     for( auto &tile : scene.cells ) {
         const tripoint_bub_ms p( tile.position.x() - map_origin.x(), tile.position.y() - map_origin.y(),
                                  tile.position.z() );
@@ -3808,11 +3931,9 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
                 // All storeys in a column share this same-storey camera ray.
                 // Render-only bulk queries should not evict the native
                 // character/creature visibility cache on every player step.
-                const auto transparent = [&]( int x, int y ) {
-                    return transparency[x][y] > LIGHT_TRANSPARENCY_SOLID;
-                };
-                clear = realtime ? planar_visibility::clear_between( from.x() + eye[0], from.y() + eye[1],
-                        p.x() + 0.5, p.y() + 0.5, transparent ) :
+                clear = realtime ? open.contains( p.x(), p.y() ) ||
+                        planar_visibility::clear_between( from.x() + eye[0], from.y() + eye[1],
+                                p.x() + 0.5, p.y() + 0.5, transparent ) :
                         planar_visibility::clear_interior( from, p.xy(), 0, transparent );
                 if( audit_overhead_los && !realtime ) {
                     ++audit_checked;
@@ -3833,8 +3954,7 @@ void apply_overhead_occlusion( scene_snapshot &scene, const avatar &you, const m
         }
         const auto known = visible ? knowledge::visible : knowledge::remembered;
         // Obstruction can change without a terrain edit or camera movement.
-        if( tile.known != known ) { scene.geometry_generation = 0; }
-        tile.known = known;
+        set_known( &tile - scene.cells.data(), known );
         if( visible ) {
             ++scene.visible;
         } else {

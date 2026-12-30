@@ -348,6 +348,9 @@ struct prepared_world {
     std::vector<batch> priority_actor_badges;
     std::optional<batch> unknown_background;
     std::optional<batch> iris_hand;
+    std::optional<fp3d_player_model::hand_view> model_hands;
+    bool hide_hand = false;
+    std::optional<batch> view_item;
     std::vector<reflective_batch> reflective_batches;
     std::vector<batch> shadow_only_batches;
     unsigned material_revision = 0;
@@ -428,6 +431,50 @@ inline float hand_sprite_angle( float strike, bool thrust = false )
         return 5.f - 7.f * strike;
     }
     return 20.f + 65.f * strike;
+}
+
+inline bool prepare_model_hands( prepared_world &world, const fp3d_player_model::player_renderer &player,
+                                const std::optional<fp3d_snapshot::sprite> &item, float strike,
+                                bool thrust, bool aiming, bool walking, Uint64 now )
+{
+    if( world.overhead || world.vrm_player_visible || !world.height ) {
+        return false;
+    }
+    const auto hands = player.first_person_hands( static_cast<float>( world.width ) / world.height,
+                       strike, thrust, aiming, walking, now );
+    if( !hands ) {
+        return false;
+    }
+    const Uint32 first = static_cast<Uint32>( world.geometry.indices.size() );
+    fp3d_gpu::mesh_instance instance;
+    if( hands->prop ) {
+        player.append_held_mesh( world.geometry, &*hands );
+        instance.offset[3] = 1.f;
+        // The pack samples albedo even for a vertex-coloured solid.
+        if( const auto uv = fp3d_materials::lookup_gpu( fp3d_materials::solid_white_texture ) ) {
+            instance.uv_rect = { uv->left, uv->top, uv->right, uv->bottom };
+        }
+    } else if( item ) {
+        // Keep an unmapped item visible at the grip, behind the fingers.
+        const auto uv = fp3d_materials::lookup_gpu( fp3d_materials::sprite_key( *item ) );
+        if( uv ) {
+            instance.uv_rect = { uv->right, uv->top, uv->left, uv->bottom };
+            fp3d_geometry::quad_mesh_sink quad( world.geometry );
+            quad.normal( 0.f, 0.f, 1.f );
+            for( const auto &p : std::array<SDL_FPoint, 4>{ { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } } } ) {
+                quad.texcoord( p.x, p.y );
+                quad.point( hands->right[0] + .17f * ( p.x - .62f ),
+                            hands->right[1] + .17f * ( .78f - p.y ), hands->right[2] - .025f );
+            }
+        }
+    }
+    const Uint32 count = static_cast<Uint32>( world.geometry.indices.size() ) - first;
+    if( count ) {
+        world.view_item = batch{ first, count, static_cast<Uint32>( world.instances.size() ), 1 };
+        world.instances.push_back( instance );
+    }
+    world.model_hands = hands;
+    return true;
 }
 
 inline void prepare_iris_hand( prepared_world &world, const fp3d_snapshot::sprite &item,
@@ -734,10 +781,10 @@ class terrain_index
             if( !scene.geometry_generation || geometry_generation_ != scene.geometry_generation ||
                 allocation_ != scene.cells.data() || cell_count_ != scene.cells.size() ||
                 landscape_ != landscape ) {
-                draw_inputs.clear();
                 if( landscape_ == landscape && matching_layout( scene ) ) {
                     refresh_layout_contents( scene, landscape );
                 } else {
+                    draw_inputs.clear();
                     used_background = rebuild( scene, landscape );
                 }
                 roofs_current_ = false;
@@ -788,7 +835,7 @@ class terrain_index
         };
 
         using static_draw_layout = std::tuple<unsigned, size_t, std::uint64_t, std::uint64_t, int,
-              bool, bool, bool, bool>;
+              bool, bool, bool, bool, bool>;
         bool begin_static_draws( const static_draw_layout &layout ) {
             constexpr size_t max_cells = 128 * 1024;
             if( !cache_static_draws_ || !retain_recipes_ || !geometry_generation_ ||
@@ -807,7 +854,7 @@ class terrain_index
                     const auto &tile = allocation_[i];
                     draw_inputs.push_back( { tile.position, tile.vegetation_height,
                                             tile.kind == fp3d_snapshot::terrain_kind::wall,
-                                            bool( tile.furniture ), plain_cells[i] } );
+                                            bool( tile.furniture ), plain_cells[i], tile.over_avatar_region } );
                 }
             }
             static_draw_bindings.assign( static_draw_models.size(), nullptr );
@@ -935,6 +982,7 @@ class terrain_index
             bool wall;
             bool furniture;
             bool plain;
+            bool in_cutaway;
         };
         std::vector<draw_input> draw_inputs;
         // A floor entry supplies artwork to neighbouring walls. A wall entry
@@ -1078,15 +1126,46 @@ class terrain_index
         }
 
         void refresh_layout_contents( const fp3d_snapshot::scene_snapshot &scene, bool landscape ) {
+            const bool mask_only = scene.visibility_base &&
+                                   scene.visibility_base == geometry_generation_ &&
+                                   !scene.visibility_changes.empty();
+            if( !mask_only ) {
+                draw_inputs.clear();
+            }
             geometry_generation_ = scene.geometry_generation;
             allocation_ = scene.cells.data();
             cells.bind( scene.cells );
             cancel_background();
-            ++chunk_generation_;
             orientations_.clear();
             wall_floor_cells.clear();
             if( !landscape || !scene.geometry_generation ) {
                 clear_static_draws();
+            }
+            if( mask_only && scene.visibility_changes.size() <= scene.cells.size() / 12 ) {
+                // A static page samples its own floor and the floor above,
+                // including a one-cell border. Invalidate every such reader,
+                // even a page that is currently outside the frustum. Keep
+                // already-stale pages stale until their next actual draw.
+                if( !static_draw_pages_.empty() ) {
+                    for( const size_t i : scene.visibility_changes ) {
+                        const auto &p = scene.cells[i].position;
+                        const auto lo = shore_cache::block_of( p + tripoint_rel_ms( -1, -1, 0 ) );
+                        const auto hi = shore_cache::block_of( p + tripoint_rel_ms( 1, 1, 0 ) );
+                        for( int z = p.z() - 1; z <= p.z(); ++z ) {
+                            for( int y = lo.y(); y <= hi.y(); ++y ) {
+                                for( int x = lo.x(); x <= hi.x(); ++x ) {
+                                    const tripoint_abs_ms anchor( x * chunk_width, y * chunk_width, z );
+                                    const auto it = static_draw_pages_.find( anchor );
+                                    if( it != static_draw_pages_.end() ) {
+                                        it->second.generation = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ++chunk_generation_;
             }
             // A retained physical layout also proves stable plain/opaque
             // classification; neither predicate reads the visibility mask.
@@ -3977,7 +4056,8 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         result.material_revision, fp3d_materials::terrain_atlas_slot_count(),
         iris_materials ? iris_materials->identity() : 0,
         iris_water_materials ? iris_water_materials->identity() : 0,
-        scene.origin.z(), has_material_atlas, overhead, scene.camera_geometry, allow_wall_faces
+        scene.origin.z(), has_material_atlas, overhead, scene.camera_geometry, allow_wall_faces,
+        scene.camera_cutaway
     } );
     std::unordered_map<std::string_view, bool> static_furniture_terrain;
     const auto gather_static_tile = [&]( size_t i, terrain_index::chunk &chunk,
@@ -4011,12 +4091,16 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                       static_furniture_terrain, true ) ) ) ) ) {
             entry.status = state::dynamic;
         }
-        // These exceptions depend on the current camera, selected object or
-        // vehicle silhouettes, even when the terrain allocation is unchanged.
+        // Uncut plain upper floors and walls can replay the same instances.
+        // The page compares the room flags of both storeys and their halo.
+        // Pointer cuts can move without a publication; keep those and all
+        // affected roof/shadow casters on the live path.
         if( entry.status == state::dynamic ||
             ( overhead && scene.camera_cutaway &&
+              ( scene.pointer_room || input.in_cutaway || input.furniture ) &&
               ( rel.z() > 0 || ( rel.z() == 0 && terrain.cells.get( input.position + tripoint_rel_ms::above ) ) ) ) ||
-            ( overhead && input.wall && scene.pointer_room ) ||
+            ( overhead && input.wall && scene.pointer_room && rel.z() == 0 &&
+              fp3d_snapshot::cutaway_column( scene, tile ) ) ||
             ( input.wall && !monster_walls.empty() && monster_walls.count( input.position ) ) ||
             ( pickup && pickup->type == pickup_kind::furniture && pickup->tile == input.position ) ||
             ( !vehicle_roofs.floors.empty() &&
@@ -6966,6 +7050,12 @@ inline void assign_iris_terrain_lights( prepared_world &world, const tripoint_ab
     for( auto &stream : world.iris_terrain_lights ) {
         stream.clear();
     }
+    if( world.view_item ) {
+        // Packs without a hand program use their entity shader and its light stream.
+        auto &lights = world.iris_terrain_lights[0];
+        lights.resize( world.view_item->first_instance + 1 );
+        lights.back() = world.vrm_player_light & 0xffu;
+    }
     for( size_t index = 0; index < world.opaque_batches; ++index ) {
         const auto &draw = world.batches[index];
         if( !iris_needs_instance_light( draw ) ||
@@ -7773,15 +7863,18 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
 inline water_draw_binding append_iris_player( const std::vector<fp3d_player_model::iris_draw> &draws,
         const fp3d_iris::shader_layout &vertex, const fp3d_iris::shader_layout *fragment,
         fp3d_iris::uniform_values frame, fp3d_iris::graphics_stage &stage, int material, bool shadow,
-        bool translucent = false )
+        bool translucent = false, bool hand = false )
 {
     frame["cata_iris_anchor"] = std::vector<float>{ 0.f, 0.f, 0.f };
     frame["cata_iris_material"] = std::vector<float>{ static_cast<float>( material ) };
     frame["cata_iris_plant_exposure"] = std::vector<float>{ 0.f };
     frame["cata_iris_render_type"] = std::vector<float>{ -1.f };
     frame["cata_iris_surface_mode"] = std::vector<Uint32>{ 0u };
-    frame["cata_iris_lightmap"] = std::vector<float>{ 0.f, 0.f };
-    frame["renderStage"] = std::vector<std::int32_t>{ shadow || translucent ? 11 : 0 };
+    if( !hand ) {
+        frame["cata_iris_lightmap"] = std::vector<float>{ 0.f, 0.f };
+        frame["renderStage"] = std::vector<std::int32_t>{ shadow || translucent ? 11 : 0 };
+        frame["currentRenderedItemId"] = std::vector<std::int32_t>{ -1 };
+    }
     frame["entityId"] = std::vector<std::int32_t>{ material };
     frame["cata_iris_avatar"] = std::vector<std::int32_t>{ shadow ? 0 : 1 };
     if( !draws.empty() ) {
@@ -7789,7 +7882,6 @@ inline water_draw_binding append_iris_player( const std::vector<fp3d_player_mode
                                      draws.front().anchor.end() );
     }
     frame["blockEntityId"] = std::vector<std::int32_t>{ -1 };
-    frame["currentRenderedItemId"] = std::vector<std::int32_t>{ -1 };
     frame["entityColor"] = std::vector<float>{ 0.f, 0.f, 0.f, 0.f };
     std::vector<std::pair<Uint32, SDL_GPUTextureSamplerBinding fp3d_player_model::iris_draw::*>> material_slots;
     if( fragment ) {
@@ -7893,15 +7985,38 @@ inline water_draw_binding bind_iris_weather_draws( const prepared_world &world,
     return { std::move( packed.missing ), std::move( packed.error ) };
 }
 
+inline void iris_hand_camera( fp3d_iris::uniform_values &frame,
+                              const fp3d_player_model::hand_view &view,
+                              fp3d_player_model::avatar_hand side = fp3d_player_model::avatar_hand::right )
+{
+    auto values = iris_camera_uniforms( view.arm_projection( side ), .02f, 5.f );
+    // Match MC_HAND_DEPTH. Retain depth ordering within the grip and keep
+    // the hand in front of nearby walls. Leave world lighting and time intact.
+    auto &projection = std::get<std::vector<float>>( values.at( "gbufferProjection" ) );
+    auto &inverse = std::get<std::vector<float>>( values.at( "gbufferProjectionInverse" ) );
+    constexpr float hand_depth = .125f;
+    projection[10] *= hand_depth;
+    projection[14] *= hand_depth;
+    inverse[11] /= hand_depth;
+    for( auto &[key, value] : values ) {
+        if( key != "near" && key != "far" ) {
+            frame.insert_or_assign( key, std::move( value ) );
+        }
+    }
+}
+
 inline water_draw_binding bind_iris_hand_draw( const batch &draw, const world_meshes &meshes,
         const fp3d_iris::shader_layout &vertex, const fp3d_iris::shader_layout &fragment,
         fp3d_iris::uniform_values values, fp3d_iris::graphics_stage &stage,
-        const std::array<int, 2> &light, int item_id, bool translucent )
+        const std::array<int, 2> &light, int item_id, bool translucent,
+        SDL_GPUBuffer *instance_light = nullptr )
 {
     values["cata_iris_anchor"] = std::vector<float>{ 0.f, 0.f, 0.f };
     values["cata_iris_lightmap"] = std::vector<float>{ static_cast<float>( light[0] ),
                                   static_cast<float>( light[1] ) };
     values["cata_iris_material"] = std::vector<float>{ -1.f };
+    values["cata_iris_surface_mode"] = std::vector<Uint32>{ 0u };
+    values["cata_iris_avatar"] = std::vector<std::int32_t>{ 0 };
     // Iris WorldRenderingPhase.HAND_SOLID and HAND_TRANSLUCENT.
     values["renderStage"] = std::vector<std::int32_t>{ translucent ? 23 : 16 };
     values["entityId"] = std::vector<std::int32_t>{ -1 };
@@ -7916,6 +8031,7 @@ inline water_draw_binding bind_iris_hand_draw( const batch &draw, const world_me
         }
     }
     stage.draws.push_back( meshes.indexed_draw_for( draw ) );
+    stage.draws.back().instance_light = instance_light;
     stage.draw_vertex_constants.append( std::move( vs.bytes ) );
     if( !fs.bytes.empty() ) {
         stage.draw_fragment_constants.append( std::move( fs.bytes ) );
@@ -8080,6 +8196,48 @@ inline fp3d_gpu::directional_light avatar_pass_light( const prepared_world &worl
         light.direction_ambient[3] = std::max( .35f, light.direction_ambient[3] );
     }
     return light;
+}
+
+// Composite after native/Iris scene lighting. The actor attachment keeps
+// hands and props depth-tested together without touching world/FSR depth.
+inline bool record_model_hands( SDL_GPUCommandBuffer *cmd, fp3d_gpu::scene_target &target,
+                               const prepared_world &world, fp3d_player_model::player_renderer &player,
+                               const world_meshes &meshes, SDL_GPUTexture *atlas,
+                               const fp3d_gpu::textured_pipeline &pipeline )
+{
+    const auto &view = *world.model_hands;
+    SDL_GPUColorTargetInfo color{};
+    color.texture = target.native_color();
+    color.load_op = SDL_GPU_LOADOP_LOAD;
+    color.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPUDepthStencilTargetInfo depth{};
+    depth.texture = target.actor_depth();
+    depth.clear_depth = 1.f;
+    depth.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    auto *pass = depth.texture ? SDL_BeginGPURenderPass( cmd, &color, 1, &depth ) : nullptr;
+    if( !pass ) {
+        return false;
+    }
+    auto light = world.base_light;
+    light.direction_ambient[3] = std::clamp( light.direction_ambient[3] + .19f, .40f, .66f );
+    light.direct_and_padding[0] = std::clamp( light.direct_and_padding[0], .15f, .55f );
+    bool ok = !world.view_item ||
+              ( pipeline.bind( cmd, pass, atlas, view.projection, meshes.dynamic_instances, light ) &&
+                meshes.draw( pass, *world.view_item ) );
+    using fp3d_player_model::avatar_hand;
+    // Character shaders work in linear colour. Keep the highlights on pale skin and cuffs.
+    light.direction_ambient[3] *= .33f;
+    light.direct_and_padding[0] *= .51f;
+    for( bool transparent : { false, true } ) {
+        for( const auto side : { avatar_hand::left, avatar_hand::right } ) {
+            const auto &position = side == avatar_hand::left ? view.left : view.right;
+            ok = ok && player.draw( cmd, pass, view.arm_projection( side ), light, {}, {}, position, transparent,
+                                    {}, target.color_format(), false, 1.f, false, false, side );
+        }
+    }
+    SDL_EndGPURenderPass( pass );
+    return ok;
 }
 
 inline bool initialize_opaque_replay( SDL_GPUDevice *device, fp3d_gpu::textured_pipeline &pipeline,
@@ -9102,6 +9260,10 @@ class live_world
                    iris_post_.supports_external_upscale();
         }
 
+        bool showing_world_hand() const {
+            return visible_ && slots_[current_].world_hand;
+        }
+
         bool showing_iris_hand() const {
             return visible_ && slots_[current_].iris_hand;
         }
@@ -9633,6 +9795,23 @@ class live_world
             const bool iris_player_opaque = !player_program.empty() && !player_draws.empty();
             const bool iris_player_blended = !player_blended_color_draws.empty();
             bool hand_bound = false;
+            bool native_hands = false;
+            const auto draw_native_hands = [&]() {
+                return world.model_hands && record_model_hands( cmd, slot.target, world, player_,
+                        meshes, atlas, pipelines_[static_cast<size_t>( fp3d_gpu::mesh_pass::opaque )] );
+            };
+            std::string_view hand_program;
+            if( iris_post_ready && source && world.model_hands ) {
+                hand_program = iris_post_.hand_program();
+                if( hand_program.empty() ) {
+                    hand_program = iris_post_.model_program( iris_caster::entity );
+                }
+                if( !hand_program.empty() &&
+                    !player_.prepare_iris_hands( cmd, world.vrm_player_light & 0xffu ) ) {
+                    SDL_LogWarn( SDL_LOG_CATEGORY_RENDER, "fp3d: Iris hand geometry fallback: %s", SDL_GetError() );
+                    hand_program = {};
+                }
+            }
             std::array<unsigned, 3> dh_draws{};
             bool dh_depth_recorded = false;
             bool dh_depth_sampled = false;
@@ -9714,6 +9893,43 @@ class live_world
                                 player_iris_passes |= 1;
                             }
                         }
+                    }
+                    if( source && world.model_hands && name == hand_program &&
+                        bound.error.empty() && bound.missing.empty() ) {
+                        const auto &hands = *world.model_hands;
+                        auto frame = values;
+                        iris_hand_camera( frame, hands );
+                        const auto &light = source->eye_brightness;
+                        const int item = iris_post_.held_item_id( source->scene.held_item_type );
+                        const bool translucent = name == "gbuffers_hand_water";
+                        if( world.view_item ) {
+                            bound = bind_iris_hand_draw( *world.view_item, meshes, layout, fragment, frame, stage,
+                                                        light, item, translucent, iris_hand ? nullptr : terrain_lights[0] );
+                        }
+                        frame["cata_iris_lightmap"] = std::vector<float>{ static_cast<float>( light[0] ),
+                                                       static_cast<float>( light[1] ) };
+                        frame["renderStage"] = std::vector<std::int32_t>{ translucent ? 23 : 16 };
+                        frame["currentRenderedItemId"] = std::vector<std::int32_t>{ item };
+                        using fp3d_player_model::avatar_hand;
+                        const auto before = stage.draws.size();
+                        for( const bool blend : { false, true } ) {
+                            for( const auto side : { avatar_hand::left, avatar_hand::right } ) {
+                                const auto &offset = side == avatar_hand::left ? hands.left : hands.right;
+                                auto draws = player_.iris_draws( blend, nullptr, offset, side );
+                                if( iris_hand ) {
+                                    // Dedicated hand shaders take a lightmap uniform. Slot 2 is the tangent.
+                                    for( auto &draw : draws ) {
+                                        draw.geometry.instance_light = nullptr;
+                                    }
+                                }
+                                if( !draws.empty() && bound.error.empty() && bound.missing.empty() ) {
+                                    iris_hand_camera( frame, hands, side );
+                                    bound = append_iris_player( draws, layout, &fragment, frame, stage,
+                                                                world.vrm_player_material, false, false, true );
+                                }
+                            }
+                        }
+                        hand_bound = stage.draws.size() > before;
                     }
                     if( !bound.error.empty() ) {
                         return SDL_SetError( "Iris %.*s: %s", static_cast<int>( name.size() ), name.data(),
@@ -9928,10 +10144,13 @@ class live_world
                 iris_targets.iris_player_opaque = iris_player_opaque;
                 iris_targets.iris_player_blended = iris_player_blended;
                 iris_targets.replace_horizons = iris_dh;
-                iris_drawn = capture( iris_water ? &scene : nullptr, iris_water || iris_terrain || iris_weather || iris_hand ||
-                                      iris_dh || iris_translucent_entities, iris_targets,
-                                      iris_terrain || iris_dh ? &iris_post_ : nullptr ) &&
-                             iris_post_.record( cmd, slot.target, slot.iris_post, shader_time, std::move( values ),
+                const bool captured = capture( iris_water ? &scene : nullptr, iris_water || iris_terrain ||
+                                               iris_weather || iris_hand || iris_dh || iris_translucent_entities,
+                                               iris_targets, iris_terrain || iris_dh ? &iris_post_ : nullptr );
+                if( captured && hand_program.empty() ) {
+                    native_hands = draw_native_hands();
+                }
+                iris_drawn = captured && iris_post_.record( cmd, slot.target, slot.iris_post, shader_time, std::move( values ),
                                      world_atlas, bind_water, overlays, background, bind_opaque, bind_shadow,
                                      previous_iris, retain_render_history, observe_stage, restore_native_opaque,
                                      iris_pbr_images, iris_external_upscale, iris_temporal_depth );
@@ -9949,9 +10168,13 @@ class live_world
                 SDL_CancelGPUCommandBuffer( cmd );
                 return result::failed;
             }
+            if( !iris_drawn ) {
+                native_hands = false;
+            }
             if( iris_post_ready && !iris_water && !iris_terrain && !iris_shadow && !iris_weather && !iris_hand &&
                 !iris_translucent_entities && !iris_dh ) {
                 SDL_ClearError();
+                native_hands = draw_native_hands();
                 iris_drawn = iris_post_.record( cmd, slot.target, slot.iris_post, shader_time, scene_uniforms(),
                                                {}, {}, {}, {}, {}, {}, previous_iris, retain_render_history,
                                                {}, {}, iris_pbr_images, iris_external_upscale, iris_temporal_depth );
@@ -9969,6 +10192,7 @@ class live_world
                     world.projectile_count ) ) {
                 SDL_ClearError();
             }
+            const bool drew_hands = native_hands || ( iris_drawn && hand_bound ) || draw_native_hands();
             if( stage_trace && iris_drawn ) {
                 stage_trace->record( "world-output", "scene", slot.target.native_color(),
                                      { slot.target.color_format(), world.width, world.height } );
@@ -10104,6 +10328,7 @@ class live_world
                                  static_cast<unsigned>( player_blended_draws.size() ), maps.sun != nullptr );
                 }
             }
+            slot.world_hand = drew_hands || world.hide_hand;
             slot.iris_hand = iris_drawn && hand_bound;
             if( !iris_drawn ) {
                 slot.iris_post.depth_history = {};
@@ -10391,6 +10616,7 @@ class live_world
             fp3d_gpu::upload_buffer commands;
             std::array<fp3d_gpu::upload_buffer, 2> terrain_lights;
             std::vector<SDL_GPUIndexedIndirectDrawCommand> retained_draws;
+            bool world_hand = false;
             bool iris_hand = false;
             Uint32 width = 0;
             Uint32 height = 0;

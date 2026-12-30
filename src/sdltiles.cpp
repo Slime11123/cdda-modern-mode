@@ -77,6 +77,7 @@ void draw_native_menu_combat_effects();
 #include <stack>
 #include <stdexcept>
 #include <type_traits>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #if defined(_MSC_VER) && defined(USE_VCPKG)
@@ -1118,7 +1119,10 @@ std::string wait_for_guest_input( input_context &input )
 {
     restore_on_out_of_scope restore( guest_frame_wait );
     guest_frame_wait = true;
-    return input.handle_input( fp3d_compositor::view_3d() ? 12 : 2 );
+    // Each admitted frame needs a new peer pose and a fresh input sample.
+    // Respect the display deadline without spending a fixed 12 ms polling
+    // the lobby and presenting the previous scene again at high refresh.
+    return input.handle_input( 12 );
 }
 
 void refresh_realtime_display()
@@ -2223,6 +2227,21 @@ static void draw_classic_room_chat( const SDL_Rect &view )
     draw_room_chat( box, box, rows, 4, false );
 }
 
+using minimap_palette = std::unordered_map<std::string_view, std::optional<SDL_Color>>;
+
+template<typename Id>
+static std::optional<SDL_Color> minimap_color( minimap_palette &colors, const std::string &name )
+{
+    auto [it, inserted] = colors.try_emplace( name );
+    if( inserted ) {
+        const Id id( name );
+        if( id.is_valid() ) {
+            it->second = curses_color_to_SDL( id->color() );
+        }
+    }
+    return it->second;
+}
+
 static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                            fp3d_hud_layout::preview *preview, const fp3d_hud_layout::layout *draft )
 {
@@ -2679,6 +2698,10 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             const int span = preview ? 27 : 2 * MAX_VIEW_DISTANCE + 1;
             const int scale = std::max( 1, std::min( map_box.w, map_box.h ) / span );
             std::unordered_map<unsigned, std::vector<SDL_FRect>> batches;
+            // Resolve each registry id once for this draw. The views refer to
+            // strings owned by the read-only map and never outlive the frame.
+            minimap_palette ground;
+            minimap_palette objects;
             for( const auto &[pos, cell] : peer->terrain.cells ) {
                 const int x = pos.first - static_cast<int>( std::floor( me.x ) );
                 const int y = pos.second - static_cast<int>( std::floor( me.y ) );
@@ -2686,11 +2709,12 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                     ( std::abs( y ) + 1 ) * scale > map_box.h / 2 ) { continue; }
                 SDL_Rect pixel{ map_box.x + map_box.w / 2 + x * scale,
                                 map_box.y + map_box.h / 2 + y * scale, scale, scale };
-                const ter_str_id terrain( cell.first );
-                const furn_str_id furniture( cell.second );
-                if( !terrain.is_valid() ) { continue; }
-                auto color = curses_color_to_SDL( !cell.second.empty() && furniture.is_valid() ?
-                                                  furniture->color() : terrain->color() );
+                const auto base = minimap_color<ter_str_id>( ground, cell.first );
+                if( !base ) {
+                    continue;
+                }
+                auto color = cell.second.empty() ? *base :
+                             minimap_color<furn_str_id>( objects, cell.second ).value_or( *base );
                 if( cell.remembered ) {
                     color = adjust_color_brightness( color_pixel_grayscale( color ), 40 );
                 }
@@ -7340,7 +7364,11 @@ static void CheckMessages( bool defer_panel_present = false
     }
     needupdate = fp3d_compositor::tick() || needupdate;
 #endif
-    if( needupdate && !defer_panel_present ) {
+    if( needupdate && !defer_panel_present
+#if defined(ENABLE_FP3D)
+        && !guest_frame_wait
+#endif
+    ) {
         try_sdl_update();
     }
     if( quit ) {
@@ -7957,7 +7985,8 @@ input_event input_manager::get_input_event( const keyboard_mode preferred_keyboa
 #if defined(ENABLE_FP3D)
             // SDL input wins above. A completed host update can end just the
             // guest world wait, never a menu, title or character creation wait.
-            if( guest_frame_wait && fp3d_multiplayer::guest_update_ready() ) {
+            if( guest_frame_wait && ( fp3d_multiplayer::guest_update_ready() ||
+                                      !world_frame_clock.remaining_ns( SDL_GetTicksNS() ) ) ) {
                 last_input.type = input_event_t::timeout;
                 break;
             }

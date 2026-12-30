@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -307,6 +308,24 @@ struct scene_biome {
     float mean_humidity = 0.f;
 };
 
+// Owned by the native camera snapshot. Indices are valid only while capture
+// retains the same ordered cells. A peer never samples the local map.
+struct overhead_columns {
+    struct column {
+        int first = -1;
+        int count = 0;
+        int uniform = -1; // 0 remembered, 1 visible, -1 mixed or not yet classified
+        bool clear = false;
+    };
+    std::vector<column> rays;
+    std::vector<int> next;
+    std::vector<unsigned char> transparent;
+    point_abs_ms origin;
+    int side = 0;
+    double eye_x = 0;
+    double eye_y = 0;
+};
+
 struct scene_snapshot {
     tripoint_abs_ms origin;
     std::optional<cutaway_room> pointer_room;
@@ -315,6 +334,14 @@ struct scene_snapshot {
     // Ordered coordinates and spatial hints (water, exterior and vegetation).
     // Overhead visibility alone may change without invalidating this layout.
     unsigned terrain_layout_generation = 0;
+    // An exact one-step delta, never a substitute for geometry_generation.
+    // Consumers that skipped a publication must use the full comparison.
+    unsigned visibility_base = 0;
+    std::vector<std::size_t> visibility_changes;
+    overhead_columns overhead_mask;
+    // Terrain-owned prefix only. Vehicles, riders and actors are live.
+    std::uint64_t peer_overhead_serial = 0;
+    std::size_t peer_ground_sprites = 0;
     season_type season = SPRING;
     fp3d_sky::state sky;
     fp3d_weather::state weather;

@@ -35,6 +35,23 @@ struct player_display {
 
 enum class avatar_hand { left, right };
 
+// Camera-space grips, independent of world yaw, model scale and camera clipping.
+struct hand_view {
+    fp3d_gpu_camera_math::matrix4 projection;
+    vec3 right;
+    vec3 left;
+    float yaw = 0.f;
+    float pitch = 0.f;
+    float roll = 0.f;
+    float bow_draw = 0.f;
+    float support_roll = 0.f;
+    float swing_pitch = 0.f;
+    bool left_grip = false;
+    bool prop = false;
+
+    fp3d_gpu_camera_math::matrix4 arm_projection( avatar_hand side ) const;
+};
+
 // Visual calibration data for a future held model. A support grip can supply
 // the target for two-hand IK. Per-model overrides are relative to these grips.
 struct weapon_attachment_profile {
@@ -87,7 +104,9 @@ class player_renderer
         // Current hand in renderer axes relative to the avatar's feet, before placement and display scale.
         std::optional<matrix4> hand_attachment( avatar_hand hand ) const;
         void select_held_item( const std::string &id );
-        void append_held_mesh( fp3d_geometry::mesh &out ) const;
+        void append_held_mesh( fp3d_geometry::mesh &out, const hand_view *view = nullptr ) const;
+        std::optional<hand_view> first_person_hands( float aspect, float strike, bool thrust,
+                bool aiming, bool moving, Uint64 now ) const;
         void reset_playback();
         player_frame_stamp frame_stamp() const;
         bool has_transparent_materials() const;
@@ -102,16 +121,18 @@ class player_renderer
                    const std::function<bool( float )> &draw_world_behind = {},
                    SDL_GPUTextureFormat color_format = fp3d_gpu::scene_target::color_format(),
                    bool outline_only = false, float opacity = 1.f, bool replay_opaque = false,
-                   bool linear_iris_color = false );
+                   bool linear_iris_color = false, std::optional<avatar_hand> hand = std::nullopt );
         bool draw_shadow( SDL_GPUCommandBuffer *commands, SDL_GPURenderPass *pass,
                           const fp3d_gpu_camera_math::matrix4 &camera, const vec3 &position );
         bool prepare_iris_geometry( SDL_GPUCommandBuffer *commands, const vec3 &position, Uint32 packed_light );
+        bool prepare_iris_hands( SDL_GPUCommandBuffer *commands, Uint32 packed_light );
         // A successful submission makes the prepared streams available to future commands.
         void iris_geometry_submitted();
         // Supplying a camera requests sorted color BLEND draws instead of shadow coverage.
         std::vector<iris_draw> iris_draws( bool transparent = false,
                                          const fp3d_gpu_camera_math::matrix4 *camera = nullptr,
-                                         const vec3 &position = {} ) const;
+                                         const vec3 &position = {},
+                                         std::optional<avatar_hand> hand = std::nullopt ) const;
 
     private:
         struct pose_bounds {
