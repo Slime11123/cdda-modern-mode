@@ -42,6 +42,7 @@
 #include "fp3d_fast.h"
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_quick_menu.h"
 #include "fp3d_spell_mode.h"
 #include "fp3d_spell_fx.h"
 #include "fp3d_peer_scene.h"
@@ -257,8 +258,17 @@ TEST_CASE( "guest_scene_uses_viewers_wielded_tool_without_granting_reach", "[mp_
     REQUIRE( update_peer_offsets( cached, guest, { self } ) );
     REQUIRE( cached.held_item );
     CHECK( cached.held_item->id == "wrench" );
+    guest.hud.held_item_icon = { "fire_ax", "" };
+    guest.hud.held_two_handed = true;
+    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    CHECK( cached.hud.held_two_handed.value_or( false ) );
+    guest.hud.held_two_handed = false;
+    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    CHECK_FALSE( cached.hud.held_two_handed.value_or( true ) );
+    CHECK_FALSE( other.hud.held_two_handed.has_value() );
     guest.hud.held_item_icon = {};
     REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    CHECK_FALSE( cached.hud.held_two_handed.has_value() );
     CHECK_FALSE( cached.held_item );
     CHECK( cached.held_item_type.empty() );
     CHECK_FALSE( capture_peer_scene( guest, { self }, false ).held_item );
@@ -275,7 +285,8 @@ TEST_CASE( "local_camera_captures_wielded_tools_and_releases_them", "[view_hands
     auto &here = get_map();
     host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
     here.build_map_cache( 0, true );
-    for( const auto *id : { "cordless_drill", "wrench", "hammer", "welder", "crowbar" } ) {
+    for( const auto *id : { "cordless_drill", "wrench", "hammer", "welder", "crowbar",
+                            "knife_combat", "zweihander", "halberd", "fire_ax" } ) {
         CAPTURE( id );
         host.set_wielded_item( item( itype_id( id ) ) );
         const auto scene = fp3d_snapshot::capture_camera( host, here, 0, 0 );
@@ -283,7 +294,13 @@ TEST_CASE( "local_camera_captures_wielded_tools_and_releases_them", "[view_hands
         REQUIRE( scene.held_item );
         CHECK( scene.held_item->kind == fp3d_snapshot::sprite_kind::held_item );
         CHECK( scene.hud.held_item_icon.id == id );
+        CHECK( scene.hud.held_two_handed == host.get_wielded_item()->is_two_handed( host ) );
     }
+    host.set_str_bonus( -4 );
+    CHECK( fp3d_snapshot::capture_camera( host, here, 0, 0 ).hud.held_two_handed.value_or( false ) );
+    host.set_str_bonus( 12 );
+    CHECK_FALSE( fp3d_snapshot::capture_camera( host, here, 0, 0 ).hud.held_two_handed.value_or( true ) );
+    host.set_str_bonus( 0 );
     host.get_wielded_item().remove_item();
     CHECK_FALSE( fp3d_snapshot::capture_camera( host, here, 0, 0 ).held_item );
 }
@@ -661,6 +678,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         host.controlling_vehicle = true;
         REQUIRE( car->get_driver( area ) == &host );
         REQUIRE( car->realtime_entity_id );
+        REQUIRE( realtime::set_autodrive_kmh( area, host, car->realtime_entity_id, 30 ) );
         REQUIRE( realtime::ensure_part_identity( *car, passenger ) );
         std::cout << "loopback host ready" << std::endl;
         REQUIRE( wait_for( [] { return view().members.size() == 2; }, 75s ) );
@@ -720,6 +738,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         bool released = false;
         bool guest_drove = false;
         bool switched = false;
+        bool held_polearm = false;
         bool timed_work = false;
         bool saw_acceleration = false;
         bool shifted = false;
@@ -763,12 +782,22 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                 guest_drove = released && driver->getID() == guest.getID();
             }
             for( const auto &line : chat::lines( 120 ) ) {
-                if( !magic_room && !switched && line.text.find( "verified-hand-tools" ) != std::string::npos ) {
+                if( !magic_room && !held_polearm && line.text.find( "verified-hand-tools" ) != std::string::npos ) {
                     auto *remote = realtime::guest_at( guest.pos_abs() );
                     REQUIRE( remote );
                     REQUIRE( remote->get_wielded_item() );
                     CHECK( remote->get_wielded_item()->typeId().str() == "cordless_drill" );
                     CHECK( fp3d_snapshot::capture_camera( host, area, 0, 0 ).held_item_type == "wrench" );
+                    host.set_wielded_item( item( itype_id( "knife_combat" ) ) );
+                    remote->set_wielded_item( item( itype_id( "halberd" ) ) );
+                    CHECK_FALSE( fp3d_hud::capture( host ).held_two_handed.value_or( true ) );
+                    CHECK( fp3d_hud::capture_peer( *remote ).held_two_handed.value_or( false ) );
+                    held_polearm = true;
+                }
+                if( !magic_room && held_polearm && !switched &&
+                    line.text.find( "verified-polearm-grip" ) != std::string::npos ) {
+                    auto *remote = realtime::guest_at( guest.pos_abs() );
+                    REQUIRE( remote );
                     host.get_wielded_item().remove_item();
                     remote->set_wielded_item( apple );
                     switched = true;
@@ -829,6 +858,10 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         }
         CHECK( released );
         CHECK( guest_drove );
+        CHECK( realtime::autodrive_kmh( host ) == 30 );
+        const auto *passenger_after_drive = realtime::guest_at( guest.pos_abs() );
+        REQUIRE( passenger_after_drive );
+        CHECK( realtime::autodrive_kmh( *passenger_after_drive ) == 65 );
         CHECK_FALSE( car->get_driver( area ) );
         CHECK( car->boarded_parts().size() == 2 );
         CHECK_FALSE( host.get_wielded_item() );
@@ -974,8 +1007,21 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
             []( const auto &layer ) { return layer.first == "wielded_wrench"; } );
         } ) );
         REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-hand-tools" ) );
+        receive( [&] { return screen.hud.held_item_icon.id == "halberd"; } );
+        const auto polearm = capture_peer_scene( screen, screen.players, false );
+        CHECK( polearm.held_item_type == "halberd" );
+        CHECK( polearm.hud.held_two_handed.value_or( false ) );
+        CHECK( std::any_of( polearm.sprites.begin(), polearm.sprites.end(), []( const auto &image ) {
+            return !image.is_avatar && std::any_of( image.overlays.begin(), image.overlays.end(),
+            []( const auto &layer ) { return layer.first == "wielded_knife_combat"; } );
+        } ) );
+        // The server rate limits chat acknowledgments to one every 500 ms.
+        std::this_thread::sleep_for( 510ms );
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-polearm-grip" ) );
         receive( [&] { return screen.hud.held_item_icon.id == "apple"; } );
+        CHECK_FALSE( screen.hud.held_two_handed.value_or( true ) );
         CHECK( capture_peer_scene( screen, screen.players, true ).held_item_type == "apple" );
+        std::cout << "loopback guest verified drill -> two-handed halberd -> apple" << std::endl;
     }
     if( magic_room ) {
         const auto &owner = screen.players.front();
@@ -1331,6 +1377,53 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     client.open_guest_page( ACTION_AUTOPICKUP );
     receive( [&] { return screen.inventory && screen.menu; } );
     CHECK( panel->driver_vehicle == chassis );
+    CHECK( panel->autodrive_kmh == realtime::autodrive_default_kmh );
+    panel->autodrive_kmh = 60;
+    panel->pending_speed_vehicle = chassis;
+    client.service();
+    REQUIRE_FALSE( panel->pending_speed_vehicle );
+    receive( [&] { return screen.dashboard.autodrive_kmh == 60; } );
+    screen.menu.reset();
+    screen.inventory.reset();
+    const auto wheel_click = [&]( int slot ) {
+        screen.device_menu = screen.dashboard;
+        const auto entries = screen.device_menu->device_choices( true );
+        REQUIRE( entries.size() >= 2 );
+        screen.menu = fp3d_quick_menu::create_context( entries, "Vehicle devices", 100 );
+        const double angle = slot * 6.28318530718 / std::min<size_t>( 8, entries.size() );
+        ImGui::GetIO().AddMousePosEvent( 640 + 140 * std::sin( angle ), 360 - 140 * std::cos( angle ) );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, true );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, false );
+        draw();
+        client.service();
+    };
+    wheel_click( 1 );
+    REQUIRE( screen.menu );
+    draw();
+    REQUIRE( draw().find( "60 km/h" ) != std::string::npos );
+    ImGuiWindow *speed = nullptr;
+    for( auto *candidate : GImGui->Windows ) {
+        if( candidate->Active && std::string( candidate->Name ).find( "Autodrive speed limit" ) == 0 ) {
+            speed = candidate;
+            break;
+        }
+    }
+    REQUIRE( speed );
+    ImGui::ActivateItemByID( speed->GetID( "+5" ) );
+    draw();
+    REQUIRE( draw().find( "65 km/h" ) != std::string::npos );
+    ImGui::ActivateItemByID( speed->GetID( "Apply" ) );
+    draw();
+    client.service();
+    REQUIRE_FALSE( screen.menu );
+    receive( [&] { return screen.dashboard.autodrive_kmh == 65; } );
+    wheel_click( 0 );
+    receive( [&] { return screen.inventory && screen.menu; } );
+    CHECK( panel->page == 4 );
+    CHECK( panel->driver_vehicle == chassis );
+    CHECK( panel->autodrive_kmh == 65 );
     operate( "Stop driving" );
     receive( [&] { return !screen.dashboard.controls && table() != screen.terrain.cells.end(); } );
     CHECK( screen.dashboard.vehicle_id == chassis );
@@ -1380,6 +1473,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     receive( [&] { return panel && panel->bench; } );
     CHECK( panel->page == 2 );
     CHECK_FALSE( panel->bench->portable );
+    CHECK( panel->autodrive_kmh == 65 );
     screen.menu.reset();
     screen.inventory.reset();
     REQUIRE( send_message( key, fp3d_net::kind::chat, "begin-work-speed" ) );

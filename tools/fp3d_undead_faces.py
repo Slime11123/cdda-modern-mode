@@ -181,6 +181,44 @@ panels = {
     "f_speaker_cabinet": ((7, 9, 10, 20), (
         (1, "front", (7, 8, 24, 28)), (0, "top", (8, 3, 23, 5)))),
     "f_bigmirror": ((5, 6, 6, 18), ((1, "front", (9, 6, 21, 23)),)),
+    "f_dialysis": ((6, 2, 14, 5), (
+        (0, "top", (3, 1, 17, 5)), (2, "front", (2, 8, 17, 15)),
+        (3, "front", (23, 8, 25, 16)), (4, "front", (2, 23, 17, 27)),
+        (5, "all", (23, 6, 25, 8)), ((7, 8), "all", (3, 29, 17, 30)))),
+    "f_anesthetic": ((19, 2, 26, 5), (
+        (1, "front", (2, 18, 29, 28)), (3, "top", (16, 1, 29, 5)),
+        (5, "front", (15, 8, 23, 15)), (6, "all", (2, 5, 4, 10)),
+        (7, "all", (6, 2, 11, 7)))),
+    "f_ventilator": ((19, 2, 27, 5), (
+        (1, "front", (14, 21, 30, 27)), (2, "front", (22, 18, 28, 24)),
+        (4, "top", (16, 1, 28, 5)), (5, "front", (15, 7, 28, 15)),
+        (6, "all", (4, 11, 7, 18)), (7, "all", (4, 11, 5, 15)),
+        ((8, 9), "all", (4, 29, 24, 30)))),
+    "f_home_furnace": ((20, 18, 23, 25), (
+        (1, "top", (17, 1, 29, 6)), (2, "front", (9, 20, 28, 29)),
+        (3, "front", (9, 8, 28, 15)), (4, "all", (1, 3, 5, 22)))),
+    "t_sai_box": ((6, 4, 25, 8), (
+        (1, "front", (3, 11, 28, 29)), (2, "top", (4, 2, 27, 8)),
+        ((5, 7), "all", (4, 29, 24, 30)))),
+    "t_sai_box_damaged": ((6, 4, 25, 8), (
+        (1, "front", (3, 11, 28, 29)), (2, "top", (4, 2, 27, 8)),
+        ((5, 7), "all", (4, 29, 24, 30)))),
+    "t_recycler": ((3, 10, 6, 26), (
+        (1, "front", (7, 15, 24, 26)), (2, "top", (1, 1, 30, 7)),
+        (3, "front", (9, 11, 22, 14)))),
+    "t_ticket_machine": ((7, 22, 23, 28), (
+        (1, "front", (6, 9, 25, 20)), (2, "all", (7, 20, 24, 21)),
+        (4, "top", (1, 1, 30, 3)))),
+    "t_covered_well": ((2, 23, 27, 27), (
+        (0, "front", (2, 4, 29, 8)), (1, "top", (1, 1, 30, 30)),
+        (2, "all", (2, 23, 28, 26)))),
+    "t_support_l": ((10, 12, 20, 29), (
+        ((0, 6), "top", (10, 2, 20, 8)), ((0, 6), "front", (9, 11, 21, 29)))),
+    "t_sewage_pump": ((7, 9, 23, 19), (
+        (0, "all", (8, 25, 23, 28)), (1, "front", (5, 6, 26, 25)),
+        (2, "front", (9, 10, 22, 21)), (3, "top", (9, 1, 22, 4)))),
+    "t_metal_ventilation_shutter": ((1, 1, 2, 30), (
+        ((0, 15), "front", (3, 3, 28, 28)), ((0, 15), "top", (1, 1, 30, 2)))),
 }
 
 
@@ -203,7 +241,19 @@ def collect(art, interior, atlas_safe):
             faces = tuple((i, face, atlas_safe(bounds, im)) for i, face, bounds in details)
         except AssertionError as error:
             raise ValueError((name, im.size, error.args)) from error
-        result[name] = (im.width, im.height, (base,) * 3, faces)
+        # Unmarked pieces are made of the same material. Run its grain
+        # across the lid and down the front without borrowing a neighbouring
+        # label, handle, shadow or the perspective bevel.
+        x, y, right, bottom = base
+        if bottom - y >= 3:
+            cut = y + (bottom - y) // 3
+            lid, front = (x, y, right, cut), (x, cut + 1, right, bottom)
+        elif right - x >= 3:
+            cut = x + (right - x) // 3
+            lid, front = (x, y, cut, bottom), (cut + 1, y, right, bottom)
+        else:
+            lid = front = base
+        result[name] = (im.width, im.height, (lid, front, base), faces)
     if not recipes.keys() <= result.keys():
         raise ValueError(recipes.keys() - result.keys())
     return result

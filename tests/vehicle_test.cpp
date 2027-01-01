@@ -460,6 +460,33 @@ TEST_CASE( "realtime_vehicle_sweep_checks_nearby_parked_parts", "[vehicle][realt
         CHECK( realtime::ground_vehicle_pose( moving ).x == start.x );
     }
 
+    SECTION( "equal chassis keep the native impulse but take less realtime impact damage" ) {
+        const bool continuous = GENERATE( false, true );
+        const int speed = GENERATE( 10000, 35000 );
+        vehicle &struck = add_frame( origin + tripoint_rel_ms::east );
+        moving.velocity = speed;
+        veh_collision contact;
+        contact.type = veh_coll_veh;
+        contact.target = &struck;
+        const int hp = moving.part( 0 ).hp();
+        const float impulse = here.vehicle_vehicle_collision( moving, struck, { contact }, continuous );
+        CAPTURE( speed, continuous, impulse );
+        // Two identical bare frames, only one initially moving. Restitution
+        // is 0.1 above 31 mph. Neither the impulse nor the push is softened.
+        const double mass = to_kilogram( moving.total_mass( here ) );
+        CHECK( impulse == Approx( 0.99 * mass * speed * speed / 16000000.0 ).margin( 0.01 ) );
+        CHECK( struck.velocity == Approx( speed * 0.55 ).margin( 1 ) );
+        CHECK( moving.part( 0 ).hp() == struck.part( 0 ).hp() );
+        if( speed == 10000 ) {
+            const int loss = hp - moving.part( 0 ).hp();
+            const int resistance = moving.part( 0 ).info().damage_reduction.at( damage_type_id( "bash" ) );
+            CHECK( loss > 0 );
+            CHECK( loss + resistance == Approx( impulse / ( continuous ? 3 : 1 ) ).margin( 1 ) );
+        } else {
+            CHECK( moving.part( 0 ).is_broken() );
+        }
+    }
+
     SECTION( "the frame directly ahead stops the vehicle at the contact" ) {
         add_frame( origin + tripoint_rel_ms::east );
         REQUIRE( realtime::step_vehicle( you, here, moving, {}, std::chrono::milliseconds( 1 ) ) );

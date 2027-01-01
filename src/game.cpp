@@ -213,6 +213,7 @@
 #include "ret_val.h"
 #include "realtime_player_simulation.h"
 #include "realtime_game_save.h"
+#include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
 #include "realtime_messages.h"
 #include "realtime_regions.h"
@@ -10914,8 +10915,12 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
         }
     }
 
-    // Clear corpses if butcher and dissect factors are INT_MIN
-    if( factor == INT_MIN && factorD == INT_MIN ) {
+    const bool targeted = corpse_target && critter_tracker->continuous_projection() &&
+                          !corpses.empty();
+    const auto focus = here.get_abs( position );
+    const auto batch = targeted ? realtime::nearby_corpses( u, focus ) : realtime::corpse_batch{};
+    // A knife is not required for pulping.
+    if( factor == INT_MIN && factorD == INT_MIN && !batch.nearby[realtime::pulp_slot] ) {
         corpses.clear();
     }
 
@@ -10952,6 +10957,8 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
     enum : int {
         MULTISALVAGE = MAX_ITEM_IN_SQUARE + 1,
         MULTIBUTCHER,
+        PROCESS_TILE,
+        PROCESS_NEARBY,
         MULTIDISASSEMBLE_ONE,
         MULTIDISASSEMBLE_ALL,
         NUM_BUTCHER_ACTIONS
@@ -10978,13 +10985,19 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
 
         size_t i = 0;
         // Add corpses, disassembleables, and salvagables to the UI
+        if( targeted ) {
+            kmenu.addentry( PROCESS_TILE, batch.tile.back() > 0, 'b',
+                            fp3d_ui::text( "All on this tile (%d)", "本格全部（%d 具）" ), batch.tile.back() );
+            kmenu.addentry( PROCESS_NEARBY, batch.nearby.back() > 0, 'n',
+                            fp3d_ui::text( "All in pickup range (%d)", "附近全部（%d 具）" ), batch.nearby.back() );
+        }
         add_corpses( kmenu, corpses, i );
         add_disassemblables( kmenu, disassembly_stacks, i );
         if( salvage_iuse && !salvageables.empty() ) {
             add_salvagables( kmenu, salvage_stacks, i, *salvage_iuse );
         }
 
-        if( corpses.size() > 1 ) {
+        if( !targeted && corpses.size() > 1 ) {
             kmenu.addentry( MULTIBUTCHER, true, 'b', _( "Butcher everything" ) );
         }
 
@@ -11042,6 +11055,18 @@ void game::butcher( std::optional<tripoint_bub_ms> corpse_target )
             return;
         }
 
+        if( targeted && ( kmenu.ret == PROCESS_TILE || kmenu.ret == PROCESS_NEARBY ) ) {
+            const bool nearby = kmenu.ret == PROCESS_NEARBY;
+            uilist methods;
+            methods.text = fp3d_ui::text( "Only eligible corpses. Choose individually for consent.",
+                                         "仅处理符合条件的尸体，需要确认的请单独选择。" );
+            realtime::batch_butchery_menu( methods, nearby ? batch.nearby : batch.tile );
+            methods.query();
+            if( methods.ret >= 0 && !realtime::start_corpse_batch( u, batch, focus, nearby, methods.ret ) ) {
+                add_msg( m_info, _( "The item is no longer available." ) );
+            }
+            return;
+        }
         ret = static_cast<size_t>( kmenu.ret );
         if( ret >= MULTISALVAGE && ret < NUM_BUTCHER_ACTIONS ) {
             butcher_select = BUTCHER_OTHER;

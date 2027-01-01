@@ -151,6 +151,7 @@ class scene_changes
             std::optional<std::tuple<tripoint_abs_ms, std::array<float, 2>, float, float, float,
                 bool, bool>> player;
             std::string held_type;
+            std::optional<bool> held_two_handed;
             std::vector<sprite_key> objects;
             std::vector<sprite_key> creatures;
             std::vector<sprite_key> effects;
@@ -166,6 +167,7 @@ class scene_changes
             local.player.emplace( scene.origin, scene.player_offset, eye.x, eye.y, eye.height,
                                   scene.player_crouching, scene.player_underwater );
             local.held_type = scene.held_item_type;
+            local.held_two_handed = scene.hud.held_two_handed;
             const auto record_sprite = []( dynamic_block &block, const fp3d_snapshot::sprite &s ) {
                 auto &list = s.kind == kind::field ? block.effects :
                              s.kind == kind::item || s.kind == kind::held_item ? block.objects : block.creatures;
@@ -225,7 +227,8 @@ class scene_changes
         static void compare( tripoint_abs_ms position, const dynamic_block &a,
                              const dynamic_block &b, update &result ) {
             unsigned mask = 0;
-            if( a.objects != b.objects || a.held_type != b.held_type ) {
+            if( a.objects != b.objects || a.held_type != b.held_type ||
+                a.held_two_handed != b.held_two_handed ) {
                 mask |= items;
             }
             if( a.player != b.player || a.creatures != b.creatures || a.vehicles != b.vehicles ) {

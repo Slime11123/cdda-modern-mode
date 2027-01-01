@@ -1,4 +1,5 @@
 #include "fp3d_eos_lobby.h"
+#include "fp3d_eos_directory.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,7 +10,53 @@ namespace fp3d_eos
 namespace
 {
 lobby_view current;
+directory_view roster;
+std::string directory_name;
+activity playing = activity::online;
 constexpr char alphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+}
+
+std::string encode_status( const std::string &name, activity mode )
+{
+    const auto clean = normalize_name( name );
+    if( clean.empty() ) {
+        return {};
+    }
+    return ( mode == activity::solo ? "S:" : mode == activity::multiplayer ? "M:" : "O:" ) + clean;
+}
+
+std::optional<player_status> decode_status( const std::string &value, bool self )
+{
+    if( value.size() < 3 || value.size() > 98 || value[1] != ':' ||
+        ( value[0] != 'O' && value[0] != 'S' && value[0] != 'M' ) ) {
+        return std::nullopt;
+    }
+    const auto name = normalize_name( value.substr( 2 ) );
+    if( name.empty() ) {
+        return std::nullopt;
+    }
+    return player_status{ name, value[0] == 'S' ? activity::solo :
+                          value[0] == 'M' ? activity::multiplayer : activity::online, self };
+}
+
+const directory_view &directory()
+{
+    return roster;
+}
+
+bool directory_requested()
+{
+    return !directory_name.empty();
+}
+
+void set_directory_name( const std::string &name )
+{
+    directory_name = normalize_name( name );
+}
+
+void set_activity( activity mode )
+{
+    playing = mode;
 }
 
 const lobby_view &view()
@@ -59,9 +106,11 @@ std::optional<fp3d_net::message> receive_message( const std::string &, bool ) { 
 int latency_ms( const std::string & ) { return -1; }
 fp3d_net::traffic traffic_stats( const std::string & ) { return {}; }
 bool transport_open( const std::string & ) { return false; }
+void open_directory( const std::string & ) {}
 void start() { current.error = issue::setup; }
 void tick() {}
 void stop() {}
+void close_directory() {}
 void create( const std::string & ) {}
 void join( const std::string &, const std::string & ) {}
 void choose_save( const std::string & ) {}
@@ -72,6 +121,7 @@ void leave() {}
 
 // Only compile this implementation against Epic's official SDK headers.
 #if defined(FP3D_EOS_SDK)
+#include "fp3d_eos_windows.h"
 #include <SDL3/SDL.h>
 #include "fp3d_identity.h"
 #include "fp3d_room_chat.h"
@@ -107,6 +157,7 @@ namespace
     X(EOS_Platform_Tick) X(EOS_Platform_GetConnectInterface) X(EOS_Platform_GetLobbyInterface) \
     X(EOS_Connect_CreateDeviceId) X(EOS_Connect_Login) X(EOS_Connect_CreateUser) \
     X(EOS_ProductUserId_ToString) X(EOS_Connect_GetLoginStatus) X(EOS_Lobby_CreateLobby) X(EOS_Lobby_DestroyLobby) \
+    X(EOS_Lobby_JoinLobbyById) \
     X(EOS_Lobby_KickMember) X(EOS_Lobby_LeaveLobby) X(EOS_Lobby_CreateLobbySearch) X(EOS_LobbySearch_SetParameter) \
     X(EOS_LobbySearch_Find) X(EOS_LobbySearch_GetSearchResultCount) \
     X(EOS_LobbySearch_CopySearchResultByIndex) X(EOS_LobbySearch_Release) X(EOS_Lobby_JoinLobby) \
@@ -155,6 +206,16 @@ struct game_peer {
 };
 
 struct environment {
+    struct {
+        std::string target;
+        std::string id;
+        std::string sending;
+        std::string sent;
+        int page = 1;
+        bool busy = false;
+        int misses = 0;
+        clock_type::time_point next{};
+    } hall;
     sdk_api api;
     SDL_SharedObject *module = nullptr;
     bool initialized = false;
@@ -223,6 +284,8 @@ struct environment {
         if( module ) {
             SDL_UnloadObject( std::exchange( module, nullptr ) );
         }
+        hall = {};
+        roster = {};
         connect = nullptr;
         lobby = nullptr;
         local = nullptr;
@@ -383,6 +446,8 @@ std::string attribute( EOS_HLobbyDetails details, const char *key, EOS_ProductUs
     }
     return text;
 }
+
+#include "fp3d_eos_directory.inc"
 
 member read_member( EOS_HLobbyDetails details, EOS_ProductUserId user )
 {
@@ -743,6 +808,16 @@ void EOS_CALL found( const EOS_LobbySearch_FindCallbackInfo *data )
         report( result == EOS_EResult::EOS_Success ? EOS_EResult::EOS_NotFound : result );
         return;
     }
+    // Device ID sign-in can give two local game processes the same product
+    // user. Rejoining as the owner would replace the host's connection nonce.
+    EOS_LobbyDetails_GetLobbyOwnerOptions owner_options{};
+    owner_options.ApiVersion = EOS_LOBBYDETAILS_GETLOBBYOWNER_API_LATEST;
+    if( state.api.EOS_LobbyDetails_GetLobbyOwner( details, &owner_options ) == state.local ) {
+        state.api.EOS_LobbyDetails_Release( details );
+        current.pending = false;
+        current.error = issue::identity_in_use;
+        return;
+    }
     EOS_Lobby_JoinLobbyOptions options{};
     options.ApiVersion = EOS_LOBBY_JOINLOBBY_API_LATEST;
     options.LocalUserId = state.local;
@@ -845,6 +920,22 @@ bool transport_open( const std::string &key )
     return lookup_peer( key ) != nullptr;
 }
 
+void open_directory( const std::string &saved_name )
+{
+    // The directory is shared by the title, solo play and both multiplayer roles.
+    // A temporary alias lasts for this run only, without writing a profile,
+    // exposing OS account information or consuming world simulation randomness.
+    const std::string clean = normalize_name( saved_name );
+    if( !clean.empty() ) {
+        directory_name = clean;
+    } else if( directory_name.empty() ) {
+        directory_name = fp3d_ui::text( "Player ", "玩家 " ) + std::to_string( 10000 + SDL_rand( 90000 ) );
+    }
+    if( current.status == connection::unavailable ) {
+        start();
+    }
+}
+
 void start()
 {
     if( current.pending || !state.id.empty() || current.status == connection::connecting ||
@@ -887,7 +978,13 @@ void start()
         initialize.ApiVersion = EOS_INITIALIZE_API_LATEST;
         initialize.ProductName = "CDDA Modern Mode";
         initialize.ProductVersion = "1.0";
-        if( state.api.EOS_Initialize( &initialize ) != EOS_EResult::EOS_Success ) {
+        const auto init_result = [&]() {
+#if defined(_WIN64)
+            windows::scoped_root_reader roots( reinterpret_cast<ULONG_PTR>( state.api.EOS_Initialize ) );
+#endif
+            return state.api.EOS_Initialize( &initialize );
+        }();
+        if( init_result != EOS_EResult::EOS_Success ) {
             state.release();
             current.error = issue::service;
             return;
@@ -957,6 +1054,19 @@ void tick()
         refresh_room();
     }
     pump_peers();
+    tick_directory( now );
+}
+
+void close_directory()
+{
+    directory_name.clear();
+    const auto until = clock_type::now() + 600ms;
+    while( state.platform && ( state.hall.busy || !state.hall.id.empty() ) &&
+           clock_type::now() < until ) {
+        tick();
+        SDL_Delay( 8 );
+    }
+    roster = {};
 }
 
 void create( const std::string &name )
@@ -1066,6 +1176,11 @@ void stop()
     while( current.pending && clock_type::now() < until ) {
         tick();
         SDL_Delay( 8 );
+    }
+    // Leaving a game must not tear down a separate directory still in use.
+    // The regular tick handles a slow room close and enforces its timeout.
+    if( !directory_name.empty() && ( current.pending || current.status == connection::connecting ) ) {
+        return;
     }
     if( current.pending || !state.id.empty() || current.status == connection::connecting ) {
         state.release();

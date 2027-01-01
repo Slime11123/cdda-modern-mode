@@ -60,6 +60,9 @@ if (ENABLE_FP3D)
     set(FP3D_EOS_INCLUDE "" CACHE PATH "Official Epic Online Services SDK Include folder")
     set(FP3D_EOS_RUNTIME "" CACHE FILEPATH "Official signed Windows x64 EOS runtime library")
     set(FP3D_EOS_CLIENT_SETTINGS "" CACHE FILEPATH "Local JSON for a restricted EOS player client")
+    if (WIN32 AND FP3D_EOS_CLIENT_SETTINGS AND NOT FP3D_EOS_INCLUDE)
+        message(FATAL_ERROR "EOS player settings require FP3D_EOS_INCLUDE")
+    endif()
     if (WIN32 AND FP3D_EOS_INCLUDE)
         if (NOT EXISTS "${FP3D_EOS_INCLUDE}/eos_sdk.h")
             message(FATAL_ERROR "FP3D_EOS_INCLUDE must point to the official EOS SDK Include folder")
@@ -71,6 +74,7 @@ if (ENABLE_FP3D)
                 message(FATAL_ERROR "A packaged EOS build requires the signed runtime and private player-client JSON")
             endif()
             file(READ "${FP3D_EOS_CLIENT_SETTINGS}" eos_settings_json)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FP3D_EOS_CLIENT_SETTINGS}")
             foreach(field IN ITEMS product_id sandbox_id deployment_id client_id client_secret)
                 string(JSON eos_${field} ERROR_VARIABLE json_error GET "${eos_settings_json}" "${field}")
                 if (json_error OR NOT eos_${field} MATCHES "^[A-Za-z0-9_.=+/-]+$")
@@ -195,6 +199,16 @@ if (TILES)
                 ${MAIN_CPP}
                 ${MESSAGES_CPP}
                 ${RESOURCE_RC})
+        if (ENABLE_FP3D AND FP3D_EOS_INCLUDE)
+            target_link_libraries(cataclysm-tiles-common PUBLIC dbghelp)
+            if (FP3D_EOS_RUNTIME)
+                set_property(TARGET cataclysm-tiles APPEND PROPERTY LINK_DEPENDS "${FP3D_EOS_RUNTIME}")
+                add_custom_command(TARGET cataclysm-tiles POST_BUILD
+                    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FP3D_EOS_RUNTIME}"
+                            "$<TARGET_FILE_DIR:cataclysm-tiles>/EOSSDK-Win64-Shipping.dll"
+                    VERBATIM)
+            endif()
+        endif()
         if(MSYS2)
             set(_KEEP $<$<CONFIG:RelWithDebInfo,Debug>:objcopy
             --only-keep-debug

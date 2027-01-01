@@ -35,6 +35,13 @@ if (BUILD_TESTING)
             add_dependencies(cata_test-tiles test_mo)
         endif()
         target_link_libraries(cata_test-tiles PRIVATE cataclysm-tiles-common)
+        if (WIN32 AND ENABLE_FP3D AND FP3D_EOS_INCLUDE AND FP3D_EOS_RUNTIME)
+            set_property(TARGET cata_test-tiles APPEND PROPERTY LINK_DEPENDS "${FP3D_EOS_RUNTIME}")
+            add_custom_command(TARGET cata_test-tiles POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FP3D_EOS_RUNTIME}"
+                        "$<TARGET_FILE_DIR:cata_test-tiles>/EOSSDK-Win64-Shipping.dll"
+                VERBATIM)
+        endif()
 	target_compile_definitions(cata_test-tiles PUBLIC SDL_MAIN_HANDLED)
         add_test(NAME cata.tiles.default
                 COMMAND cata_test-tiles --rng-seed time

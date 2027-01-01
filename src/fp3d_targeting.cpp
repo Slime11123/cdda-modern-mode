@@ -9,6 +9,7 @@
 #include "fp3d_cell_index.h"
 #include "fp3d_camera.h"
 #include "fp3d_model_profile.h"
+#include "fp3d_udp_plants.h"
 #include "fp3d_vehicle_interior.h"
 #include "fp3d_materials.h"
 #include "fp3d_snapshot.h"
@@ -363,10 +364,7 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                      kind::terrain, false, part.round );
             }
         }
-        if( tile->vegetation_height > 0 ) {
-            const float height = tile->vegetation_height;
-            const float base = z + fp3d_scene::water_surface_offset( *tile ) + .015f;
-            const float width = std::max( .9f, height <= 1.2f ? height : height * .7f );
+        const auto pick_plant = [&]( float base, float height, float width ) {
             for( const float diagonal : {
                      -1.0f, 1.0f
                  } ) {
@@ -385,6 +383,20 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                             { x - half, base + height, y - diagonal * half } }} } );
                 }
             }
+        };
+        if( tile->vegetation_height > 0 ) {
+            const float h = tile->vegetation_height;
+            float base = z + fp3d_scene::water_surface_offset( *tile ) + .015f;
+            if( tile->furniture && tile->vegetation.compare( 0, 12, "f_dirtmound_" ) == 0 ) {
+                const auto &parts = fp3d_furniture::parts( tile->furniture->shape );
+                if( !parts.empty() ) { base += parts.front().top * .86f; }
+            }
+            pick_plant( base, h, fp3d_models::undead() ? fp3d_models::udp_plant_width( tile->vegetation, h ) :
+                        std::max( .9f, h <= 1.2f ? h : h * .7f ) );
+        }
+        if( fp3d_models::undead() && tile->furniture ) {
+            const auto crop = fp3d_models::udp_planting( *tile->furniture );
+            if( crop.height > 0 ) { pick_plant( z + crop.soil + .002f, crop.height, crop.width ); }
         }
         const auto *above = tile->ceiling_present || tile->goes_up || tile->is_ramp ?
                             cell_at( tile->position + tripoint_rel_ms::above ) : nullptr;
@@ -476,7 +488,10 @@ std::optional<target> ray( const fp3d_snapshot::scene_snapshot &scene, float yaw
                 }
             } else if( !slope ) {
                 const unsigned turn = fp3d_scene::world_prop_turn( *tile, *prop, cell_at );
-                for( const auto &original : fp3d_furniture::parts( prop->shape ) ) {
+                const auto &prop_parts = fp3d_models::undead() ?
+                                         fp3d_models::object_parts( prop->shape, tile->terrain ) :
+                                         fp3d_furniture::parts( prop->shape );
+                for( const auto &original : prop_parts ) {
                     if( original.hollow && original.horizontal ) {
                         // Leave the center of a drain or access shaft open to picking.
                         const float radius = original.width * ( 1.f + original.inner ) / 4;

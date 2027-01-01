@@ -7,6 +7,61 @@
 #include "fp3d_hud.h"
 #include "fp3d_simple_ui.h"
 #include "fp3d_ui_language.h"
+#include "realtime_vehicle.h"
+
+// The live host modal and the guest frame loop share the same controls.
+// Keep the draft local until Apply, so dragging never sends intermediate values.
+class fp3d_autodrive_speed_window : public cataimgui::window
+{
+    public:
+        int kmh;
+        bool confirmed = false;
+
+        explicit fp3d_autodrive_speed_window( int current ) :
+            cataimgui::window( fp3d_ui::text( "Autodrive speed limit", "自动驾驶限速" ),
+                               ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+                               ImGuiWindowFlags_AlwaysAutoResize ), kmh( current ) {}
+
+        cataimgui::bounds get_bounds() override {
+            return { -1, -1, std::min( 460.f, ImGui::GetIO().DisplaySize.x * .9f ), -1 };
+        }
+        void draw_controls() override {
+            constexpr int step = realtime::autodrive_step_kmh;
+            constexpr int low = realtime::autodrive_min_kmh;
+            constexpr int high = realtime::autodrive_max_kmh;
+            const float half = ( ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x ) * .5f;
+            int tick = kmh / step;
+            ImGui::SetNextItemWidth( -1 );
+            if( ImGui::SliderInt( "##limit", &tick, low / step, high / step, "",
+                                  ImGuiSliderFlags_NoInput ) ) {
+                kmh = tick * step;
+            }
+            ImGui::BeginDisabled( kmh <= low );
+            if( ImGui::Button( "-5" ) ) {
+                kmh -= step;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            fp3d_simple_ui::accent_text( std::to_string( kmh ) + fp3d_ui::text( " km/h", " 公里/小时" ) );
+            ImGui::SameLine();
+            ImGui::BeginDisabled( kmh >= high );
+            if( ImGui::Button( "+5" ) ) {
+                kmh += step;
+            }
+            ImGui::EndDisabled();
+            ImGui::TextWrapped( "%s", fp3d_ui::text(
+                                    "10–100 km/h. Saved per driver. The vehicle slows for turns and obstacles.",
+                                    "范围 10～100 公里/小时，按角色保存。转弯和遇到障碍时自动减速。" ) );
+            if( ImGui::Button( fp3d_ui::text( "Cancel", "取消" ), ImVec2( half, 0 ) ) ) {
+                is_open = false;
+            }
+            ImGui::SameLine();
+            if( ImGui::Button( fp3d_ui::text( "Apply", "应用" ), ImVec2( half, 0 ) ) ) {
+                confirmed = true;
+                is_open = false;
+            }
+        }
+};
 
 enum class fp3d_vehicle_popup_choice { close, control, stop_driving, devices, ascend, descend };
 

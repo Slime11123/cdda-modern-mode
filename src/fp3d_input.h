@@ -8,6 +8,7 @@
 #include <memory>
 #include <deque>
 #include <map>
+#include <set>
 #include "input_enums.h"
 #include "action.h"
 
@@ -64,8 +65,16 @@ gestures &world_gestures();
 std::string resolve( mode controls, const input_event &event, float yaw, bool driving = false );
 realtime::movement_intent resolve_realtime_movement( mode controls, float heading,
         const std::function<bool( int )> &key_held, bool run, bool crouch );
-realtime::movement_intent sample_realtime_movement( mode controls, float heading,
-        bool run );
+// Per local keyboard, shared between the world loop and nested live menus.
+class movement_keys
+{
+        std::set<int> menu_keys;
+    public:
+        realtime::movement_intent resolve( mode controls, float heading,
+                                           const std::function<bool( int )> &key_held, bool run, bool crouch,
+                                           bool in_menu );
+        realtime::movement_intent sample( mode controls, float heading, bool run, bool in_menu );
+};
 // Guest play uses the same saved keyboard profiles as local real-time play.
 std::optional<int> match_peer_shortcut( const std::string &category, const std::string &action,
         unsigned modifiers, const std::function<bool( int )> &pressed );

@@ -591,7 +591,7 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
             if( fp3d_inventory::remove_cell( target, actor, here ) ) {
                 return {};
             }
-            return fp3d_ui::text( "Cannot remove battery.", "目前无法取出电池。" );
+            return fp3d_ui::text( "Cannot unload this tool.", "目前无法卸下此工具的供能部件。" );
         }
         if( items.use_method == fp3d_inventory::wash_selected ) {
             if( fp3d_inventory::wash_one( target, actor, here ) ) {
@@ -1344,16 +1344,17 @@ bool game::run_realtime_world( int day_minutes )
             single_pickup = std::move( pick );
         }
     };
-    const auto menu_movement = [&] {
-        return fp3d_input::sample_realtime_movement( fp3d_compositor::controls(),
-                fp3d_compositor::movement_heading(), running );
+    fp3d_input::movement_keys movement_keys;
+    const auto sample_movement = [&]( bool in_menu ) {
+        return movement_keys.sample( fp3d_compositor::controls(),
+                                     fp3d_compositor::movement_heading(), running, in_menu );
     };
     const auto run_live_menu = [&]( const auto &show, const auto &still_reachable,
                                   bool interrupt_by_moving = true ) {
         transport.receive_commands();
         // Keep the driver's brake live while choosing a device. Releasing
         // it must also reach the simulation if the menu stays open.
-        const auto initial = menu_movement();
+        const auto initial = sample_movement( true );
         const auto brake_held = [&]( const realtime::movement_intent &motion ) {
             return u.controlling_vehicle && motion.brake && !ImGui::GetIO().WantTextInput;
         };
@@ -1373,7 +1374,7 @@ bool game::run_realtime_world( int day_minutes )
         realtime::modal_input_state menu;
         menu.resume = [&] {
             previous_frame = wall_clock::now();
-            const auto motion = menu_movement();
+            const auto motion = sample_movement( true );
             movement_ready = !motion.x && !motion.y;
         };
         menu.idle = [&] {
@@ -1389,7 +1390,7 @@ bool game::run_realtime_world( int day_minutes )
             if( !valid() ) {
                 return false;
             }
-            const auto motion = menu_movement();
+            const auto motion = sample_movement( true );
             const bool braking = brake_held( motion );
             if( idle.movement.brake != braking ) {
                 submit_idle( braking );
@@ -1416,6 +1417,8 @@ bool game::run_realtime_world( int day_minutes )
         };
         auto previous_menu = realtime::exchange_modal_input( std::move( menu ) );
         on_out_of_scope close_native_menu( [&] {
+            // A key can close the selector between two idle polls.
+            sample_movement( true );
             realtime::exchange_modal_input( std::move( previous_menu ) );
             idle_snapshots = {};
             input = {};
@@ -1585,7 +1588,7 @@ bool game::run_realtime_world( int day_minutes )
                 realtime::interact_with_vehicle_controls( actor, here, target->position );
             } else if( kind == "FP3D_PULP" ) {
                 actor.assign_activity( pulp_activity_actor( target->position ) );
-            } else if( kind == "FP3D_ITEM_HOLD" ) {
+            } else if( kind == "FP3D_ITEM_HOLD" || kind == "FP3D_PULP_NEARBY" ) {
                 fp3d_interaction::execute_context_command( kind, tile, actor, here, true );
             } else if( kind == "FP3D_GUARD" || kind == "FP3D_FOLLOW" ) {
                 if( interaction.person ) {
@@ -1616,7 +1619,7 @@ bool game::run_realtime_world( int day_minutes )
         }
         if( !notifications.empty() && input.focused && !panel && !tile_menu && !respawn.panel &&
             !u.is_dead_state() && !u.in_sleep_state() && !u.activity ) {
-            const auto motion = menu_movement();
+            const auto motion = sample_movement( false );
             if( !motion.x && !motion.y && !motion.brake && !ImGui::GetIO().WantTextInput &&
                 !ImGui::IsMouseDown( ImGuiMouseButton_Left ) && !ImGui::IsMouseDown( ImGuiMouseButton_Right ) ) {
                 const auto notice = notifications.pop();
@@ -1802,8 +1805,7 @@ bool game::run_realtime_world( int day_minutes )
             close_tile_menu();
         }
         const auto movement = fp3d_multiplayer::chat::typing() ? realtime::movement_intent{} :
-                              fp3d_input::sample_realtime_movement( fp3d_compositor::controls(),
-                              fp3d_compositor::movement_heading(), running );
+                              sample_movement( panel != nullptr );
         const bool moving = movement.x != 0 || movement.y != 0;
         if( panel && ( pickup_target || nearby_pickup ) && input.focused ) {
             if( !moving ) {
@@ -2183,7 +2185,7 @@ bool game::run_realtime_world( int day_minutes )
                 tile_interaction selection{ target, {}, person, false, std::nullopt, menu_binding };
                 if( choice ) {
                     selection.action = *choice;
-                    if( choice->action == ACTION_PICKUP ) {
+                    if( choice->action == ACTION_PICKUP || tile_command( *choice ) == "FP3D_PULP_NEARBY" ) {
                         selection.storage = menu_storage;
                     }
                 }
@@ -2240,7 +2242,7 @@ bool game::run_realtime_world( int day_minutes )
                     placement.emplace( m, m.get_bub( *panel_items->destination_tile ) );
                 }
                 authority.stage_local_interaction( command.sequence,
-                [&, stations = std::move( stations ), operation = std::move( *operation ),
+                [&, vehicle_controls, stations = std::move( stations ), operation = std::move( *operation ),
                  placement = std::move( placement ), cargo = pickup_cargo, displayed = pickup_target](
                     avatar &actor, map &here ) mutable {
                     if( realtime_interaction_interrupted || !authority.can_start_interaction() ||
@@ -2261,7 +2263,7 @@ bool game::run_realtime_world( int day_minutes )
                         const auto *veh = realtime::driven_vehicle( here, actor );
                         const bool started = travel->chassis_id ?
                                              ( veh && veh->realtime_entity_id == travel->chassis_id &&
-                                               !fp3d_compositor::view_3d() && realtime::begin_autodrive( here, actor,
+                                               vehicle_controls && realtime::begin_autodrive( here, actor,
                                                        realtime::driving_path( here, actor, travel->destination ) ) ) :
                                              authority.start_overmap_walk( travel->destination );
                         if( started ) {
@@ -3066,19 +3068,31 @@ bool game::run_realtime_world( int day_minutes )
                 }
             }
         }
+        // The driver's own route may keep ticking while its limit is being edited.
+        // Do not admit other work or unrelated device callbacks through this exception.
+        const bool route_menu = device_menu && !choose_station && u.controlling_vehicle &&
+                                fp3d_interaction::navigating( u );
         if( ( choose_station || device_menu ) && input.focused && !panel && !tile_menu &&
-            uquit == QUIT_NO && !interrupted_this_frame && authority.can_start_interaction() ) {
+            uquit == QUIT_NO && !interrupted_this_frame && ( route_menu || authority.can_start_interaction() ) ) {
             const int before = u.get_moves();
             const auto drive = run_live_menu( [&] {
                 if( choose_station ) {
                     device_menu = fp3d_interaction::choose_vehicle_panel( u, m, panel_stations );
                 }
                 return device_menu && device_menu->resolve( u, m ) ?
-                       device_menu->show( u, m, show_vehicle_status, vehicle_controls ) : driving_action::none;
+                       device_menu->show( u, m, show_vehicle_status && !route_menu, vehicle_controls ) : driving_action::none;
             }, no_target );
             authority.settle_interaction_moves( before );
             if( drive != driving_action::none && !realtime_interaction_interrupted && uquit == QUIT_NO ) {
-                pending_drive.emplace( *device_menu, drive );
+                if( drive == driving_action::navigate ) {
+                    open_panel( 4 );
+                } else if( drive == driving_action::stop_navigation ) {
+                    if( fp3d_interaction::navigating( u ) ) {
+                        u.cancel_activity();
+                    }
+                } else {
+                    pending_drive.emplace( *device_menu, drive );
+                }
             }
         }
         if( choose_station ) {

@@ -504,8 +504,41 @@ realtime::movement_intent resolve_realtime_movement( mode controls, float headin
     return { right - left, back - forward, stance, camera_relative ? heading : 0.0, key_held( SDLK_SPACE ) };
 }
 
-realtime::movement_intent sample_realtime_movement( mode controls, float heading,
-        bool run )
+realtime::movement_intent movement_keys::resolve( mode controls, float heading,
+        const std::function<bool( int )> &key_held, bool run, bool crouch, bool in_menu )
+{
+    if( controls != mode::original_2d ) {
+        menu_keys.clear();
+    } else if( in_menu || !menu_keys.empty() ) {
+        // Classic movement shares keys with list navigation and item letters.
+        // Ignore each held menu key until release, even across confirm / Esc.
+        for( auto it = menu_keys.begin(); it != menu_keys.end(); ) {
+            if( key_held( *it ) ) {
+                ++it;
+            } else {
+                it = menu_keys.erase( it );
+            }
+        }
+        const auto world_key = [&]( int key ) {
+            if( !key_held( key ) ) {
+                return false;
+            }
+            if( in_menu ) {
+                menu_keys.insert( key );
+                return false;
+            }
+            return !menu_keys.count( key );
+        };
+        auto motion = resolve_realtime_movement( controls, heading, world_key, run, crouch );
+        // A driver can brake and release the brake with a live menu open.
+        motion.brake = key_held( SDLK_SPACE );
+        return motion;
+    }
+    return resolve_realtime_movement( controls, heading, key_held, run, crouch );
+}
+
+realtime::movement_intent movement_keys::sample( mode controls, float heading,
+        bool run, bool in_menu )
 {
     const SDL_Keymod modifiers = SDL_GetModState();
     if( SDL_GetKeyboardFocus() == nullptr ||
@@ -519,8 +552,7 @@ realtime::movement_intent sample_realtime_movement( mode controls, float heading
         const SDL_Scancode code = SDL_GetScancodeFromKey( static_cast<SDL_Keycode>( key ), nullptr );
         return code != SDL_SCANCODE_UNKNOWN && code < key_count && keys[code];
     };
-    return resolve_realtime_movement( controls, heading, key_held, run,
-                                      ( modifiers & SDL_KMOD_CTRL ) != 0 );
+    return resolve( controls, heading, key_held, run, ( modifiers & SDL_KMOD_CTRL ) != 0, in_menu );
 }
 
 std::optional<int> match_peer_shortcut( const std::string &category, const std::string &action,

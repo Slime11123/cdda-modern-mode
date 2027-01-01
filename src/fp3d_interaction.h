@@ -62,6 +62,8 @@ std::optional<request> resolve( const std::string &command,
                                 const std::optional<fp3d_targeting::target> &target, avatar &you, map &here );
 bool can_peek_window( const avatar &you, const map &here, const tripoint_bub_ms &position );
 void smash_context_object( const tripoint_bub_ms &position );
+fp3d_quick_menu::entry pulp_nearby_entry();
+bool pulp_nearby( avatar &who, map &here, const tripoint_bub_ms &position );
 bool execute_context_command( std::string_view command, const tripoint_bub_ms &position,
                               avatar &you, map &here, bool realtime );
 bool has_pickup_storage( const map &here, const tripoint_bub_ms &p );

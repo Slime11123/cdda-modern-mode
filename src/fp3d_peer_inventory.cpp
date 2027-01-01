@@ -3456,6 +3456,15 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
                static_cast<size_t>( slot ) < offer->second.keys.size() &&
                realtime::start_grooming( viewer, loc, offer->second.beard, offer->second.keys[slot] );
     }
+    if( verb == "corpse_tile" || verb == "corpse_nearby" ) {
+        const auto anchor = obj.get_member( "corpse" ).get_uint64();
+        return session.focus && session.menu_origin == viewer.pos_abs() &&
+               session.panel_actor == viewer.getID().get_value() && loc->is_corpse() &&
+               loc.where() == item_location::type::map && loc.pos_abs() == *session.focus &&
+               anchor == loc->realtime_item_id &&
+               realtime::start_corpse_batch( viewer, session.corpses, *session.focus,
+                                             verb == "corpse_nearby", slot );
+    }
     if( verb == "butcher" || verb == "pulp" ) {
         using detail = inventory_snapshot::detail;
         viewer.invalidate_crafting_inventory();
@@ -5176,7 +5185,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         const std::optional<tripoint_abs_ms> &focus,
                         std::optional<inventory_session::keg_offer> &keg,
                         std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> &sites,
-                        int turn = 0 )
+                        realtime::corpse_batch &corpses, int turn = 0 )
 {
     std::vector<fp3d_inventory::placement_tile> placements;
     out.member( "placements" );
@@ -5397,6 +5406,15 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.end_array();
     }
     out.end_array();
+    corpses = {};
+    if( focus && std::any_of( items.begin(), items.end(), [&]( const item_location &loc ) {
+        return loc && loc.where() == item_location::type::map && loc->is_corpse() &&
+               loc.pos_abs() == *focus;
+    } ) ) {
+        corpses = realtime::nearby_corpses( viewer, *focus );
+        out.member( "tile_corpses", corpses.tile );
+        out.member( "nearby_corpses", corpses.nearby );
+    }
     if( !butcher_info.empty() ) {
         out.member( "butcher_info", butcher_info );
     }
@@ -8605,14 +8623,20 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         operation_offers current_operations;
         cell_offers current_cells;
         game_offers current_invitations;
+        realtime::corpse_batch current_corpses;
         decltype( placement_sites ) current_sites;
         inventory_session::container_offers current_containers;
         write_rows( out, buffer, viewer, here, *this, current_containers, view, current, item_parts, current_styles, current_fixes,
                     current_documents, current_outfits, current_pours, current_tanks, current_toolmods,
                     current_gunmods, current_lessons, current_robots,
-                    current_recovery, current_operations, current_cells, current_invitations, focus, current_keg, current_sites );
+                    current_recovery, current_operations, current_cells, current_invitations, focus, current_keg, current_sites, current_corpses );
         const auto rows = buffer.str().substr( start );
-        if( rows != last_items || current_styles != styles || current_fixes != fixes ||
+        const auto same_offer = []( const realtime::corpse_offer &a, const realtime::corpse_offer &b ) {
+            return a.target && b.target && a.target == b.target && a.methods == b.methods;
+        };
+        if( rows != last_items || !std::equal( current_corpses.offers.begin(), current_corpses.offers.end(),
+                                             corpses.offers.begin(), corpses.offers.end(), same_offer ) ||
+            current_styles != styles || current_fixes != fixes ||
             current_operations != operations || current_cells != cells || current_invitations != invitations ||
             current_documents != documents || current_outfits != outfits || current_pours != pours ||
             !( current_keg == keg ) || current_tanks != tanks || current_toolmods != toolmods ||
@@ -8638,6 +8662,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             documents = std::move( current_documents );
             fixes = std::move( current_fixes );
             styles = std::move( current_styles );
+            corpses = std::move( current_corpses );
             placement_sites = std::move( current_sites );
             ++item_revision;
             last_heater_page = 0;
@@ -9200,6 +9225,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     write_abilities( out, viewer, profile, bionic_weapons );
     const auto player = viewer.pos_abs_omt();
     out.member( "player", player );
+    out.member( "autodrive_kmh", realtime::autodrive_kmh( viewer ) );
     const auto destination = viewer.omt_path.empty() ? viewer.get_active_mission_target() :
                              viewer.omt_path.front();
     if( !destination.is_invalid() ) {
@@ -9249,7 +9275,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     placement_sites.clear();
     write_rows( out, buffer, viewer, here, *this, containers, view, items, item_parts, styles, fixes, documents,
                 outfits, pours, tanks, toolmods, gunmods, lessons, robots, recovery, operations, cells,
-                invitations, focus, keg, placement_sites, turn );
+                invitations, focus, keg, placement_sites, corpses, turn );
     last_items = buffer.str().substr( start );
     if( open_controller ) {
         const auto controller = std::find( items.begin(), items.end(), open_controller );
@@ -9919,6 +9945,20 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                 return false;
             }
             details[index].haulable = true;
+        }
+    }
+    tile_corpses = {};
+    nearby_corpses = {};
+    if( obj.has_member( "tile_corpses" ) || obj.has_member( "nearby_corpses" ) ) {
+        if( !obj.read( "tile_corpses", tile_corpses ) ||
+            !obj.read( "nearby_corpses", nearby_corpses ) ) {
+            return false;
+        }
+        for( size_t i = 0; i < tile_corpses.size(); ++i ) {
+            if( tile_corpses[i] < 0 || tile_corpses[i] > tile_corpses.back() ||
+                tile_corpses[i] > nearby_corpses[i] || nearby_corpses[i] > nearby_corpses.back() ) {
+                return false;
+            }
         }
     }
     if( obj.has_member( "butcher_info" ) ) {
@@ -10786,6 +10826,8 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
         stamina = std::move( refreshed->stamina );
     }
     placements = std::move( refreshed->placements );
+    tile_corpses = refreshed->tile_corpses;
+    nearby_corpses = refreshed->nearby_corpses;
     details = std::move( refreshed->details );
     keg_contents = std::move( refreshed->keg_contents );
     keg_drinkable = refreshed->keg_drinkable;
@@ -11026,7 +11068,9 @@ bool inventory_snapshot::read( const std::string &payload )
             return p.x() >= -10000000 && p.x() <= 10000000 && p.y() >= -10000000 &&
                    p.y() <= 10000000 && p.z() >= -OVERMAP_DEPTH && p.z() <= OVERMAP_HEIGHT;
         };
-        if( !obj.read( "player", player ) || !valid( player ) ) {
+        autodrive_kmh = obj.get_int( "autodrive_kmh", realtime::autodrive_default_kmh );
+        if( !realtime::valid_autodrive_kmh( autodrive_kmh ) ||
+            !obj.read( "player", player ) || !valid( player ) ) {
             return false;
         }
         if( obj.has_member( "objective" ) ) {
@@ -11911,6 +11955,9 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     } else if( verb == "confirm_implant" ) {
         out.member( "module", details[index].id );
         out.member( "slot", details[index].implant_risk );
+    } else if( verb == "corpse_tile" || verb == "corpse_nearby" ) {
+        out.member( "slot", slot );
+        out.member( "corpse", details[index].id );
     } else if( verb == "butcher" ) {
         out.member( "slot", slot );
         if( pocket > 0 ) {

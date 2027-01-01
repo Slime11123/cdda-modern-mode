@@ -27,6 +27,7 @@
 #include "realtime_craft_output.h"
 #include "realtime_maple.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_admission.h"
 #include "fp3d_interaction.h"
 #include "fp3d_compositor.h"
 #include "fp3d_item_placement.h"
@@ -13176,9 +13177,187 @@ std::unique_ptr<activity_actor> wash_activity_actor::deserialize( JsonValue &jsi
 
 // Native pulping can select a whole tile. Publish just the current corpse
 // like a guest's single-item job, without claiming the rest of the pile.
+static bool can_batch_corpse( const Character &who, const item_location &loc )
+{
+    return loc && loc.where() == item_location::type::map && loc->is_corpse() && loc->get_mtype() &&
+           !loc->has_var( "activity_var" ) && realtime_transfer_reachable( loc, who ) &&
+           !realtime::corpse_in_use( *loc, &who );
+}
+
+static int batch_methods( Character &who, const item &corpse )
+{
+    static_assert( static_cast<int>( butcher_type::NUM_TYPES ) == realtime::pulp_slot );
+    int options = who.has_morale_to_craft() ? realtime::butchery_options( who, corpse ) : 0;
+    // Consent must remain specific to a single corpse and method.
+    const int warnings = realtime::butchery_warnings( who, corpse );
+    for( int i = 0; i < realtime::pulp_slot; ++i ) {
+        if( ( warnings >> ( 2 * i ) ) & 3 ) {
+            options &= ~( 1 << i );
+        }
+    }
+    return options | ( corpse.can_revive() ? 1 << realtime::pulp_slot : 0 );
+}
+
+static bool can_batch_at( const avatar &who, const tripoint_abs_ms &focus )
+{
+    return !who.is_mounted() && !who.in_vehicle && !who.is_underwater() &&
+           !who.is_hauling() && who.get_grab_type() == object_type::NONE &&
+           who.posz() == focus.z() && square_dist( who.pos_abs(), focus ) <= 1;
+}
+
+realtime::corpse_batch realtime::nearby_corpses( avatar &who, const tripoint_abs_ms &focus,
+        bool pulp_only )
+{
+    corpse_batch result;
+    if( ( !pulp_only && !get_creature_tracker().continuous_projection() ) || !can_batch_at( who, focus ) ) {
+        return result;
+    }
+    map &here = get_map();
+    // Direct pulping needs no crafting inventory, tool checks or butchery previews.
+    if( !pulp_only ) {
+        who.invalidate_crafting_inventory();
+    }
+    const auto scan = [&]( const tripoint_bub_ms &pos, bool selected ) {
+        if( !here.inbounds( pos ) || pos.z() != who.posz() ) {
+            return;
+        }
+        for( item &corpse : here.i_at( pos ) ) {
+            if( !corpse.is_corpse() || ( pulp_only && !corpse.can_revive() ) ) {
+                continue;
+            }
+            item_location loc( map_cursor( pos ), &corpse );
+            if( !can_batch_corpse( who, loc ) ) {
+                continue;
+            }
+            const int methods = pulp_only ? 1 << pulp_slot : batch_methods( who, corpse );
+            result.offers.push_back( { loc, methods } );
+            ++result.nearby.back();
+            result.tile.back() += selected;
+            for( int i = 0; i <= pulp_slot; ++i ) {
+                if( methods & ( 1 << i ) ) {
+                    ++result.nearby[i];
+                    result.tile[i] += selected;
+                }
+            }
+        }
+    };
+    scan( here.get_bub( focus ), true );
+    for( const auto &pos : here.points_in_radius( who.pos_bub( here ), 1 ) ) {
+        if( here.get_abs( pos ) != focus ) {
+            scan( pos, false );
+        }
+    }
+    return result;
+}
+
+void realtime::batch_butchery_menu( uilist &menu, const corpse_counts &counts )
+{
+    int options = 0;
+    for( int i = 0; i < pulp_slot; ++i ) {
+        if( counts[i] ) {
+            options |= 1 << i;
+        }
+    }
+    // Keep horde cleanup visible without scrolling through the cutting methods.
+    if( counts[pulp_slot] > 0 ) {
+        menu.addentry( pulp_slot, true, 'p',
+                       fp3d_ui::text( "Pulp reviving corpses", "砸碎可复活的尸体" ) );
+    }
+    butchery_menu( menu, options, {} );
+    for( auto &entry : menu.entries ) {
+        entry.ctxt = string_format( fp3d_ui::text( "%d eligible", "可处理 %d 具" ), counts[entry.retval] );
+    }
+}
+
+static void bind_batch_corpse( player_activity &act, const item_location &loc )
+{
+    act.targets = { loc };
+    act.placement = loc.pos_abs();
+    act.str_values[1] = std::to_string( loc->realtime_item_id );
+}
+
+bool realtime::start_corpse_batch( avatar &who, const corpse_batch &batch,
+                                   const tripoint_abs_ms &focus, bool nearby, int method )
+{
+    if( method < 0 || method > pulp_slot || who.activity || who.is_dead_state() ||
+        !get_creature_tracker().continuous_projection() || !can_batch_at( who, focus ) ) {
+        return false;
+    }
+    if( method != pulp_slot ) {
+        who.invalidate_crafting_inventory();
+    }
+    std::vector<item_location> targets;
+    // Both native actors process their vectors from the back. Start on the clicked tile.
+    for( auto it = batch.offers.rbegin(); it != batch.offers.rend(); ++it ) {
+        auto loc = it->target;
+        if( !( it->methods & ( 1 << method ) ) || !loc || ( !nearby && loc.pos_abs() != focus ) ||
+            !can_batch_corpse( who, loc ) ||
+            ( method == pulp_slot ? !loc->can_revive() : !( batch_methods( who, *loc ) & ( 1 << method ) ) ) ) {
+            continue;
+        }
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( !fp3d_multiplayer::admission_server::identify_item( *loc ) ) {
+            return false;
+        }
+#endif
+        targets.push_back( loc );
+    }
+    if( targets.empty() ) {
+        return false;
+    }
+    player_activity job;
+    if( method == pulp_slot ) {
+        job = player_activity( pulp_activity_actor( targets ) );
+    } else {
+        std::vector<butchery_data> work;
+        for( auto &loc : targets ) {
+            work.emplace_back( loc, static_cast<butcher_type>( method ) );
+        }
+        butchery_activity_actor actor( std::move( work ) );
+        player_activity budget( actor );
+        if( !actor.prepare_realtime( budget, who, 0 ) ) {
+            return false;
+        }
+        job = player_activity( actor );
+        job.moves_total = budget.moves_total;
+        job.moves_left = budget.moves_left;
+    }
+    // Preserve the guest's single active target contract. Bind the remaining IDs
+    // to the actor's stack indices so a restored map cannot substitute a corpse.
+    job.str_values = { &who == &get_avatar() ? "realtime_corpse_batch" : "realtime_peer_corpse",
+                       "", "corpse_batch" };
+    for( const auto &loc : targets ) {
+        job.str_values.push_back( std::to_string( loc->realtime_item_id ) );
+    }
+    bind_batch_corpse( job, targets.back() );
+    who.assign_activity( job );
+    return who.activity.id() == job.id();
+}
+
+static bool valid_queued_corpse( const player_activity &act, Character &who, const item_location &loc,
+                                 size_t remaining, int method )
+{
+    return can_batch_corpse( who, loc ) &&
+           act.get_str_value( 2 + remaining ) == std::to_string( loc->realtime_item_id ) &&
+           ( method == realtime::pulp_slot ? loc->can_revive() :
+             ( batch_methods( who, *loc ) & ( 1 << method ) ) != 0 );
+}
+
 static void select_pulp_target( player_activity &act, Character &you,
                                 std::vector<item_location> &corpses )
 {
+    if( act.get_str_value( 2 ) == "corpse_batch" ) {
+        while( !corpses.empty() && !valid_queued_corpse( act, you, corpses.back(), corpses.size(),
+                realtime::pulp_slot ) ) {
+            corpses.pop_back();
+        }
+        if( corpses.empty() ) {
+            act.targets.clear();
+        } else if( act.targets.empty() || act.targets.front() != corpses.back() ) {
+            bind_batch_corpse( act, corpses.back() );
+        }
+        return;
+    }
     if( &you != &get_avatar() || !get_creature_tracker().continuous_projection() ) {
         return;
     }
@@ -13706,8 +13885,19 @@ void butchery_activity_actor::do_turn( player_activity &act, Character &you )
         destroy_the_carcass( work, you );
         bd.pop_back();
         // Queued targets are not reserved until their turn.
-        while( !bd.empty() && bd.back().corpse && realtime::corpse_in_use( *bd.back().corpse, &you ) ) {
-            bd.pop_back();
+        if( act.get_str_value( 2 ) == "corpse_batch" ) {
+            you.invalidate_crafting_inventory();
+            while( !bd.empty() && !valid_queued_corpse( act, you, bd.back().corpse, bd.size(),
+                    static_cast<int>( bd.back().b_type ) ) ) {
+                bd.pop_back();
+            }
+            if( !bd.empty() ) {
+                bind_batch_corpse( act, bd.back().corpse );
+            }
+        } else {
+            while( !bd.empty() && bd.back().corpse && realtime::corpse_in_use( *bd.back().corpse, &you ) ) {
+                bd.pop_back();
+            }
         }
         if( !bd.empty() ) {
             act.moves_total = 0;

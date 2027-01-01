@@ -51,9 +51,20 @@ float beam_visibility(float3 world) {
     return depth_visibility(beam_depth, beam_sampler, uv, ndc.z, bias, beam_index_and_texel.y);
 }
 
-// Continuous tent weights for the native single map. The outer tap fades
-// to zero before the nearest texel changes, keeping the same nine reads.
-float native_sun_visibility(float2 uv, float depth, float texel) {
+// Correct the comparison depth at each texel centre on the receiver plane.
+// The two orthographic sun rows point right/up; texture v points down.
+// The translation drops out, so moving the object through a texel does not
+// alternately classify adjacent samples of its own plane as blockers.
+float2 sun_depth_step(float4x4 light, float3 n, float facing, float texel) {
+    float3 right = light[0].xyz;
+    float3 up = light[1].xyz;
+    float scale = 2.0 * texel * length(light[2].xyz) / max(facing, 0.03);
+    return scale * float2(dot(n, right) / max(dot(right, right), 1e-10),
+                          -dot(n, up) / max(dot(up, up), 1e-10));
+}
+
+float native_sun_visibility(Texture2D<float> map, SamplerState map_sampler, float2 uv,
+                            float depth, float texel, float2 dz) {
     float2 phase = frac(uv / texel) - 0.5;
     float visibility = 0.0;
     float total = 0.0;
@@ -62,8 +73,9 @@ float native_sun_visibility(float2 uv, float depth, float texel) {
             float2 offset = float2(x, y);
             float2 weights = max(0.0, 1.5 - abs(offset - phase));
             float weight = weights.x * weights.y;
-            float blocker = sun_depth.SampleLevel(sun_sampler, uv + offset * texel, 0);
-            visibility += weight * step(depth, blocker);
+            float blocker = map.SampleLevel(map_sampler, uv + offset * texel, 0);
+            float receiver = depth + dot(dz, offset - phase);
+            visibility += weight * step(receiver, blocker);
             total += weight;
         }
     }
@@ -87,9 +99,8 @@ float sun_occlusion(float3 world, float3 normal) {
         near_weight = 0.0;
     float occlusion = 0.0;
     if (near_weight > 0.001 && edge > 2.0 * near_texel) {
-        float visibility = far_texel > 0.0 ?
-            depth_visibility(sun_depth, sun_sampler, uv, ndc.z, bias, near_texel) :
-            native_sun_visibility(uv, ndc.z - bias, near_texel);
+        float visibility = native_sun_visibility(sun_depth, sun_sampler, uv, ndc.z - bias,
+            near_texel, sun_depth_step(sun_clip_from_world, normal, facing, near_texel));
         occlusion = (1.0 - visibility) * near_weight;
     }
     if (far_texel > 0.0 && near_weight < 0.999) {
@@ -97,8 +108,9 @@ float sun_occlusion(float3 world, float3 normal) {
         float2 far_uv = far_ndc.xy * float2(0.5, -0.5) + 0.5;
         float far_edge = min(min(far_uv.x, far_uv.y), min(1.0 - far_uv.x, 1.0 - far_uv.y));
         if (far_edge > 2.0 * far_texel && far_ndc.z > 0.0 && far_ndc.z < 1.0) {
-            float far_occlusion = 1.0 - depth_visibility(
-                far_sun_depth, far_sun_sampler, far_uv, far_ndc.z, bias + 0.00035, far_texel);
+            float far_occlusion = 1.0 - native_sun_visibility(far_sun_depth, far_sun_sampler,
+                far_uv, far_ndc.z - bias - 0.00035, far_texel,
+                sun_depth_step(far_sun_clip_from_world, normal, facing, far_texel));
             occlusion += far_occlusion * (1.0 - near_weight) * smoothstep(0.015, 0.045, far_edge);
         }
     }

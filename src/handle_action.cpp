@@ -2783,39 +2783,49 @@ bool fp3d_interaction::vehicle_panel_target::stop_driving( avatar &you, map &her
     return stop_from_vehicle_status( you, here, *car, position( you, here ) );
 }
 
+static void run_local_vehicle_popup( cataimgui::window &popup, const std::function<bool()> &refresh )
+{
+    fp3d_input::world_gestures().cancel();
+    fp3d_compositor::set_vehicle_status_popup( true );
+    fp3d_compositor::set_input_context( "FP3D_WHEEL" );
+    auto &io = ImGui::GetIO();
+    const bool no_mouse = io.ConfigFlags & ImGuiConfigFlags_NoMouse;
+    io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+    on_out_of_scope restore( [&]() {
+        if( no_mouse ) { io.ConfigFlags |= ImGuiConfigFlags_NoMouse; }
+        fp3d_input::world_gestures().cancel();
+        fp3d_compositor::set_vehicle_status_popup( false );
+        fp3d_compositor::set_input_context( "DEFAULTMODE" );
+        if( g ) { g->invalidate_main_ui_adaptor(); }
+    } );
+    input_context ctxt( "FP3D_WHEEL", keyboard_mode::keycode );
+    ctxt.register_action( "QUIT" );
+    ctxt.register_action( "ANY_INPUT" );
+    while( popup.get_is_open() && fp3d_compositor::survival_menu_available() ) {
+        if( !refresh() ) {
+            return;
+        }
+        ui_manager::redraw();
+        if( !popup.get_is_open() ) { break; }
+        if( ctxt.handle_input( 16 ) == "QUIT" ) { break; }
+    }
+}
+
 class local_vehicle_status_window : public fp3d_vehicle_status_window
 {
     public:
         using fp3d_vehicle_status_window::fp3d_vehicle_status_window;
         fp3d_vehicle_popup_choice run( const std::function<bool( fp3d_hud::vehicle_view &,
-                                        bool & )> &refresh = {} ) {
-            fp3d_input::world_gestures().cancel();
-            fp3d_compositor::set_vehicle_status_popup( true );
-            fp3d_compositor::set_input_context( "FP3D_WHEEL" );
-            auto &io = ImGui::GetIO();
-            const bool no_mouse = io.ConfigFlags & ImGuiConfigFlags_NoMouse;
-            io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
-            on_out_of_scope restore( [&]() {
-                if( no_mouse ) { io.ConfigFlags |= ImGuiConfigFlags_NoMouse; }
-                fp3d_input::world_gestures().cancel();
-                fp3d_compositor::set_vehicle_status_popup( false );
-                fp3d_compositor::set_input_context( "DEFAULTMODE" );
-                if( g ) { g->invalidate_main_ui_adaptor(); }
-            } );
-            input_context ctxt( "FP3D_WHEEL", keyboard_mode::keycode );
-            ctxt.register_action( "QUIT" );
-            ctxt.register_action( "ANY_INPUT" );
-            while( get_is_open() && fp3d_compositor::survival_menu_available() ) {
-                if( refresh && !refresh( info, can_control ) ) {
-                    return fp3d_vehicle_popup_choice::close;
-                }
-                ui_manager::redraw();
-                if( !get_is_open() ) { break; }
-                if( ctxt.handle_input( 16 ) == "QUIT" ) { break; }
-            }
+                                       bool & )> &refresh = {} ) {
+            run_local_vehicle_popup( *this, [&] { return !refresh || refresh( info, can_control ); } );
             return result;
         }
 };
+
+bool fp3d_interaction::navigating( const avatar &you )
+{
+    return you.activity.id().str() == "ACT_AUTODRIVE" && you.activity.get_str_value( 0 ) == "realtime_drive";
+}
 
 bool fp3d_interaction::show_live_vehicle_menu( avatar &you, map &here,
         const tripoint_bub_ms &position, bool show_status, bool follow_seat )
@@ -2871,12 +2881,27 @@ bool fp3d_interaction::vehicle_panel_target::build_device_menu(
                          realtime::driven_vehicle( here, you ) == car &&
                          car->avail_part_with_feature( mount, "CONTROLS" ) == control;
     const bool powered = driving && car->engine_on && !car->skidding && !car->is_towed();
+    const bool on_route = navigating( you );
+    if( on_route && !driving ) {
+        return false;
+    }
     // The wheel paginates in insertion order. Keep altitude controls ahead of all equipment.
     if( powered && !car->rotors.empty() ) {
         request( fp3d_ui::text( "Take off / ascend", "起飞 / 上升" ), driving_action::ascend );
         if( car->is_flying_in_air() ) {
             request( fp3d_ui::text( "Descend / land", "下降 / 着陆" ), driving_action::descend );
         }
+    }
+    if( driving && !car->is_flying_in_air() ) {
+        if( on_route ) {
+            request( fp3d_ui::text( "Cancel autodrive", "取消自动驾驶" ), driving_action::stop_navigation );
+        } else {
+            request( fp3d_ui::text( "Autodrive", "自动驾驶" ), driving_action::navigate );
+        }
+        request( fp3d_ui::text( "Speed limit", "自动驾驶限速" ), driving_action::speed_limit );
+    }
+    if( on_route ) {
+        return !car->is_flying_in_air();
     }
     car->build_interact_menu( menu, &here, position( you, here ), false );
     if( driving ) {
@@ -2944,6 +2969,17 @@ fp3d_interaction::driving_action fp3d_interaction::vehicle_panel_target::show(
         int page = 0;
         while( rebuild() && menu.query_radial( page, rebuild ) ) {
         }
+    }
+    if( result == driving_action::speed_limit ) {
+        fp3d_autodrive_speed_window popup( realtime::autodrive_kmh( you ) );
+        run_local_vehicle_popup( popup, reachable );
+        if( popup.confirmed ) {
+            const vehicle *car = resolve( you, here );
+            if( car && !car->is_flying_in_air() ) {
+                realtime::set_autodrive_kmh( here, you, car->realtime_entity_id, popup.kmh );
+            }
+        }
+        return driving_action::none;
     }
     return result;
 }

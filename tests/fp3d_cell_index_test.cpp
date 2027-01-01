@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <sstream>
 
 #include "calendar.h"
 #include "cata_catch.h"
@@ -15,6 +16,9 @@
 #include "cata_tiles.h"
 #include "fp3d_gpu_occlusion.h"
 #include "fp3d_scene_changes.h"
+#include "fp3d_peer_scene.h"
+#include "fp3d_peer_view.h"
+#include "json.h"
 #include "fp3d_gpu_presentation.h"
 #include "fp3d_gpu_terrain_compute.h"
 #include "fp3d_gpu_world_qa.h"
@@ -354,6 +358,44 @@ TEST_CASE( "first_person_uses_selected_avatar_skin_and_held_geometry", "[.][vrm_
             REQUIRE( steady );
             CHECK( std::abs( steady->right[2] - aim->right[2] ) < .004f );
             CHECK( grip_height( *steady ) == Approx( grip_height( *aim ) ).margin( 1e-6 ) );
+        }
+    }
+    for( const auto *weapon : { "knife_combat", "katana", "zweihander", "q_staff", "halberd",
+                                "hammer_sledge", "chainsaw_on", "fire_ax", "knife_cleaver" } ) {
+        CAPTURE( weapon );
+        render( weapon, 0, false );
+        for( const bool two : { true, false } ) {
+            player.select_held_item( weapon, two );
+            REQUIRE( player.update( id, {}, {}, {}, {} ) );
+            for( const float strike : { 0.f, .5f, 1.f } ) {
+                const auto v = player.first_person_hands( 1.78f, strike, true, false, false, 100 );
+                REQUIRE( v );
+                REQUIRE( v->prop );
+                CHECK( v->paired_melee == two );
+                if( two ) {
+                    const float span = std::hypot( v->left[0] - v->right[0], v->left[1] - v->right[1],
+                                                   v->left[2] - v->right[2] );
+                    CHECK( span > .09f );
+                    CHECK( span < .40f );
+                    CHECK( v->left[0] == Approx( v->right[0] - span * std::sin( v->yaw ) *
+                                                 std::sin( v->pitch ) ).margin( 1e-5 ) );
+                    CHECK( v->left[1] == Approx( v->right[1] + span * std::cos( v->pitch ) ).margin( 1e-5 ) );
+                    CHECK( v->left[2] < v->right[2] );
+                } else {
+                    CHECK( v->left[0] < -.1f );
+                }
+            }
+        }
+    }
+    if( output && std::getenv( "CDDA_HANDS_TEST_MELEE" ) ) {
+        for( const auto *weapon : { "bat", "nailbat", "bwirebat", "morningstar", "mace", "rapier",
+                                    "knuckle_brass", "pitchfork", "spear_wood", "pike", "glaive",
+                                    "scythe", "warhammer", "battleaxe", "kukri", "longsword",
+                                    "knife_combat", "katana", "zweihander", "q_staff", "halberd",
+                                    "chainsaw_on", "fire_ax", "hammer_sledge", "tonfa", "bullwhip" } ) {
+            render( weapon, 0.f, false );
+            render( weapon, 1.f, false );
+            render( weapon, 0.f, true );
         }
     }
     if( output && std::getenv( "CDDA_HANDS_TEST_STRIDE" ) ) {
@@ -2044,6 +2086,15 @@ TEST_CASE( "fp3d_iris_reports_real_pack_compile_coverage", "[.][iris_pack_covera
         REQUIRE( compiled.diagnostics.empty() );
         REQUIRE( compiled.water_diagnostics.empty() );
         if( std::string_view( pick ) == "photon_v1.4.zip" ) {
+            // A changed pack can compile successfully but silently miss an
+            // adapter anchor. Verify both PCF loops and the blocker search.
+            const auto pack = selected_iris_pack().source;
+            REQUIRE( pack );
+            const auto &pcss = pack->text.files.at( "include/lighting/shadows/pcss.glsl" );
+            CHECK( pcss.find( "blocker_search(receiver_slope," ) != std::string::npos );
+            const std::string tap = "cata_plane_shadow(uv, shadow_screen_pos.z,";
+            REQUIRE( pcss.find( tap ) != std::string::npos );
+            CHECK( pcss.find( tap ) != pcss.rfind( tap ) );
             // Check the exact intentional fallbacks, so substitutions also fail.
             const std::vector<std::string> expected = {
                 "gbuffers_damagedblock", "gbuffers_lightning", "gbuffers_line", "gbuffers_skytextured",
@@ -5021,6 +5072,169 @@ static void with_undead_d3d12( const Capture &capture )
     capture( renderer.get() );
 }
 
+TEST_CASE( "fp3d_udp_cards_cross_at_the_soil", "[fp3d][furniture][nogame]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    fp3d_geometry::mesh cards;
+    emit_model( { shape::plant, .72f, .44f }, cards );
+    REQUIRE( cards.vertices.size() == 8 );
+    REQUIRE( cards.indices.size() == 12 );
+    for( size_t i = 0; i < 8; i++ ) {
+        const auto &p = cards.vertices[i].position;
+        CHECK( std::abs( p[0] ) == Approx( .22f ) );
+        CHECK( std::abs( p[2] ) == Approx( .22f ) );
+        CHECK( ( p[1] == .015f || p[1] == .015f + .72f ) );
+        CHECK( ( p[0] * p[2] > 0 ) != ( cards.vertices[( i + 4 ) % 8].position[0] *
+                                         cards.vertices[( i + 4 ) % 8].position[2] > 0 ) );
+    }
+}
+
+TEST_CASE( "fp3d_udp_model_gallery", "[.][udp_gallery]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    using namespace fp3d_multiplayer;
+    const char *output = std::getenv( "CATA_UNDEAD_KIT_CAPTURE" );
+    REQUIRE( output );
+    with_undead_d3d12( [&]( SDL_Renderer *renderer ) {
+        const auto row = [&]( const char *name, const std::array<const char *, 4> &ids, float height,
+                              bool catalog = false ) {
+            CAPTURE( name );
+            fp3d_snapshot::scene_snapshot scene;
+            scene.origin = tripoint_abs_ms( 64, 64, 0 );
+            scene.sky.daylight = 1.f;
+            const bool turn = std::string_view( name ) == "turns";
+            visible_map cells;
+            for( int y = -2; y <= 1; ++y ) {
+                for( int x = -3; x <= 3; ++x ) {
+                    auto &cell = scene.cells.emplace_back();
+                    cell.position = scene.origin + tripoint_rel_ms( x, y, 0 );
+                    cell.terrain = "t_pavement";
+                    auto &host = cells[{ x + 64, y + 64 }];
+                    host.first = cell.terrain;
+                    if( y || x < -2 || x > 1 || !ids[x + 2] ) { continue; }
+                    const std::string id = ids[x + 2];
+                    CAPTURE( id );
+                    if( id[0] == 'f' ) {
+                        cell.furniture = fp3d_furniture::describe( id );
+                        host.second = id;
+                        cell.furniture_turns = host.furniture_turns = turn ? x + 2 : 0;
+                    } else {
+                        host.first = cell.terrain = id;
+                        cell.kind = fp3d_snapshot::terrain_shape( id );
+                    }
+                    cell.vegetation_height = fp3d_snapshot::vegetation_height( id );
+                    if( cell.vegetation_height > 0.f || id == "f_lilypad" ) {
+                        cell.vegetation = id;
+                        // Mirror snapshot and peer terrain classification. A
+                        // tree's movement blocker has no second wall mesh.
+                        if( id[0] == 't' ) { cell.kind = fp3d_snapshot::terrain_kind::floor; }
+                    }
+                    REQUIRE( ( cell.furniture || !cell.vegetation.empty() || id[0] == 't' ) );
+                }
+            }
+            const bool detail = std::string_view( name ) == "pots";
+            const float zoom = detail ? .39f : catalog ? std::max( 1.f, height / 2.1f ) : 1.f;
+            if( catalog && height > 2.5f ) { scene.season = SUMMER; }
+            const fp3d_camera::pose camera{ -12.f, 26.f, { .55f * zoom - .51f, 2.46f * zoom,
+                    ( catalog ? height * .41f : height ) + 1.21f * zoom } };
+            const auto world = prepare( scene, camera, true, catalog ? 1024 : 1536, catalog ? 576 : 832, true );
+            REQUIRE( world );
+            CHECK( world->missing == 0 );
+            REQUIRE( SDL_RenderPresent( renderer ) );
+            const auto file = std::string( output ) + "/" + name + ".bmp";
+            REQUIRE( render_after_present( renderer, *world, file.c_str() ) );
+            if( !turn && !detail && std::string_view( name ) != "planters" &&
+                std::string_view( name ) != "plants" ) { return; }
+            peer_map server;
+            peer_view guest;
+            std::ostringstream packet;
+            JsonOut out( packet );
+            out.start_object();
+            out.member( "version", 1 );
+            out.member( "base", 0 );
+            out.member( "z", 0 );
+            server.write_cells( out, cells, true );
+            out.end_object();
+            REQUIRE( guest.apply_terrain( packet.str(), true ) );
+            peer_pose self;
+            self.id = 1;
+            self.layers = { "player_male" };
+            self.x = self.y = 64;
+            auto peer = capture_peer_scene( guest, { self }, true );
+            REQUIRE( peer.origin == scene.origin );
+            peer.sky = scene.sky;
+            peer.sprites.clear();
+            const auto remote = prepare( peer, camera, true, 1536, 832, true );
+            REQUIRE( remote );
+            REQUIRE( SDL_RenderPresent( renderer ) );
+            const auto other = std::string( output ) + "/" + name + "-guest.bmp";
+            REQUIRE( render_after_present( renderer, *remote, other.c_str() ) );
+        };
+        row( "planters", { "f_planter_seed", "f_planter_seedling", "f_planter_mature", "f_planter_harvest" }, .51f );
+        row( "plants", { "f_indoor_plant", "f_indoor_plant_y", "f_hedge_short", "t_shrub" }, .51f );
+        row( "pots", { nullptr, "f_indoor_plant", "f_indoor_plant_y", nullptr }, .39f );
+        row( "wild", { "t_grass_long", "t_grass_tall", "f_brambles", "f_hedge_tall" }, .68f );
+        row( "kitchen", { "f_fridge", "f_oven", "f_sink", "f_washer" }, .77f );
+        row( "workshop", { "f_gunsafe_c", "f_air_filter", "f_cardboard_box", "f_metal_crate_c" }, .78f );
+        row( "home", { "f_bookcase", "f_dresser", "f_chair", "f_sofa" }, .73f );
+        row( "street", { "t_gas_pump", "t_switchgear_s", "f_atm", "t_sai_box" }, .78f );
+        row( "clinic", { "f_dialysis", "f_ventilator", "f_anesthetic", "f_autoclave" }, .77f );
+        row( "turns", { "f_oven", "f_oven", "f_oven", "f_oven" }, .68f );
+        row( "stock", { "f_pallet_brick", "f_fireplace", "f_home_furnace", "f_bulletin" }, .78f );
+        row( "crops", { "f_plant_seedling", "f_plant_mature", "f_plant_harvest", "f_planter_unharvested_overgrown" }, .53f );
+        if( !std::getenv( "CATA_UDP_CATALOG" ) ) { return; }
+        // Use real loaded IDs including looks_like variants. Space tall trees
+        // apart so that their crowns do not hide the next model in the row.
+        std::map<int, std::vector<std::string>> groups;
+        for( int i = 0; i < static_cast<int>( furn_t::count() ); ++i ) {
+            const auto &id = furn_id( i ).id().str();
+            if( id.compare( 0, 5, "test_" ) == 0 || id == "f_mutcactus_test" ||
+                id == "f_fog" || id == "f_swamp_gas" ) { continue; }
+            const auto model = fp3d_furniture::describe( id );
+            if( model ) { groups[0].push_back( id ); }
+            else if( fp3d_snapshot::vegetation_height( id ) || id == "f_lilypad" ) {
+                groups[1].push_back( id );
+            }
+        }
+        for( int i = 0; i < static_cast<int>( ter_t::count() ); ++i ) {
+            const auto &id = ter_id( i ).id().str();
+            if( fp3d_furniture::world_prop( id ) ) { groups[2].push_back( id ); }
+            else if( fp3d_snapshot::vegetation_height( id ) ) { groups[3].push_back( id ); }
+        }
+        std::ofstream catalog_file( std::string( output ) + "/catalog.tsv" );
+        REQUIRE( catalog_file.is_open() );
+        int index = 0;
+        for( auto &[group, ids] : groups ) {
+            std::sort( ids.begin(), ids.end() );
+            for( size_t start = 0; start < ids.size(); ) {
+                const auto name = "row-" + std::to_string( ++index );
+                std::array<const char *, 4> selection{};
+                float height = 1.1f;
+                catalog_file << name;
+                for( int j = 0; j < 4 && start < ids.size(); ++j ) {
+                    const auto &id = ids[start];
+                    const float plant = fp3d_snapshot::vegetation_height( id );
+                    if( plant > 2.5f && j != 0 ) { break; }
+                    height = std::max( height, plant );
+                    if( group == 0 || group == 2 ) {
+                        const auto shape_id = group == 0 ? fp3d_furniture::describe( id )->shape :
+                                              fp3d_furniture::world_prop( id )->shape;
+                        for( const auto &piece : fp3d_models::object_parts( shape_id, id ) ) {
+                            height = std::max( height, piece.top );
+                        }
+                    }
+                    selection[plant > 2.5f ? 1 : j] = id.c_str();
+                    catalog_file << '\t' << id;
+                    ++start;
+                    if( plant > 2.5f ) { break; }
+                }
+                catalog_file << '\n';
+                row( name.c_str(), selection, height, true );
+            }
+        }
+    } );
+}
+
 TEST_CASE( "fp3d_undead_stone_capture", "[.][undead_stone_capture]" )
 {
     using namespace fp3d_gpu_world_qa;
@@ -5389,6 +5603,18 @@ TEST_CASE( "fp3d_creature_shadow_receiver_tracks_the_billboard_plane",
         } );
         REQUIRE( draw != world->batches.end() );
         REQUIRE( draw->index_count == 6 );
+        // Draw a vehicle, an ordinary billboard and then scenery in the
+        // same frame. Only moving receivers bypass the world-grid offset.
+        using namespace fp3d_gpu_world_qa;
+        fp3d_iris::uniform_values frame;
+        const auto check_receiver = [&]( iris_caster caster, bool vehicle, int actor, int panel ) {
+            set_model_receiver( frame, caster, vehicle, true, true );
+            CHECK( std::get<std::vector<std::int32_t>>( frame.at( "cata_iris_avatar" ) ).front() == actor );
+            CHECK( std::get<std::vector<std::int32_t>>( frame.at( "cata_iris_vehicle" ) ).front() == panel );
+        };
+        check_receiver( iris_caster::entity, true, 0, 1 );
+        check_receiver( draw->shadow_caster, false, 1, 0 );
+        check_receiver( iris_caster::block, false, 0, 0 );
         const auto vertex = [&]( unsigned i ) -> const auto & {
             return world->geometry.vertices.at( world->geometry.indices.at( draw->first_index + i ) );
         };

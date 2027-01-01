@@ -101,6 +101,7 @@
 #include "projectile.h"
 #include "ranged.h"
 #include "realtime_vehicle.h"
+#include "realtime_vehicle_impact.h"
 #include "relic.h"
 #include "ret_val.h"
 #include "rng.h"
@@ -1129,6 +1130,8 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
     point_rel_ms epicenter1;
     point_rel_ms epicenter2;
 
+    const float m1 = to_kilogram( veh.total_mass( *this ) );
+    const float m2 = vertical ? 0.0f : to_kilogram( veh2.total_mass( *this ) );
     float dmg;
     // Vertical collisions will be simpler for a while (1D)
     if( !vertical ) {
@@ -1136,8 +1139,6 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
         //  and 38mph is 3800 'velocity'
         rl_vec2d velo_veh1 = veh.velo_vec();
         rl_vec2d velo_veh2 = veh2.velo_vec();
-        const float m1 = to_kilogram( veh.total_mass( *this ) );
-        const float m2 = to_kilogram( veh2.total_mass( *this ) );
         //Energy of vehicle1 and vehicle2 before collision
         float E = 0.5 * m1 * velo_veh1.magnitude() * velo_veh1.magnitude() +
                   0.5 * m2 * velo_veh2.magnitude() * velo_veh2.magnitude();
@@ -1213,7 +1214,6 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
         float d_E = E - E_a;  //Lost energy at collision -> deformation energy
         dmg = std::abs( d_E / 1000 / 2000 );  //adjust to balance damage
     } else {
-        const float m1 = to_kilogram( veh.total_mass( *this ) );
         // Collision is perfectly inelastic for simplicity
         // Assume veh2 is standing still
         dmg = std::abs( veh.vertical_velocity / 100.0f ) * m1 / 10;
@@ -1236,11 +1236,12 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
         return 0.0f;
     }
 
-    // A continuous sweep reports only the first contacting pair, even on
-    // a wide chassis. Keep the native momentum exchange and soften the hit.
-    const float part_scale = same_contact_level ? 2.0f / 3.0f : 1.0f;
-    const float dmg1_part = dmg_veh1 * part_scale / coll_parts_cnt;
-    const float dmg2_part = dmg_veh2 * part_scale / coll_parts_cnt;
+    float dmg1_part = dmg_veh1 / coll_parts_cnt;
+    float dmg2_part = dmg_veh2 / coll_parts_cnt;
+    if( same_contact_level ) {
+        dmg1_part = realtime::impact_damage( dmg1_part, m1, m2 );
+        dmg2_part = realtime::impact_damage( dmg2_part, m2, m1 );
+    }
 
     //damage colliding parts (only veh1 and veh2 parts)
     for( const veh_collision &veh_veh_coll : collisions ) {
@@ -1270,8 +1271,9 @@ float map::vehicle_vehicle_collision( vehicle &veh, vehicle &veh2,
     epicenter2.y() /= coll_parts_cnt;
 
     if( dmg2_part > 100 ) {
-        // Shake vehicle because of collision
-        veh2.damage_all( *this, dmg2_part / 2, dmg2_part, damage_bash, epicenter2 );
+        const int shock = same_contact_level ? realtime::impact_shock( dmg2_part ) :
+                          static_cast<int>( dmg2_part );
+        veh2.damage_all( *this, shock / 2, shock, damage_bash, epicenter2 );
     }
 
     if( dmg_veh1 > 800 ) {

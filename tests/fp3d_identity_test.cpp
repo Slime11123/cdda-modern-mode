@@ -2,6 +2,7 @@
 
 #include "cata_catch.h"
 #include "computer.h"
+#include "fp3d_interaction.h"
 #include "fp3d_inventory.h"
 #include "cata_scope_helpers.h"
 #include "city.h"
@@ -28,6 +29,7 @@
 #include "realtime_sight.h"
 #include "realtime_workbench.h"
 #include "realtime_corpse_work.h"
+#include "uilist.h"
 #include "level_cache.h"
 #include "fp3d_peer_vehicles.h"
 #include "fp3d_net_channel.h"
@@ -8151,6 +8153,9 @@ TEST_CASE( "guest_corpse_consent_is_personal_and_specific_to_the_offer", "[mp_jo
     CHECK_FALSE( found->butcher_info[4 + 2 * slot].empty() );
     REQUIRE( ( ( found->butcher_warnings >> ( 2 * slot ) ) & 3 ) == 1 );
     CHECK( ( ( found->butcher_warnings >> ( 2 * static_cast<int>( butcher_type::DISMEMBER ) ) ) & 3 ) == 0 );
+    const auto batch = nearby_corpses( guest, source.pos_abs() );
+    CHECK( batch.tile[slot] == 0 );
+    CHECK_FALSE( start_corpse_batch( guest, batch, source.pos_abs(), true, slot ) );
     const morale_type morale( "morale_butcher" );
     const int before = guest.has_morale( morale );
     const int host_before = host.has_morale( morale );
@@ -8536,6 +8541,239 @@ TEST_CASE( "active_corpse_work_protects_the_exact_item_even_from_an_older_menu",
     CHECK_FALSE( source );
     CHECK( area.i_at( tile ).empty() );
     CHECK_FALSE( sim.work_for( helper ).helping );
+}
+
+TEST_CASE( "realtime_corpse_batch_keeps_scope_and_switches_targets", "[mp_corpse][mp_corpse_batch][pulp_nearby]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    const int role = GENERATE( 0, 1, 2 ); // solo, hosting, guest
+    const bool nearby = GENERATE( false, true );
+    const int choice = GENERATE( 0, 1, 2 );
+    const bool pulp = choice == 0;
+    const bool full = choice == 2;
+    const int slot = pulp ? pulp_slot : static_cast<int>( full ? butcher_type::FULL :
+                     butcher_type::DISMEMBER );
+    REQUIRE( slot >= 0 );
+    REQUIRE( slot <= pulp_slot );
+    CAPTURE( role, nearby, slot );
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const tripoint_bub_ms center( 65, 65, 0 );
+    host.setpos( here, role == 2 ? center + point( -5, 0 ) : center );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 82005 ) );
+    guest.setpos( here, role == 2 ? center : center + point( -5, 0 ) );
+    guest.recalc_sight_limits();
+    avatar &worker = role == 2 ? guest : host;
+    if( !pulp ) {
+        worker.set_wielded_item( item( itype_id( "knife_huge" ) ) );
+    }
+    const auto tile = center + point::east;
+    const auto focus = here.get_abs( tile );
+    const auto spawn = [&]( const tripoint_bub_ms &pos, int id ) {
+        auto loc = here.add_item_or_charges_ret_loc( pos,
+                   item::make_corpse( mtype_id( full ? "mon_rabbit" : "mon_zombie" ), calendar::turn ) );
+        REQUIRE( loc );
+        loc->realtime_item_id = id;
+        if( pulp ) {
+            loc->set_damage( loc->max_damage() - 1 );
+        }
+        return loc;
+    };
+    auto first = spawn( tile, 82501 );
+    auto removed = spawn( tile, 82502 );
+    auto last = spawn( tile, 82503 );
+    auto diagonal = spawn( center + point::north_west, 82504 );
+    auto distant = spawn( tile + point::east, 82505 );
+    auto occupied = spawn( center, 82506 );
+    occupied->set_var( "activity_var", "in use" );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( role ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    const auto batch = nearby_corpses( worker, focus );
+    REQUIRE( batch.tile[slot] == 3 );
+    REQUIRE( batch.nearby[slot] == 4 );
+    CHECK_FALSE( start_corpse_batch( worker, batch, focus, nearby, -1 ) );
+    CHECK_FALSE( start_corpse_batch( worker, batch, focus, nearby, pulp_slot + 1 ) );
+    uilist menu;
+    batch_butchery_menu( menu, batch.nearby );
+    CHECK( std::any_of( menu.entries.begin(), menu.entries.end(), [&]( const uilist_entry &entry ) {
+        return entry.retval == slot && entry.enabled && !entry.ctxt.empty();
+    } ) );
+    bool direct = false;
+    if( pulp && nearby ) {
+        SECTION( "from the butchery panel" ) {}
+        SECTION( "directly from the context menu" ) {
+            direct = true;
+        }
+    }
+    if( direct && role == 2 ) {
+        peer_map offer;
+        offer.version = 1;
+        auto &cell = offer.cells[{ focus.x(), focus.y() }];
+        cell.first = here.ter( tile ).id().str();
+        auto stack = here.i_at( tile );
+        REQUIRE( cell.capture_items( stack ) );
+        REQUIRE( cell.shows_corpse() );
+        const auto request = string_format(
+                                 R"({"sequence":7,"version":1,"token":0,"x":%d,"y":%d,"pulp_nearby":true})",
+                                 focus.x(), focus.y() );
+        REQUIRE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        CHECK_FALSE( sim.take_guest_pickup( remote ) );
+        CHECK_FALSE( host.activity );
+    } else if( direct ) {
+        const auto choices = fp3d_interaction::context_2d_entries( tile, worker, here );
+        const auto action = std::find_if( choices.begin(), choices.end(), []( const auto &entry ) {
+            return entry.command && std::string_view( entry.command ) == "FP3D_PULP_NEARBY";
+        } );
+        REQUIRE( action != choices.end() );
+        REQUIRE( action->enabled );
+        CHECK( action - choices.begin() < 8 );
+        REQUIRE( fp3d_interaction::execute_context_command( action->command, tile, worker, here, true ) );
+    } else if( role == 2 ) {
+        inventory_session server;
+        inventory_snapshot panel;
+        REQUIRE( panel.read( server.handle( guest, here, browse_request( focus ) ) ) );
+        REQUIRE( panel.tile_corpses == batch.tile );
+        REQUIRE( panel.nearby_corpses == batch.nearby );
+        const auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &entry ) {
+            return entry.id == 82501;
+        } );
+        REQUIRE( row != panel.details.end() );
+        panel.request( row - panel.details.begin(), nearby ? "corpse_nearby" : "corpse_tile", slot );
+        server.next_request = {};
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, panel.pending ) ) );
+        CHECK( reply.activity_started );
+    } else {
+        REQUIRE( start_corpse_batch( worker, batch, focus, nearby, slot ) );
+    }
+    REQUIRE( worker.activity );
+    REQUIRE( worker.activity.targets.size() == 1 );
+    CHECK( worker.activity.targets.front() == first );
+    removed.remove_item();
+    auto replacement = spawn( tile, 82507 );
+    for( int i = 0; i < 200 && worker.activity; ++i ) {
+        if( !pulp && worker.activity.moves_total > 0 ) {
+            worker.activity.moves_left = 1;
+        }
+        sim.step( 50ms, {} );
+        if( worker.activity && !worker.activity.targets.empty() ) {
+            const auto &target = worker.activity.targets.front();
+            REQUIRE( target );
+            CHECK( target.pos_abs() == worker.activity.placement );
+            CHECK( worker.activity.get_str_value( 1 ) == std::to_string( target->realtime_item_id ) );
+        }
+    }
+    REQUIRE_FALSE( worker.activity );
+    const auto processed = [pulp]( const item_location &loc ) {
+        return pulp ? loc && !loc->can_revive() : !loc;
+    };
+    CHECK( processed( first ) );
+    CHECK( processed( last ) );
+    CHECK( processed( diagonal ) == nearby );
+    CHECK_FALSE( processed( distant ) );
+    CHECK_FALSE( processed( occupied ) );
+    CHECK_FALSE( processed( replacement ) );
+    CHECK_FALSE( host.activity );
+    CHECK_FALSE( guest.activity );
+}
+
+TEST_CASE( "realtime_torch_ejects_intact_welding_tank", "[mp_cell][mp_torch]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    const int role = GENERATE( 0, 1, 2 );
+    const std::string type = GENERATE( "tinyweldtank", "smallweldtank", "weldtank" );
+    CAPTURE( role, type );
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 82006 ) );
+    guest.setpos( here, host.pos_bub( here ) + point::east );
+    guest.recalc_sight_limits();
+    avatar &who = role == 2 ? guest : host;
+    REQUIRE( who.wear_item( item( itype_id( "backpack" ) ), false ) );
+    item torch( itype_id( "oxy_torch" ) );
+    item tank{ itype_id( type ) };
+    tank.ammo_set( itype_id( "oxyacetylene" ), 37 );
+    REQUIRE( torch.put_in( tank, pocket_type::MAGAZINE_WELL ).success() );
+    who.set_wielded_item( torch );
+    auto device = who.get_wielded_item();
+    REQUIRE( device );
+    device->realtime_item_id = 82511;
+    REQUIRE( device->ammo_remaining() == 37 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( role ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    REQUIRE( fp3d_inventory::removable_cell( device, who, here ) );
+    if( role == 2 ) {
+        inventory_session server;
+        inventory_snapshot panel;
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+        const auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &entry ) {
+            return entry.id == 82511;
+        } );
+        REQUIRE( row != panel.details.end() );
+        REQUIRE( row->removable_cell );
+        panel.request( row - panel.details.begin(), "eject_cell" );
+        server.next_request = {};
+        REQUIRE_FALSE( server.handle( guest, here, panel.pending ).empty() );
+        CHECK_FALSE( host.get_wielded_item() );
+    } else {
+        REQUIRE( fp3d_inventory::remove_cell( device, who, here ) );
+    }
+    REQUIRE_FALSE( device->magazine_current() );
+    CHECK_FALSE( fp3d_inventory::removable_cell( device, who, here ) );
+    int found = 0;
+    for( const auto &loc : who.all_items_loc() ) {
+        if( loc && loc->typeId() == itype_id( type ) ) {
+            ++found;
+            CHECK( loc->ammo_remaining() == 37 );
+        }
+    }
+    for( const auto &obj : here.i_at( who.pos_bub( here ) ) ) {
+        if( obj.typeId() == itype_id( type ) ) {
+            ++found;
+            CHECK( obj.ammo_remaining() == 37 );
+        }
+    }
+    CHECK( found == 1 );
 }
 
 TEST_CASE( "guest_corpse_work_commits_only_on_the_selected_corpse", "[mp_job][mp_corpse][mp_assist]" )
@@ -18430,7 +18668,7 @@ TEST_CASE( "guest_vault_uses_live_furniture_or_terrain_and_preserves_host", "[mp
 }
 
 TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_actions",
-           "[mp_approach][mp_walk_corpse][mp_corpse]" )
+           "[mp_approach][mp_walk_corpse][mp_corpse][pulp_nearby]" )
 {
     using namespace realtime;
     using namespace fp3d_multiplayer;
@@ -18491,6 +18729,51 @@ TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_acti
     capture();
     REQUIRE( cell.shows_corpse() );
     REQUIRE( cell.item == ( covered ? "rock" : "corpse_mon_zombie" ) );
+    const auto advance = [&]( int ticks, bool cancel ) {
+        player_command cmd;
+        for( int i = 0; i < ticks; ++i ) {
+            ++cmd.sequence;
+            cmd.combat.cancel_pressed = cancel && i == 2;
+            sim.step( 50ms, { { a, cmd } } );
+        }
+    };
+    enum class interaction { picker, direct, remembered, replaced };
+    const auto mode = GENERATE( interaction::picker, interaction::direct, interaction::remembered,
+                                interaction::replaced );
+    CAPTURE( distance, covered, static_cast<int>( mode ) );
+    if( mode != interaction::picker ) {
+        const auto direct = string_format(
+                                R"({"sequence":7,"version":1,"token":0,"x":%d,"y":%d,"pulp_nearby":true})",
+                                target.x(), target.y() );
+        original->realtime_item_id = 82551;
+        original->set_damage( original->max_damage() - 1 );
+        if( mode == interaction::remembered ) {
+            cell.remembered = true;
+            CHECK_FALSE( offer.interact( guest, direct, nullptr, nullptr, &sim ) );
+            return;
+        }
+        REQUIRE( offer.interact( guest, direct, nullptr, nullptr, &sim ) );
+        CHECK_FALSE( offer.interact( guest, direct, nullptr, nullptr, &sim ) );
+        if( mode == interaction::replaced ) {
+            original.remove_item();
+            auto replacement = spawn();
+            REQUIRE( replacement );
+            replacement->set_damage( replacement->max_damage() - 1 );
+            advance( 100, false );
+            CHECK( replacement->can_revive() );
+            CHECK_FALSE( guest.activity );
+            CHECK_FALSE( sim.take_guest_pickup( a ) );
+            return;
+        }
+        advance( 150, false );
+        CHECK( square_dist( guest.pos_abs(), target ) <= 1 );
+        CHECK_FALSE( original->can_revive() );
+        CHECK_FALSE( sim.take_guest_pickup( a ) );
+        CHECK_FALSE( host.activity );
+        CHECK_FALSE( second.activity );
+        CHECK_FALSE( third.activity );
+        return;
+    }
     bool multiple = false;
     SECTION( "only the selected corpse gets a popup and no job starts before a choice" ) {}
     SECTION( "two corpses need an explicit choice" ) {
@@ -18512,14 +18795,6 @@ TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_acti
         CHECK_FALSE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
         return;
     }
-    const auto advance = [&]( int ticks, bool cancel ) {
-        player_command cmd;
-        for( int i = 0; i < ticks; ++i ) {
-            ++cmd.sequence;
-            cmd.combat.cancel_pressed = cancel && i == 2;
-            sim.step( 50ms, { { a, cmd } } );
-        }
-    };
     REQUIRE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
     CHECK_FALSE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
     SECTION( "the corpse is removed even though a covering item can remain" ) {
@@ -18592,10 +18867,11 @@ TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_acti
     if( multiple ) {
         CHECK_FALSE( ui.inventory->corpse_menu_item );
         CHECK_FALSE( ui.inventory->feedback.empty() );
-        return;
+        REQUIRE( ui.inventory->tile_corpses[pulp_slot] == 2 );
+    } else {
+        REQUIRE( original->realtime_item_id );
+        CHECK( ui.inventory->corpse_menu_item == original->realtime_item_id );
     }
-    REQUIRE( original->realtime_item_id );
-    CHECK( ui.inventory->corpse_menu_item == original->realtime_item_id );
     peer_view plain;
     plain.pending_pickup = plain.action_sequence = 7;
     plain.receive_inventory( message );
@@ -18607,7 +18883,11 @@ TEST_CASE( "guest_corpse_menu_rechecks_the_ground_stack_before_opening_item_acti
     } );
     REQUIRE( found != rows.end() );
     REQUIRE( found->actions & inventory_snapshot::detail::pulp );
-    ui.inventory->request( found - rows.begin(), "pulp" );
+    if( multiple ) {
+        ui.inventory->request( found - rows.begin(), "corpse_tile", pulp_slot );
+    } else {
+        ui.inventory->request( found - rows.begin(), "pulp" );
+    }
     bag.next_request = {};
     REQUIRE_FALSE( bag.handle( guest, area, ui.inventory->pending ).empty() );
     CHECK( guest.activity.id() == activity_id( "ACT_PULP" ) );
@@ -27985,6 +28265,50 @@ TEST_CASE( "guest_map_drive_requires_personal_survey_and_the_current_driver", "[
     REQUIRE( request( 5, id ) );
     REQUIRE( guest.activity.id().str() == "ACT_AUTODRIVE" );
     CHECK_FALSE( request( 5, id ) );
+    SECTION( "only the current driver can change a live route's speed" ) {
+        const auto adjust = [&]( int seq, std::uint64_t chassis, int kmh ) {
+            std::ostringstream payload;
+            JsonOut out( payload );
+            out.start_object();
+            out.member( "sequence", seq );
+            out.member( "drive", chassis );
+            out.member( "autodrive_kmh", kmh );
+            out.end_object();
+            return terrain.interact( guest, payload.str(), nullptr, nullptr, &sim );
+        };
+        const int local = autodrive_kmh( host );
+        CHECK( autodrive_kmh( guest ) == 40 );
+        CHECK_FALSE( adjust( 6, id + 1, 70 ) );
+        CHECK_FALSE( adjust( 7, id, 0 ) );
+        CHECK_FALSE( adjust( 8, id, 105 ) );
+        guest.controlling_vehicle = false;
+        CHECK_FALSE( adjust( 9, id, 30 ) );
+        guest.controlling_vehicle = true;
+        CHECK( autodrive_kmh( guest ) == 40 );
+        REQUIRE( adjust( 10, id, 10 ) );
+        CHECK_FALSE( adjust( 9, id, 90 ) );
+        REQUIRE( guest.activity.id().str() == "ACT_AUTODRIVE" );
+        area.build_map_cache( 0, true );
+        area.update_visibility_cache( 0 );
+        player_command input;
+        const auto keep_driving = [&] {
+            ++input.sequence;
+            sim.step( 50ms, { { remote, input } } );
+        };
+        for( int tick = 0; tick < 45; ++tick ) {
+            keep_driving();
+            CHECK( ground_vehicle_pose( *car ).speed * 0.01609344 <= 10.001 );
+        }
+        REQUIRE( ground_vehicle_pose( *car ).speed > 0 );
+        REQUIRE( adjust( 11, id, 100 ) );
+        for( int tick = 0; tick < 20; ++tick ) {
+            keep_driving();
+        }
+        CHECK( ground_vehicle_pose( *car ).speed * 0.01609344 > 10.0 );
+        CHECK( autodrive_kmh( host ) == local );
+        REQUIRE( terrain.interact( guest, R"({"sequence":12,"stop_travel":true})", nullptr, nullptr, &sim ) );
+        CHECK( autodrive_kmh( guest ) == 100 );
+    }
     SECTION( "cancel even during the input cooldown" ) {
         REQUIRE( terrain.interact( guest, R"({"sequence":6,"stop_travel":true})", nullptr, nullptr, &sim ) );
     }
@@ -27998,6 +28322,119 @@ TEST_CASE( "guest_map_drive_requires_personal_survey_and_the_current_driver", "[
     CHECK( guest.omt_path.empty() );
     CHECK( host.pos_abs() == home );
     CHECK_FALSE( host.activity );
+}
+
+TEST_CASE( "realtime_electric_vehicle_impact_does_not_disable_an_armored_front",
+           "[mp_car][realtime_vehicle][mp_collision]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    using namespace fp3d_multiplayer;
+    const int driver = GENERATE( 0, 1, 2 ); // solo, hosting, visiting
+    const bool scooter = GENERATE( false, true );
+    CAPTURE( driver, scooter );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    map &here = get_map();
+    avatar &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 83415 ) );
+    avatar &pilot = driver == 2 ? guest : host;
+    const tripoint_bub_ms start( 60, 60, 0 );
+    visible_map cells;
+    for( const auto &tile : here.points_in_radius( start, 15 ) ) {
+        here.ter_set( tile, ter_id( "t_pavement" ) );
+        const auto pos = here.get_abs( tile );
+        cells[{ pos.x(), pos.y() }].first = "t_pavement";
+    }
+    host.setpos( here, start + point( 0, -4 ) );
+    guest.setpos( here, start + point( 0, 5 ) );
+    pilot.setpos( here, start );
+    pilot.set_skill_level( skill_id( "driving" ), 8 );
+    // Keep the unbelted scooter driver aboard during this chassis test.
+    pilot.set_str_bonus( 40 );
+    vehicle *moving = here.add_vehicle( vproto_id( scooter ? "scooter_electric" : "electric_car" ),
+                                      start, 0_degrees, 100, 0, false );
+    vehicle *truck = here.add_vehicle( vproto_id( "humvee" ), start + point( 8, 1 ),
+                                     180_degrees, 100, 0, false );
+    const on_out_of_scope clear( [] { clear_vehicles(); } );
+    REQUIRE( moving );
+    REQUIRE( truck );
+    here.build_map_cache( 0, true );
+    const player_id local{ 1 };
+    const player_id remote{ 2 };
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( driver ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( pilot.in_vehicle ) {
+            here.unboard_passenger( pilot, pilot.pos_bub( here ) );
+        }
+        if( driver ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    sim.step( 50ms, {} );
+    here.board_vehicle( start, &pilot );
+    moving->is_locked = false;
+    moving->engine_on = true;
+    pilot.controlling_vehicle = true;
+    REQUIRE( moving->get_driver( here ) == &pilot );
+    const auto id = truck->realtime_entity_id;
+    REQUIRE( id );
+    const auto before = capture_vehicles( { truck }, cells, 0, {} );
+    REQUIRE( before.count( id ) );
+    moving->velocity = 3000; // 30 mph, about 48 km/h
+    moving->realtime_pose = ground_vehicle_pose( *moving );
+    moving->realtime_pose->speed = moving->velocity;
+    for( int tick = 1; tick <= 20 && moving->velocity; ++tick ) {
+        player_command cmd;
+        cmd.sequence = tick;
+        sim.step( 50ms, { { driver == 2 ? remote : local, cmd } } );
+    }
+    // The small kick from a scooter can stop within the same coasting tick.
+    REQUIRE( moving->velocity == 0 );
+    REQUIRE( truck->realtime_pose );
+    if( !scooter ) {
+        CHECK( truck->velocity < 0 );
+    }
+    const auto after = capture_vehicles( { truck }, cells, 0, before );
+    REQUIRE( after.count( id ) );
+    visible_vehicles received = before;
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    write_vehicles( out, before, after, false );
+    out.end_object();
+    REQUIRE( read_vehicles( json_loader::from_string( buffer.str() ).get_object(), 0, cells, received ) );
+    REQUIRE( received.count( id ) );
+    int checked = 0;
+    int lost = 0;
+    for( const auto &part : received.at( id )->parts ) {
+        const auto &live = truck->part( part.index );
+        CHECK( part.broken == live.is_broken() );
+        CHECK( std::abs( part.health - live.health_percent() ) < 0.001 );
+        lost += live.info().durability - live.hp();
+        if( part.id == "battery_car" || part.id == "headlight_reinforced" || part.id == "wheel_armor" ) {
+            ++checked;
+            CAPTURE( part.id, part.mount_x, part.mount_y, part.health );
+            CHECK( part.health > 0.75f );
+        }
+    }
+    CHECK( checked == 8 );
+    CAPTURE( lost );
+    if( scooter ) {
+        CHECK( lost == 0 );
+    } else {
+        CHECK( lost > 0 );
+    }
 }
 
 TEST_CASE( "three_drivers_control_their_own_car_motorcycle_and_armored_truck",

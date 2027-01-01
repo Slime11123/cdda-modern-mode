@@ -18,6 +18,7 @@
 #include "realtime_item_work.h"
 #include "realtime_sight.h"
 #include "realtime_aircraft_sight.h"
+#include "realtime_cabin_sight.h"
 #include "realtime_spell_cast.h"
 #include "realtime_spell_choice.h"
 #include "scoped_crafter.h"
@@ -519,6 +520,7 @@ static constexpr size_t max_writing_bytes = 8192;
 
 void peer_tile::capture_surface( map &here, const tripoint_bub_ms &tile, const avatar &viewer )
 {
+    furniture_turns = second.empty() ? 0 : here.furniture_turns( tile );
     stair_directions = ( here.has_flag( ter_furn_flag::TFLAG_GOES_UP, tile ) ? 1 : 0 ) |
                        ( here.has_flag( ter_furn_flag::TFLAG_GOES_DOWN, tile ) ? 2 : 0 );
     climb_back = tile == viewer.pos_bub( here ) && !viewer.is_blind() && !viewer.in_vehicle &&
@@ -609,6 +611,7 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
     std::vector<std::tuple<int, int, std::uint64_t>> carts;
     std::vector<std::array<int, 3>> ground_actions;
     std::vector<std::array<int, 3>> stairs;
+    std::vector<std::array<int, 3>> furniture_turns;
     std::optional<std::array<int, 2>> climb_back;
     // Both maps have the same column-major order. Merge their keys instead
     // of doing two tree searches per cell on every published frame. Removed
@@ -640,6 +643,9 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
         }
         if( layers.stair_directions && !layers.remembered ) {
             stairs.push_back( { pos.first, pos.second, layers.stair_directions } );
+        }
+        if( layers.furniture_turns && !layers.remembered && !layers.second.empty() ) {
+            furniture_turns.push_back( { pos.first, pos.second, static_cast<int>( layers.furniture_turns ) } );
         }
         if( layers.cart && !layers.remembered ) {
             carts.emplace_back( pos.first, pos.second, layers.cart );
@@ -735,6 +741,9 @@ void peer_map::write_cells( JsonOut &out, visible_map &next, bool full ) const
     }
     if( !stairs.empty() ) {
         out.member( "stairs", stairs );
+    }
+    if( !furniture_turns.empty() ) {
+        out.member( "furniture_turns", furniture_turns );
     }
     if( !carts.empty() ) {
         out.member( "carts" );
@@ -1265,6 +1274,7 @@ class peer_sight_lens : public map
 
 void write_storeys( JsonOut &out, const peer_storeys &storeys )
 {
+    std::vector<std::array<int, 4>> turns;
     // A replacement set ensures closed sight lines cannot leave stale live floors.
     out.member( "storeys" );
     out.start_array();
@@ -1278,8 +1288,14 @@ void write_storeys( JsonOut &out, const peer_storeys &storeys )
         out.write( tile.remembered );
         out.write( tile.covered );
         out.end_array();
+        if( tile.furniture_turns && !tile.remembered && !tile.furniture.empty() ) {
+            turns.push_back( { pos.x(), pos.y(), pos.z(), static_cast<int>( tile.furniture_turns ) } );
+        }
     }
     out.end_array();
+    if( !turns.empty() ) {
+        out.member( "storey_turns", turns );
+    }
 }
 
 bool read_storeys( const JsonArray &rows, int level, peer_storeys &storeys )
@@ -1359,7 +1375,8 @@ peer_storeys peer_map::capture_storeys( const avatar &viewer, const map &here ) 
                                                    sight->furn( target ).id().str() : "";
                             const bool roof = level < OVERMAP_HEIGHT &&
                                               sight->get_cache_ref( level + 1 ).floor_cache[target.x()][target.y()];
-                            result.emplace( pos, peer_storey_tile{ terrain, furniture, false, roof } );
+                            result.emplace( pos, peer_storey_tile{ terrain, furniture, false, roof,
+                                            furniture.empty() ? 0u : sight->furniture_turns( target ) } );
                         } else if( const auto known = explored.find( { pos.x(), pos.y(), level } );
                                    known != explored.end() ) {
                             // Only this survivor's own previously explored terrain.
@@ -2297,6 +2314,18 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
     try {
         const auto obj = json_loader::from_string( payload ).get_object();
         const auto seq = obj.get_member( "sequence" ).get_uint64();
+        // Adjusting an existing route must work during ACT_AUTODRIVE and must not
+        // consume the cooldown for the next map destination.
+        if( obj.has_member( "autodrive_kmh" ) ) {
+            if( !authority || seq <= last_action || obj.size() != 3 || !obj.has_member( "drive" ) ) {
+                obj.allow_omitted_members();
+                return false;
+            }
+            const auto chassis = obj.get_member( "drive" ).get_uint64();
+            const int kmh = obj.get_int( "autodrive_kmh" );
+            last_action = seq;
+            return realtime::set_autodrive_kmh( get_map(), viewer, chassis, kmh );
+        }
         if( obj.has_member( "work_speed" ) ) {
             if( !authority || seq <= last_action || obj.size() != 2 ) {
                 obj.allow_omitted_members();
@@ -2340,7 +2369,8 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             viewer.cancel_activity();
             return true;
         }
-        if( obj.has_member( "approach_atm" ) && ( obj.size() != 6 || !obj.has_member( "token" ) ||
+        if( ( obj.has_member( "approach_atm" ) || obj.has_member( "pulp_nearby" ) ) &&
+            ( obj.size() != 6 || !obj.has_member( "token" ) ||
                 !obj.has_member( "version" ) || !obj.has_member( "x" ) || !obj.has_member( "y" ) ) ) {
             obj.allow_omitted_members();
             return false;
@@ -3118,9 +3148,11 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             }
             return start( viewer, here, tile );
         }
-        if( obj.has_member( "approach_pickup" ) ) {
-            const bool corpse_menu = obj.get_bool( "corpse_menu", false );
-            if( !obj.get_bool( "approach_pickup" ) || !authority || token || cell.remembered ||
+        if( obj.has_member( "approach_pickup" ) || obj.has_member( "pulp_nearby" ) ) {
+            const bool pulp = obj.get_bool( "pulp_nearby", false );
+            const bool corpse_menu = pulp || obj.get_bool( "corpse_menu", false );
+            if( ( !pulp && !obj.get_bool( "approach_pickup", false ) ) ||
+                !authority || token || cell.remembered ||
                 ( corpse_menu ? !cell.shows_corpse() : square_dist( target, viewer.pos_abs() ) <= 1 ) ||
                 !guest_sees_tile( viewer, target ) ||
                 here.ter( tile ).id().str() != cell.first ||
@@ -3149,6 +3181,10 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             }
             if( cell.item.empty() || !cell.visible_top || cell.chassis || !cell.vehicle.empty() ) {
                 return false;
+            }
+            if( pulp ) {
+                return authority->guest_approach_tile( viewer, here, target, fp3d_interaction::pulp_nearby,
+                                                       0, cell.visible_top, {}, true );
             }
             return authority->guest_approach_tile( viewer, here, target, {}, seq, cell.visible_top,
                                                    {}, corpse_menu );
@@ -3412,6 +3448,18 @@ bool peer_map::apply( const std::string &payload, bool full )
         if( has_storeys && !read_storeys( obj.get_array( "storeys" ), level, vertical ) ) {
             return false;
         }
+        if( obj.has_member( "storey_turns" ) ) {
+            const auto turns = obj.get_array( "storey_turns" );
+            if( !has_storeys || turns.size() > vertical.size() ) { return false; }
+            for( const JsonArray row : turns ) {
+                if( row.size() != 4 ) { return false; }
+                const auto it = vertical.find( tripoint_abs_ms( row.get_int( 0 ), row.get_int( 1 ), row.get_int( 2 ) ) );
+                const int turn = row.get_int( 3 );
+                if( it == vertical.end() || it->second.remembered || it->second.furniture.empty() ||
+                    it->second.furniture_turns || turn < 1 || turn > 3 ) { return false; }
+                it->second.furniture_turns = turn;
+            }
+        }
         bool terrain_changed = full || has_storeys || rows.size() != 0;
         const bool has_sightings = obj.has_member( "sightings" );
         auto observed = !full && has_sightings ? sightings : fp3d_map::sightings{};
@@ -3668,6 +3716,20 @@ bool peer_map::apply( const std::string &payload, bool full )
                     return false;
                 }
                 flag = true;
+            }
+        }
+        if( obj.has_member( "furniture_turns" ) ) {
+            const auto turns = obj.get_array( "furniture_turns" );
+            if( turns.size() > rows.size() ) { return false; }
+            for( const JsonArray row : turns ) {
+                if( row.size() != 3 ) { return false; }
+                const auto it = next.find( { row.get_int( 0 ), row.get_int( 1 ) } );
+                const int turn = row.get_int( 2 );
+                if( it == next.end() || it->second.changed_at != revision || it->second.remembered ||
+                    it->second.second.empty() || it->second.furniture_turns || turn < 1 || turn > 3 ) {
+                    return false;
+                }
+                it->second.furniture_turns = turn;
             }
         }
         if( obj.has_member( "stairs" ) ) {
@@ -4574,6 +4636,10 @@ creature_frame creature_frame::capture( const avatar &viewer, std::uint64_t tick
         }
     }
     frame.last_impact = impact_serial;
+    std::optional<realtime::cabin_sight> cabin;
+    if( viewer.in_vehicle && get_creature_tracker().continuous_projection() ) {
+        cabin.emplace( here, viewer );
+    }
     size_t bytes = 0;
     for( const Creature &who : g->all_creatures() ) {
         const auto id = who.realtime_entity_id();
@@ -6342,6 +6408,10 @@ bool peer_view::apply_poses( const std::string &payload )
                 }
             }
             data.held_item_icon = { wire.get_string( "held" ), wire.get_string( "variant" ) };
+            data.held_two_handed.reset();
+            if( !data.held_item_icon.id.empty() && wire.has_member( "held_two_handed" ) ) {
+                data.held_two_handed = wire.get_bool( "held_two_handed" );
+            }
             const bool wand_empty = wire.get_bool( "wand_empty", false );
             std::vector<std::string> spell_sources;
             if( wire.has_array( "spell_sources" ) ) {
@@ -8008,6 +8078,8 @@ class peer_butchery final : public cataimgui::window
         std::shared_ptr<inventory_snapshot> items;
         int confirm = -1;
         int hovered = -1;
+        enum class scope { single, tile, nearby };
+        scope selection = scope::single;
         size_t selected = 0;
         std::vector<uilist_entry> methods;
 
@@ -8035,26 +8107,51 @@ class peer_butchery final : public cataimgui::window
                 is_open = false;
                 return;
             }
-            ImGui::SetNextItemWidth( -1 );
-            if( ImGui::BeginCombo( "##corpse", bag.view.entries[selected].name.c_str() ) ) {
-                for( size_t i = 0; i < bag.details.size(); ++i ) {
-                    if( is_corpse( i ) ) {
-                        ImGui::PushID( static_cast<int>( i ) );
-                        if( ImGui::Selectable( bag.view.entries[i].name.c_str(), selected == i ) ) {
-                            selected = i;
-                            confirm = hovered = -1;
-                            methods.clear();
-                        }
-                        ImGui::PopID();
-                    }
+            const auto scope_button = [&]( scope next, const std::string &caption ) {
+                if( ImGui::RadioButton( caption.c_str(), selection == next ) ) {
+                    selection = next;
+                    confirm = hovered = -1;
+                    methods.clear();
                 }
-                ImGui::EndCombo();
+            };
+            scope_button( scope::single, text( "Single", "单具" ) );
+            ImGui::SameLine();
+            scope_button( scope::tile, string_format( text( "All on this tile (%d)", "本格全部（%d 具）" ),
+                          bag.tile_corpses.back() ) );
+            ImGui::SameLine();
+            scope_button( scope::nearby, string_format( text( "All in pickup range (%d)", "附近全部（%d 具）" ),
+                          bag.nearby_corpses.back() ) );
+            const bool batch = selection != scope::single;
+            if( batch ) {
+                ImGui::TextWrapped( "%s", text( "Only eligible corpses. Choose individually for consent.",
+                                                "仅处理符合条件的尸体，需要确认的请单独选择。" ) );
+            } else {
+                ImGui::SetNextItemWidth( -1 );
+                if( ImGui::BeginCombo( "##corpse", bag.view.entries[selected].name.c_str() ) ) {
+                    for( size_t i = 0; i < bag.details.size(); ++i ) {
+                        if( is_corpse( i ) ) {
+                            ImGui::PushID( static_cast<int>( i ) );
+                            if( ImGui::Selectable( bag.view.entries[i].name.c_str(), selected == i ) ) {
+                                selected = i;
+                                confirm = hovered = -1;
+                                methods.clear();
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
             }
             const auto &row = bag.details[selected];
             if( methods.empty() ) {
                 uilist list;
-                realtime::butchery_menu( list, ( row.actions & detail::butcher_mask ) / detail::butcher,
-                                         row.butcher_info );
+                if( batch ) {
+                    realtime::batch_butchery_menu( list, selection == scope::tile ?
+                                                   bag.tile_corpses : bag.nearby_corpses );
+                } else {
+                    realtime::butchery_menu( list, ( row.actions & detail::butcher_mask ) / detail::butcher,
+                                             row.butcher_info );
+                }
                 methods = std::move( list.entries );
                 const auto first = std::find_if( methods.begin(), methods.end(), []( const uilist_entry &e ) {
                     return e.enabled;
@@ -8073,8 +8170,10 @@ class peer_butchery final : public cataimgui::window
                 ImGui::BeginDisabled( !entry.enabled );
                 if( ImGui::Selectable( caption.c_str(), hovered == static_cast<int>( i ),
                                        0, ImVec2( 0, ImGui::GetTextLineHeight() * 2 + 12 ) ) ) {
-                    confirm = warning ? slot : -1;
-                    if( !warning ) {
+                    confirm = !batch && warning ? slot : -1;
+                    if( batch ) {
+                        bag.request( selected, selection == scope::tile ? "corpse_tile" : "corpse_nearby", slot );
+                    } else if( !warning ) {
                         bag.request( selected, "butcher", slot );
                     }
                 }
@@ -8084,7 +8183,7 @@ class peer_butchery final : public cataimgui::window
                 }
                 ImGui::PopID();
             }
-            if( ( row.actions & detail::pulp ) &&
+            if( !batch && ( row.actions & detail::pulp ) &&
                 ImGui::Button( text( "Pulp corpse", "砸碎尸体" ), ImVec2( -1, 0 ) ) ) {
                 confirm = -1;
                 bag.request( selected, "pulp" );
@@ -8092,7 +8191,7 @@ class peer_butchery final : public cataimgui::window
             ImGui::EndChild();
             ImGui::SameLine();
             ImGui::BeginChild( "##details", ImVec2( 0, height ) );
-            if( !( row.actions & detail::butcher_mask ) ) {
+            if( !batch && !( row.actions & detail::butcher_mask ) ) {
                 ImGui::TextWrapped( "%s", bag.view.entries[selected].corpse_busy ?
                                     text( "Already in use.", "已有玩家在处理这具尸体。" ) :
                                     text( "Check tools, reach and corpse condition.", "请检查工具、距离和尸体状态。" ) );
@@ -8389,7 +8488,7 @@ void peer_view::receive_inventory( const std::string &payload )
             }
         }
         if( corpse_menu ) {
-            // Do not transfer a pending confirmation to a refreshed stack.
+            // Only a single unambiguous target may be preselected.
             size_t count = 0;
             for( size_t i = 0; i < next->details.size(); ++i ) {
                 const auto &row = next->details[i];
@@ -8400,8 +8499,8 @@ void peer_view::receive_inventory( const std::string &payload )
             }
             if( count != 1 ) {
                 next->corpse_menu_item = 0;
-                next->feedback = count ? fp3d_ui::text( "Choose a method under the intended corpse.",
-                                                       "请在对应尸体下选择处理方式。" ) :
+                next->feedback = count ? fp3d_ui::text( "Choose a corpse or select a group.",
+                                 "可选择单具尸体，也可以批量处理本格或附近的尸体。" ) :
                                  fp3d_ui::text( "No accessible corpse here.", "这里没有可接触的尸体。" );
             }
         }
@@ -8444,6 +8543,17 @@ std::vector<fp3d_quick_menu::entry> vehicle_dashboard::device_choices( bool whee
     if( down ) {
         add_device( *down );
     }
+    if( controls && autodrive_kmh ) {
+        choices.push_back( { navigating ? fp3d_ui::text( "Cancel autodrive", "取消自动驾驶" ) :
+                             fp3d_ui::text( "Autodrive", "自动驾驶" ),
+                             navigating ? "" : fp3d_ui::text( "Choose a destination on the map", "在地图上选择目的地" ),
+                             ACTION_NULL, navigating ? "FP3D_STOP_AUTODRIVE" : "FP3D_AUTODRIVE" } );
+        choices.push_back( { fp3d_ui::text( "Speed limit", "自动驾驶限速" ), "",
+                             ACTION_NULL, "FP3D_AUTODRIVE_SPEED" } );
+        if( navigating ) {
+            return choices;
+        }
+    }
     if( wheel ) {
         choices.push_back( { fp3d_ui::text( "Vehicle controls", "车辆控制" ), "",
                              ACTION_CONTROL_VEHICLE, "FP3D_STATUS" } );
@@ -8465,7 +8575,7 @@ std::vector<fp3d_quick_menu::entry> vehicle_dashboard::device_choices( bool whee
 static void open_dashboard_menu( peer_view &view, point anchor, bool show_status, bool wheel = false )
 {
     view.device_menu = view.dashboard;
-    if( show_status && view.hud.driving ) {
+    if( show_status && view.hud.driving && !view.dashboard.navigating ) {
         view.menu = std::make_shared<fp3d_vehicle_status_window>( *view.hud.driving, !view.work );
         return;
     }
@@ -9208,6 +9318,16 @@ bool peer_view::open_spell_list( bool recast )
 
 void peer_view::service_menu( const std::string &connection )
 {
+    const auto send_speed = [&]( std::uint64_t chassis, int kmh ) {
+        std::ostringstream request;
+        JsonOut out( request );
+        out.start_object();
+        out.member( "sequence", ++action_sequence );
+        out.member( "drive", chassis );
+        out.member( "autodrive_kmh", kmh );
+        out.end_object();
+        send_message( connection, fp3d_net::kind::interact, request.str() );
+    };
     if( pending_peek ) {
         const auto *peek = dynamic_cast<fp3d_curtain::panel *>( menu.get() );
         const bool acknowledged = terrain.published_peek == pending_peek;
@@ -9555,11 +9675,32 @@ void peer_view::service_menu( const std::string &connection )
             device_menu.reset();
             return;
         }
+        if( auto *speed = dynamic_cast<fp3d_autodrive_speed_window *>( menu.get() ) ) {
+            if( speed->get_is_open() ) {
+                return;
+            }
+            if( speed->confirmed && dashboard.autodrive_kmh && !death_tick ) {
+                send_speed( dashboard.vehicle_id, speed->kmh );
+            }
+            menu.reset();
+            device_menu.reset();
+            return;
+        }
         auto choice = fp3d_quick_menu::context_choice( *menu );
         if( !choice ) {
             choice = fp3d_quick_menu::take_dropdown_choice( *menu );
         }
-        if( choice && choice->enabled && choice->action == ACTION_CONTROL_VEHICLE ) {
+        const std::string_view command = choice && choice->enabled && choice->command ? choice->command : "";
+        if( command == "FP3D_AUTODRIVE_SPEED" ) {
+            menu = std::make_shared<fp3d_autodrive_speed_window>( dashboard.autodrive_kmh );
+            chat::block_input_while_open( menu );
+            return;
+        } else if( command == "FP3D_AUTODRIVE" ) {
+            request_inventory( connection, 4 );
+        } else if( command == "FP3D_STOP_AUTODRIVE" ) {
+            send_message( connection, fp3d_net::kind::interact,
+                          R"({"stop_travel":true,"sequence":)" + std::to_string( ++action_sequence ) + "}" );
+        } else if( choice && choice->enabled && choice->action == ACTION_CONTROL_VEHICLE ) {
             if( choice->command && std::string_view( choice->command ) == "FP3D_STATUS" ) {
                 open_dashboard_menu( *this, point::zero, true );
                 return;
@@ -9686,6 +9827,10 @@ void peer_view::service_menu( const std::string &connection )
         return;
     }
     if( inventory ) {
+        if( inventory->pending_speed_vehicle ) {
+            send_speed( inventory->pending_speed_vehicle, inventory->autodrive_kmh );
+            inventory->pending_speed_vehicle = 0;
+        }
         if( !inventory->tree_pending.empty() ) {
             send_message( connection, fp3d_net::kind::inventory, inventory->tree_pending );
             inventory->tree_pending.clear();
@@ -9822,10 +9967,11 @@ void peer_view::service_menu( const std::string &connection )
         if( !work && !aboard && !players.empty() && !cell.chassis &&
             ( near || !( players.front().flags & peer_pose::hauling ) ) ) {
             if( cell.shows_corpse() && !( players.front().flags & peer_pose::hauling ) ) {
+                choices.push_back( fp3d_interaction::pulp_nearby_entry() );
                 choices.push_back( { near ? fp3d_ui::text( "Butcher / pulp corpse", "屠宰 / 砸碎尸体" ) :
                                      fp3d_ui::text( "Walk over and butcher", "走近屠宰 / 砸碎尸体" ),
-                                     fp3d_ui::text( "Choose butchery or pulping when in reach.",
-                                                    "走近后选择屠宰或砸碎尸体。" ),
+                                     fp3d_ui::text( "Process one corpse, this tile or all in pickup range.",
+                                                    "走近后处理单具、本格或拾取范围内的全部尸体。" ),
                                      ACTION_BUTCHER, nullptr } );
             }
             if( !near && !cell.cargo && !cell.item.empty() && cell.vehicle.empty() ) {
@@ -10738,7 +10884,9 @@ void peer_view::service_menu( const std::string &connection )
         out.start_object();
         out.member( "sequence", ++action_sequence );
         out.member( "version", at.revision );
-        if( choice->action == ACTION_PICKUP || choice->action == ACTION_BUTCHER ) {
+        if( choice->command && std::string_view( choice->command ) == "FP3D_PULP_NEARBY" ) {
+            out.member( "pulp_nearby", true );
+        } else if( choice->action == ACTION_PICKUP || choice->action == ACTION_BUTCHER ) {
             pending_pickup = action_sequence;
             out.member( "approach_pickup", true );
             if( choice->action == ACTION_BUTCHER ) {
@@ -10960,6 +11108,7 @@ void peer_view::suspend_local_input( const std::string &connection )
     map_pan = {};
     inventory_start_page = 0;
     pickup_request = 0;
+    movement_keys = {};
     quick_grab = false;
     quick_spell.reset();
     pending_pickup = 0;
@@ -11174,11 +11323,11 @@ void peer_view::draw( const std::string &connection )
         !ImGui::GetIO().WantTextInput ) {
         auto action = ImGui::IsMouseClicked( ImGuiMouseButton_Left ) ?
                       hud_action( mouse.x, mouse.y ) : std::nullopt;
-        if( dashboard.vehicle_id ) {
-            if( key_pressed( "FP3D_ACTIONS" ) || ( classic && standard_pressed( ACTION_ACTIONMENU ) ) ) {
-                action = fp3d_hud::command::vehicle_devices;
-                dashboard_press.reset();
-            }
+        const bool quick_devices = dashboard.vehicle_id && ( key_pressed( "FP3D_ACTIONS" ) ||
+                                   ( classic && standard_pressed( ACTION_ACTIONMENU ) ) );
+        if( quick_devices ) {
+            action = fp3d_hud::command::vehicle_devices;
+            dashboard_press.reset();
         }
         if( action == fp3d_hud::command::work_speed && work && work->speed_offer &&
             work->speed_offer == fp3d_hud::displayed_work_offer ) {
@@ -11210,7 +11359,7 @@ void peer_view::draw( const std::string &connection )
         } else if( dashboard.vehicle_id && action == fp3d_hud::command::vehicle_devices ) {
             dashboard_press.reset();
             const auto at = ImGui::IsMousePosValid() ? mouse : vp->GetCenter();
-            open_dashboard_menu( *this, point( at.x, at.y ), false );
+            open_dashboard_menu( *this, point( at.x, at.y ), false, quick_devices );
         }
     }
     const auto select_tile = [&]( int x, int y, const peer_tile &cell, int mouse_x, int mouse_y,
@@ -12636,9 +12785,15 @@ void peer_view::draw( const std::string &connection )
             toggle( stance::prone );
         }
         const double camera = three_d ? std::remainder( fp3d_compositor::heading(), 360.f ) : 0.;
-        const auto motion = keyboard_ready ? fp3d_input::sample_realtime_movement( controls,
-                            camera, preferred_stance == static_cast<int>( stance::run ) ) :
-                            realtime::movement_intent{};
+        // Include the round trip between G and the host's pickup list. Sample
+        // during the panel too, so held navigation keys cannot leak on close.
+        const bool capturing = classic && ( pickup_request || inventory || menu );
+        auto motion = keyboard_ready || capturing ?
+                      movement_keys.sample( controls, camera, preferred_stance == static_cast<int>( stance::run ),
+                                            capturing ) : realtime::movement_intent{};
+        if( !keyboard_ready ) {
+            motion = {};
+        }
         const int dx = motion.x;
         const int dy = motion.y;
         if( dx || dy ) {

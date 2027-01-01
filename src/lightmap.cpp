@@ -31,6 +31,7 @@
 #include "map.h"
 #include "realtime_regions.h"
 #include "realtime_aircraft_sight.h"
+#include "realtime_cabin_sight.h"
 #include "realtime_vehicle.h"
 #include "map_iterator.h"
 #include "mapdata.h"
@@ -817,6 +818,80 @@ static double player_vision_distance( const avatar &you, const tripoint_bub_ms &
     const double dx = target.x() - origin.x() + 0.5 - offset[0];
     const double dy = target.y() - origin.y() + 0.5 - offset[1];
     return std::sqrt( dx * dx + dy * dy );
+}
+
+realtime::cabin_sight::cabin_sight( const map &here, const avatar &observer ) :
+    area( &here ), viewer( &observer )
+{
+    const vehicle *car = passenger_vehicle( here, observer );
+    if( !car || !car->realtime_pose ) {
+        return;
+    }
+    const auto pose = ground_vehicle_pose( *car );
+    const auto &offset = observer.realtime_tile_position();
+    const double dx = observer.pos_abs().x() + offset[0] - pose.x;
+    const double dy = observer.pos_abs().y() + offset[1] - pose.y;
+    const double angle = units::to_radians( units::from_degrees( pose.heading ) );
+    c = std::cos( angle );
+    s = std::sin( angle );
+    eye_x = car->pivot_anchor[0].x() + .5 + dx * c + dy * s;
+    eye_y = car->pivot_anchor[0].y() + .5 + dy * c - dx * s;
+    const auto &cache = here.get_cache_ref( observer.posz() );
+    const auto origin = observer.pos_bub( here );
+    const bool low = observer.is_crouching() || observer.is_prone() ||
+                     ( observer.is_running() && observer.has_effect( effect_quadruped_full ) );
+    for( const vpart_reference &vp : car->get_all_parts_with_fakes() ) {
+        if( !vp.has_feature( VPFLAG_OPAQUE ) || vp.part().is_broken() ) {
+            continue;
+        }
+        const int door = car->part_with_feature( vp.part_index(), VPFLAG_OPENABLE, true );
+        if( door >= 0 && car->part( door ).open ) {
+            continue;
+        }
+        const auto p = vp.pos_bub( here );
+        if( p.z() != origin.z() ) {
+            continue;
+        }
+        // Fake parts fill gaps in the *rounded* footprint. The actual hull
+        // has no such gaps and must not acquire a new pillar on every step.
+        if( !vp.part().is_fake ) {
+            opaque.insert( vp.part().mount.raw() );
+        }
+        if( !here.inbounds( p ) || !cache.transparent_cache_wo_fields[p.x()][p.y()] ||
+            here.has_flag_ter( ter_furn_flag::TFLAG_TRANSLUCENT, p ) ||
+            ( low && square_dist( origin, p ) == 1 && here.coverage( p ) >= 30 ) ) {
+            continue;
+        }
+        const auto owner = here.veh_at( p );
+        if( !owner || &owner->vehicle() != car ) {
+            continue;
+        }
+        // Recover only the terrain/field contribution underneath our own
+        // opaque projection. Smoke, walls and other vehicles still block.
+        const float value = LIGHT_TRANSPARENCY_OPEN_AIR *
+                            ( here.is_outside( p ) ? get_weather().weather_id->sight_penalty : 1.f );
+        underlying.emplace( p.xy().raw(), field_transparency( value, here.field_at( p ) ) );
+    }
+    if( !opaque.empty() || !underlying.empty() ) {
+        current = this;
+    }
+}
+
+bool realtime::cabin_sight::clear( double dx, double dy ) const
+{
+    return planar_visibility::clear_between( eye_x, eye_y, eye_x + dx * c + dy * s,
+    eye_y + dy * c - dx * s, [&]( int x, int y ) {
+        return opaque.count( point( x, y ) ) == 0;
+    } );
+}
+
+float realtime::cabin_sight::transmission( int x, int y, float native ) const
+{
+    if( native > LIGHT_TRANSPARENCY_SOLID ) {
+        return native;
+    }
+    const auto found = underlying.find( point( x, y ) );
+    return found == underlying.end() ? native : found->second;
 }
 
 std::unique_ptr<realtime::aircraft_sight> realtime::aircraft_sight::project(

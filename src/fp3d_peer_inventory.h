@@ -3,6 +3,8 @@
 #include "fp3d_spell_mode.h"
 
 #include <chrono>
+#include "realtime_corpse_work.h"
+
 #include <array>
 #include "color.h"
 #include <map>
@@ -22,6 +24,7 @@
 #include "realtime_gunmod.h"
 #include "fp3d_gun_stats.h"
 #include "realtime_craft_output.h"
+#include "realtime_vehicle.h"
 #include "fp3d_hud.h"
 #include "fp3d_journal.h"
 
@@ -325,6 +328,7 @@ struct inventory_session {
     std::uint64_t journal_revision = 0;
     std::string last_journal;
     std::optional<tripoint_abs_ms> focus;
+    realtime::corpse_batch corpses;
     std::string workbench;
     size_t pickup_page = 0;
     std::optional<tripoint_abs_ms> menu_origin;
@@ -561,6 +565,8 @@ struct inventory_snapshot {
     // Bind a map click to the vehicle shown when the panel opened.
     bool aboard = false;
     std::uint64_t driver_vehicle = 0;
+    int autodrive_kmh = realtime::autodrive_default_kmh;
+    std::uint64_t pending_speed_vehicle = 0;
     std::optional<tripoint_abs_omt> destination;
     std::optional<tripoint_abs_omt> map_center;
     std::optional<tripoint_abs_omt> map_selection;
@@ -594,6 +600,8 @@ struct inventory_snapshot {
     // Local one-shot popup, bound to the item identity, not the current row number.
     std::uint64_t reopen_actions = 0;
     std::uint64_t corpse_menu_item = 0;
+    realtime::corpse_counts tile_corpses{};
+    realtime::corpse_counts nearby_corpses{};
     std::string keg_contents;
     bool keg_drinkable = false;
     std::string terminal_name;

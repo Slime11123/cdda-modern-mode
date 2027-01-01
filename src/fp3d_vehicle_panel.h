@@ -15,7 +15,12 @@ class veh_menu;
 
 namespace fp3d_interaction
 {
-enum class driving_action { none, take_control, cruise_up, cruise_down, cancel_cruise, ascend, descend };
+enum class driving_action {
+    none, take_control, cruise_up, cruise_down, cancel_cruise, ascend, descend,
+    navigate, stop_navigation, speed_limit
+};
+
+bool navigating( const avatar &you );
 
 // HUD menus follow the occupied driver station. A panel reached from
 // outside remains tied to the original map position.

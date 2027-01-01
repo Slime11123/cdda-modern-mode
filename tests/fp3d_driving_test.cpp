@@ -7,6 +7,7 @@
 #include "fp3d_quick_menu.h"
 #include "fp3d_ui_language.h"
 #include "veh_utils.h"
+#include "fp3d_peer_scene.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_map.h"
@@ -28,6 +29,7 @@
 #include "realtime_vehicle.h"
 #include "realtime_saved_seat.h"
 #include "realtime_aircraft_sight.h"
+#include "realtime_cabin_sight.h"
 #include "level_cache.h"
 #include "realtime_regions.h"
 #include "current_map.h"
@@ -46,6 +48,8 @@
 #include "json.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "monster.h"
+#include "fp3d_snapshot.h"
 #include "player_helpers.h"
 #include "rng.h"
 #include "veh_type.h"
@@ -1552,6 +1556,166 @@ TEST_CASE( "realtime_hulls_move_continuously_and_back_away_from_bridges", "[real
     CHECK( boat->realtime_pose->x < start.x + 1.0 );
 }
 
+TEST_CASE( "realtime_driver_keeps_a_stable_view_of_creatures", "[vehicle_sprite]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 );
+    const std::string type = GENERATE( "car", "rv", "armored_car" );
+    CAPTURE( role, type );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81276 ) );
+    avatar &rider = role == 2 ? guest : host;
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    vehicle *car = here.add_vehicle( vproto_id( type ), tile, 30_degrees, 100, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope remove( [&] { here.destroy_vehicle( car ); } );
+    car->is_locked = false;
+    car->engine_on = true;
+    for( const vpart_reference &vp : car->get_avail_parts( "OPENABLE" ) ) {
+        if( vp.part().open ) {
+            car->close( here, vp.part_index() );
+        }
+    }
+    here.rebuild_vehicle_level_caches();
+    const auto controls = car->get_avail_parts( "CONTROLS" );
+    REQUIRE( controls.begin() != controls.end() );
+    const auto station = ( *controls.begin() ).pos_bub( here );
+    host.setpos( here, tile + point( -6, 6 ) );
+    guest.setpos( here, tile + point( -6, 7 ) );
+    rider.setpos( here, station );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_2d_vehicle_controls( true );
+    if( role ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    const on_out_of_scope leave( [&] {
+        if( rider.in_vehicle ) {
+            here.unboard_passenger( rider, rider.pos_bub( here ) );
+        }
+        if( role ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    here.board_vehicle( station, &rider );
+    REQUIRE( rider.in_vehicle );
+    rider.controlling_vehicle = true;
+    car->velocity = 4500;
+    car->realtime_pose = ground_vehicle_pose( *car );
+    car->realtime_pose->speed = car->velocity;
+    auto &mon = spawn_test_monster( "mon_zombie", tile + point( 12, 0 ), false );
+    mon.set_realtime_entity_id( 7319 );
+    rider.recalc_sight_limits();
+    const auto has_sprite = []( const fp3d_snapshot::scene_snapshot &scene ) {
+        return std::any_of( scene.sprites.begin(), scene.sprites.end(), []( const auto &img ) {
+            return img.creature_entity_id == 7319;
+        } );
+    };
+    fp3d_multiplayer::peer_view client;
+    fp3d_multiplayer::creature_frame previous_frame;
+    const auto published = [&]( int tick ) {
+        if( role == 2 ) {
+            using namespace fp3d_multiplayer;
+            // Simulate the reliable map lagging behind a moving rider. No terrain
+            // has arrived at the actor position, even when the actor is in sight.
+            peer_pose self;
+            self.flags = tick % 2 ? peer_pose::passenger : peer_pose::driving;
+            self.x = rider.pos_abs().x() + rider.realtime_tile_position()[0];
+            self.y = rider.pos_abs().y() + rider.realtime_tile_position()[1];
+            client.terrain.vehicle_tick = tick;
+            auto frame = creature_frame::capture( rider, tick + 1 );
+            REQUIRE( client.apply_creatures( frame.encode( previous_frame ) ) );
+            previous_frame = std::move( frame );
+            const bool drawn = has_sprite( capture_peer_scene( client, { self }, tick % 2 != 0 ) );
+            if( drawn && !client.creatures.at( 7319 ).actor_only ) {
+                client.terrain.vehicle_tick = client.creature_tick;
+                CHECK_FALSE( has_sprite( capture_peer_scene( client, { self }, false ) ) );
+            }
+            return drawn;
+        }
+        fp3d_snapshot::prepare_view( rider, here );
+        return has_sprite( fp3d_snapshot::capture_camera( rider, here, 0, 0, tick % 2 != 0 ) );
+    };
+    std::vector<bool> previous;
+    int changed = 0;
+    const auto start = ground_vehicle_pose( *car );
+    for( int frame = 0; frame < 10; ++frame ) {
+        REQUIRE( step_vehicle( rider, here, *car, {}, 50ms ) );
+        here.build_map_cache( host.posz() );
+        const auto eye = rider.pos_bub( here );
+        const auto offset = rider.realtime_tile_position();
+        if( type != "car" ) {
+            mon.setpos( here, eye + point( 12, 6 ) );
+            mon.set_realtime_tile_position( offset[0], offset[1] );
+            CHECK( published( frame + 1 ) );
+            CHECK_FALSE( cabin_sight::at( here, &rider ) );
+        }
+        const cabin_sight cabin( here, rider );
+        // Same bearing and range relative to a translating cabin, sampled all around the car.
+        std::vector<bool> seen;
+        for( int x = -12; x <= 12; ++x ) {
+            for( int y = -12; y <= 12; ++y ) {
+                if( std::max( std::abs( x ), std::abs( y ) ) != 12 ) {
+                    continue;
+                }
+                mon.setpos( here, eye + point( x, y ) );
+                mon.set_realtime_tile_position( offset[0], offset[1] );
+                seen.push_back( rider.Creature::sees( here, mon, true ) );
+                if( !previous.empty() && seen.back() != previous[seen.size() - 1] ) {
+                    ++changed;
+                }
+            }
+        }
+        REQUIRE( std::count( seen.begin(), seen.end(), true ) > 0 );
+        previous = std::move( seen );
+    }
+    CHECK( ground_vehicle_pose( *car ).x > start.x + 4.0 );
+    CHECK( changed == 0 );
+    if( type == "armored_car" ) {
+        // Looking back through the opaque rear door at mount (-3, 1), rotated 30 degrees.
+        int door = -1;
+        for( const vpart_reference &vp : car->get_avail_parts( "OPENABLE" ) ) {
+            if( vp.part().mount.raw() == point( -3, 1 ) ) {
+                door = vp.part_index();
+                break;
+            }
+        }
+        REQUIRE( door >= 0 );
+        const auto eye = rider.pos_bub( here );
+        mon.setpos( here, eye + point( -12, -2 ) );
+        CHECK_FALSE( published( 11 ) );
+        car->open( here, door );
+        here.build_map_cache( rider.posz() );
+        CHECK( published( 12 ) );
+        const auto wall = eye + point( -6, -1 );
+        here.ter_set( wall, ter_id( "t_wall" ) );
+        here.build_map_cache( rider.posz() );
+        CHECK_FALSE( published( 13 ) );
+        here.ter_set( wall, ter_id( "t_grass" ) );
+        here.build_map_cache( rider.posz() );
+        CHECK( published( 14 ) );
+        const field_type_id smoke( "fd_smoke" );
+        REQUIRE( here.add_field( wall, smoke, 3 ) );
+        here.build_map_cache( rider.posz() );
+        CHECK_FALSE( published( 15 ) );
+        here.remove_field( wall, smoke );
+        here.build_map_cache( rider.posz() );
+        CHECK( published( 16 ) );
+        car->close( here, door );
+        here.build_map_cache( rider.posz() );
+        CHECK_FALSE( published( 17 ) );
+    }
+}
+
 TEST_CASE( "realtime_rv_survives_a_parking_impact_and_can_reverse", "[realtime_boats][realtime_vehicle]" )
 {
     using namespace std::chrono_literals;
@@ -1784,6 +1948,45 @@ TEST_CASE( "realtime_vehicle_panel_keeps_the_selected_driver_station",
     car->is_locked = false;
     car->engine_on = true;
     REQUIRE( car->player_in_control( here, you ) );
+
+    SECTION( "the driver wheel keeps the route and its speed limit on the first page" ) {
+        using fp3d_interaction::driving_action;
+        car->realtime_entity_id = 419;
+        fp3d_multiplayer::vehicle_session server;
+        const auto verify = [&]( bool active, int limit ) {
+            const auto first = active ? driving_action::stop_navigation : driving_action::navigate;
+            veh_menu menu( *car, "" );
+            driving_action selected = driving_action::none;
+            REQUIRE( panel.build_device_menu( you, here, true, menu, selected ) );
+            REQUIRE( menu.get_items_size() >= 2 );
+            menu.submit( 0 );
+            CHECK( selected == first );
+            menu.submit( 1 );
+            CHECK( selected == driving_action::speed_limit );
+            const auto view = transport_dashboard( server, you, here, *car, true );
+            CHECK( view.navigating == active );
+            CHECK( view.autodrive_kmh == limit );
+            for( const bool wheel : { true, false } ) {
+                const auto items = view.device_choices( wheel );
+                REQUIRE( items.size() >= 2 );
+                REQUIRE( items[0].command );
+                REQUIRE( items[1].command );
+                CHECK( std::string( items[0].command ) == ( active ? "FP3D_STOP_AUTODRIVE" : "FP3D_AUTODRIVE" ) );
+                CHECK( std::string( items[1].command ) == "FP3D_AUTODRIVE_SPEED" );
+            }
+        };
+        on_out_of_scope stop( [&] {
+            you.cancel_activity();
+            you.remove_value( "fp3d_autodrive_kmh" );
+        } );
+        verify( false, realtime::autodrive_default_kmh );
+        const auto from = car->pos_abs_omt();
+        REQUIRE( realtime::begin_autodrive( here, you, { from + tripoint_rel_omt::east, from } ) );
+        REQUIRE( realtime::set_autodrive_kmh( here, you, car->realtime_entity_id, 45 ) );
+        verify( true, 45 );
+        you.cancel_activity();
+        verify( false, 45 );
+    }
 
     SECTION( "the vehicle panel distinguishes waiting, following and patrolling" ) {
         you.controlling_vehicle = false;

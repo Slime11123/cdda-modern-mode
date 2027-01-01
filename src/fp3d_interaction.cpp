@@ -50,6 +50,8 @@
 #include "realtime_bash.h"
 #include "realtime_approach.h"
 #include "realtime_collision.h"
+#include "realtime_corpse_work.h"
+#include "realtime_messages.h"
 #include "realtime_climbing.h"
 #include "realtime_robot.h"
 #include "realtime_item_work.h"
@@ -322,7 +324,8 @@ bool target_binding::matches( const map &here, const fp3d_targeting::target &tar
             }
         }
     }
-    if( target.type == fp3d_targeting::kind::item || action.action == ACTION_ITEMACTION ) {
+    if( target.type == fp3d_targeting::kind::item || action.action == ACTION_ITEMACTION ||
+        action.command == "FP3D_PULP_NEARBY" ) {
         const auto stack = here.maptile_at( tile );
         return object && *object && stack.get_item_count() &&
                &stack.get_uppermost_item() == object->get();
@@ -1213,7 +1216,7 @@ std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::tar
             { vault ? fp3d_ui::text( "Climb over obstacle", "翻越障碍物" ) :
               fp3d_ui::text( "Examine / Search", "查看 / 搜索" ), fp3d_ui::text( "Examine the target or search the container.", "查看目标或搜索容器，沿用原版检查。" ), ACTION_EXAMINE_AND_PICKUP, nullptr, examine, examine },
             { fp3d_ui::text( "Pick Up Items", "拾取物品" ), fp3d_ui::text( "Use the ground and container icons to switch sources.", "通过地面及容器图标切换来源。" ), ACTION_PICKUP, nullptr, items, items },
-            corpse ? fp3d_quick_menu::entry{ fp3d_ui::text( "Butcher", "屠宰" ), fp3d_ui::text( "Butcher corpses at the target. Tool and time requirements still apply.", "处理目标位置的尸体，沿用原版工具与耗时规则。" ),
+            corpse ? fp3d_quick_menu::entry{ fp3d_ui::text( "Butcher", "屠宰" ), fp3d_ui::text( "Process one corpse, this tile or all in pickup range.", "处理单具、本格或拾取范围内的全部尸体。" ),
                                             ACTION_BUTCHER, nullptr } : fp3d_quick_menu::entry{
                 fp3d_ui::text( "Guard Here", "原地守卫" ), fp3d_ui::text( "Order your companion to guard their current position. Voice and action costs still apply.", "让队友守卫当前位置，按原版喊话和行动消耗结算。" ), ACTION_NULL, "FP3D_GUARD",
                 guard, guard
@@ -1228,6 +1231,9 @@ std::array<fp3d_quick_menu::entry, 8> context_entries( const fp3d_targeting::tar
             },
             { fp3d_ui::text( "Cancel", "取消" ), fp3d_ui::text( "Return to the 3D view without taking an action.", "返回3D视角，不执行动作。" ), ACTION_NULL, nullptr, true, true }
         }};
+    if( corpse && !entries[6].visible ) {
+        entries[6] = pulp_nearby_entry();
+    }
     if( surface && !here.has_furn( p ) ) {
         fp3d_window_actions::describe( entries[0], here.ter( p ).obj() );
         fp3d_window_actions::describe( entries[1], here.ter( p ).obj() );
@@ -1319,6 +1325,48 @@ static item_location context_single_ground_item( const tripoint_bub_ms &p,
     return item_location( map_cursor( p ), &*objects.begin() );
 }
 
+fp3d_quick_menu::entry pulp_nearby_entry()
+{
+    return { fp3d_ui::text( "Pulp all nearby corpses", "砸碎附近全部尸体" ),
+             fp3d_ui::text( "Approach and pulp reviving corpses on and around your tile.",
+                            "走近后，砸碎脚下和相邻八格内可复活的尸体。" ),
+             ACTION_NULL, "FP3D_PULP_NEARBY" };
+}
+
+bool pulp_nearby( avatar &who, map &here, const tripoint_bub_ms &p )
+{
+    if( !here.inbounds( p ) || who.activity || who.is_dead_state() ) {
+        return false;
+    }
+    const auto pile = here.i_at( p );
+    if( std::none_of( pile.begin(), pile.end(), []( const item &obj ) {
+        return obj.is_corpse();
+    } ) ) {
+        return false;
+    }
+    const auto focus = here.get_abs( p );
+    const auto batch = realtime::nearby_corpses( who, focus, true );
+    if( batch.offers.empty() ) {
+        const auto msg = fp3d_ui::text( "No corpses in pickup range can be pulped.",
+                                       "拾取范围内没有可砸碎的尸体。" );
+        if( &who == &get_avatar() ) {
+            add_msg( m_info, msg );
+        } else {
+            realtime::queue_guest_notice( who, msg );
+        }
+        return true;
+    }
+    if( get_creature_tracker().continuous_projection() ) {
+        return realtime::start_corpse_batch( who, batch, focus, true, realtime::pulp_slot );
+    }
+    std::vector<item_location> targets;
+    for( auto it = batch.offers.rbegin(); it != batch.offers.rend(); ++it ) {
+        targets.push_back( it->target );
+    }
+    who.assign_activity( pulp_activity_actor( targets ) );
+    return true;
+}
+
 bool execute_context_command( std::string_view command, const tripoint_bub_ms &p,
                               avatar &you, map &here, bool realtime )
 {
@@ -1362,6 +1410,10 @@ bool execute_context_command( std::string_view command, const tripoint_bub_ms &p
         if( !you.controlling_vehicle && here.is_bashable( p ) ) {
             smash_context_object( p );
         }
+        return true;
+    }
+    if( command == "FP3D_PULP_NEARBY" ) {
+        pulp_nearby( you, here, p );
         return true;
     }
     if( command == "FP3D_PULP" ) {
@@ -1552,7 +1604,8 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
             }
         }
         if( corpse ) {
-            result.push_back( { fp3d_ui::text( "Butcher", "屠宰" ), fp3d_ui::text( "Approach and butcher the corpses on this tile.", "走近并按原版规则处理这格的尸体。" ), ACTION_BUTCHER, nullptr } );
+            result.push_back( pulp_nearby_entry() );
+            result.push_back( { fp3d_ui::text( "Butcher", "屠宰" ), fp3d_ui::text( "Approach and process one corpse, this tile or all in pickup range.", "走近后处理单具、本格或拾取范围内的全部尸体。" ), ACTION_BUTCHER, nullptr } );
         }
     }
     // A storage hit must not offer the actions of an occupant that the
@@ -2260,6 +2313,9 @@ std::optional<request> resolve( const std::string &command,
                 return std::nullopt;
             }
             if( choice->command ) {
+                if( choice_command == "FP3D_PULP_NEARBY" ) {
+                    return resolve_2d_choice( *choice, p, you, here, &*candidate );
+                }
                 if( choice_command == "FP3D_STAIRS_UP" || choice_command == "FP3D_STAIRS_DOWN" ||
                     choice_command == "FP3D_PIPE_UP" || choice_command == "FP3D_PIPE_DOWN" ||
                     choice_command == "FP3D_ATTACK" ) {

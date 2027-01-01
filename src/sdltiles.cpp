@@ -34,6 +34,7 @@
 #include "fp3d_placement.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_multiplayer.h"
+#include "fp3d_eos_directory_ui.h"
 #include "fp3d_room_chat.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_attack_bar.h"
@@ -874,6 +875,81 @@ static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y, i
         }
     }
 }
+
+// Composite once after the local or guest HUD. No input region is added over
+// the game. The room browser uses its own scrollable right-hand column.
+static void draw_eos_directory()
+{
+    const auto &players = fp3d_eos::directory().players;
+    if( !fp3d_eos::directory_requested() || !font || fp3d_eos::browsing_rooms || loading_ui::active() ||
+        ( !main_menu_demo_active && ( !fp3d_eos::show_during_play ||
+                                      fp3d_compositor::panel_input_active() ||
+                                      fp3d_compositor::native_modal_hud_active() ) ) ) {
+        return;
+    }
+    int width = 0;
+    int height = 0;
+    GetLogicalRenderSize( renderer.get(), &width, &height );
+    if( width <= 0 || height <= 0 ) {
+        SDL_GetCurrentRenderOutputSize( renderer.get(), &width, &height );
+    }
+    const int cell = std::max( 1, font->width );
+    const int row = std::max( 1, font->height ) + 6;
+    const int pad = std::max( 6, cell );
+    const int cols = std::min( 30, ( width - pad * 3 ) / cell );
+    if( cols < 20 || height < row * 4 ) {
+        return;
+    }
+    const int count = static_cast<int>( players.size() );
+    const int capacity = std::clamp( height / ( row * 3 ) - 1, 1, main_menu_demo_active ? 10 : 5 );
+    // Reserve one line while the first real membership snapshot is pending.
+    const int pages = std::max( 1, ( count + capacity - 1 ) / capacity );
+    const int page = static_cast<int>( SDL_GetTicks() / 6000 % pages );
+    const int first = page * capacity;
+    const int end = std::min( count, first + capacity );
+    const int w = cols * cell + pad * 2;
+    const int h = row * ( 1 + std::max( 1, end - first ) ) + pad * 2;
+    const int x = width - pad - w;
+    // Keep the title art above the roster and the footer links below it.
+    const int y = main_menu_demo_active ? std::clamp( height - h - 3 * row, pad, height / 2 ) :
+                  ( height - h ) / 2;
+    const SDL_Rect box{ x, y, w, h };
+    SDL_BlendMode blend{};
+    SDL_GetRenderDrawBlendMode( renderer.get(), &blend );
+    SDL_SetRenderDrawBlendMode( renderer.get(), SDL_BLENDMODE_BLEND );
+    SDL_SetRenderDrawColor( renderer.get(), 10, 18, 25, 213 );
+    RenderFillRectPixels( renderer.get(), &box );
+    SDL_SetRenderDrawColor( renderer.get(), 92, 146, 158, 165 );
+    RenderRectPixels( renderer.get(), &box );
+    const SDL_Rect divider{ x + pad, y + pad + row - 2, w - 2 * pad, 1 };
+    RenderFillRectPixels( renderer.get(), &divider );
+    std::string title = fp3d_ui::text( "EOS Lobby", "EOS 大厅" );
+    if( count > 0 ) {
+        title += "  " + std::to_string( count ) + fp3d_ui::text( "", " 人" );
+    }
+    if( pages > 1 ) {
+        title += "  " + std::to_string( page + 1 ) + "/" + std::to_string( pages );
+    }
+    draw_string( *font, renderer, geometry, title, point( x + pad, y + pad ), 14 );
+    if( players.empty() ) {
+        draw_string( *font, renderer, geometry, fp3d_eos::directory_message(),
+                     point( x + pad, y + pad + row + 3 ), 7 );
+    }
+    for( int i = first; i < end; ++i ) {
+        const auto &player = players[i];
+        const auto *status = fp3d_eos::activity_text( player.playing );
+        const int label = utf8_width( status );
+        const int space = cols - label - 2;
+        const std::string name = utf8_width( player.name ) > space ?
+                                 utf8_truncate( player.name, space - 1 ) + "…" : player.name;
+        const int top = y + pad + ( i - first + 1 ) * row + 3;
+        draw_string( *font, renderer, geometry, name, point( x + pad, top ), player.self ? 14 : 15 );
+        draw_string( *font, renderer, geometry, status, point( x + w - pad - cell * label, top ),
+                     player.playing == fp3d_eos::activity::online ? 10 :
+                     player.playing == fp3d_eos::activity::solo ? 11 : 15 );
+    }
+    SDL_SetRenderDrawBlendMode( renderer.get(), blend );
+}
 #endif
 
 static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
@@ -1072,6 +1148,7 @@ static void refresh_display_impl( [[maybe_unused]] bool realtime_frame )
             draw_fp3d_hud( peer );
         }
     }
+    draw_eos_directory();
     draw_realtime_panel_warnings();
     draw_iris_load_progress();
     fp3d_compositor::gpu_world_qa_capture_composite();
@@ -5843,6 +5920,14 @@ static void CheckMessages( bool defer_panel_present = false
         if( now >= next_guest_poll ) {
             next_guest_poll = now + ( guest_frame_wait ? 2 : 3 );
             fp3d_multiplayer::tick();
+        }
+    } else if( fp3d_eos::view().status != fp3d_eos::connection::unavailable ) {
+        // Solo games and nested menus do not run the room loop.
+        static Uint64 next_directory_tick = 0;
+        const Uint64 now = SDL_GetTicks();
+        if( now >= next_directory_tick ) {
+            next_directory_tick = now + 33;
+            fp3d_eos::tick();
         }
     }
     // Animate while waiting for input, without submitting a game action.

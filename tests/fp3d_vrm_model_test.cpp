@@ -9,6 +9,7 @@
 
 #include "fp3d_daily_activity.h"
 #include "fp3d_held_tools.h"
+#include "fp3d_melee_models.h"
 #include "fp3d_vrm_animation.h"
 #include "fp3d_vrm_loader.h"
 #include "fp3d_vrm_model.h"
@@ -80,6 +81,33 @@ TEST_CASE( "held_tools_have_valid_geometry_and_known_grips", "[fp3d][view_hands]
     fp3d_geometry::mesh other;
     CHECK( builder( other ).make( "apple" ) == family::none );
     CHECK( other.vertices.empty() );
+}
+
+TEST_CASE( "melee_recipes_resolve_to_closed_grips_and_indexed_faces", "[fp3d][view_hands][melee_models]" )
+{
+    using namespace fp3d_held_tools;
+    std::string_view previous;
+    for( const auto &profile : melee_catalog ) {
+        CAPTURE( std::string( profile.id ) );
+        REQUIRE( previous < profile.id );
+        previous = profile.id;
+        REQUIRE( melee_recipe( profile.id ) == &profile );
+        for( bool paired : { false, true } ) {
+            fp3d_geometry::mesh mesh;
+            const float span = melee_builder( mesh, profile, paired ).make();
+            CHECK( ( span > .09f ) == paired );
+            REQUIRE_FALSE( mesh.indices.empty() );
+            CHECK( mesh.indices.size() % 3 == 0 );
+            CHECK( *std::max_element( mesh.indices.begin(), mesh.indices.end() ) < mesh.vertices.size() );
+            CHECK( std::all_of( mesh.vertices.begin(), mesh.vertices.end(), []( const auto &v ) {
+                return std::hypot( v.position[0], v.position[1], v.position[2] ) < 4.5f &&
+                       std::abs( std::hypot( v.normal[0], v.normal[1], v.normal[2] ) - 1.f ) < .001f;
+            } ) );
+        }
+    }
+    CHECK_FALSE( melee_recipe( "apple" ) );
+    CHECK_FALSE( melee_recipe( "scar_h" ) );
+    CHECK_FALSE( melee_recipe( "longbow" ) );
 }
 
 TEST_CASE( "Small idle avatars publish a shared pose at a limited rate", "[fp3d][vrm]" )

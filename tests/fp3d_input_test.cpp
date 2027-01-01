@@ -343,6 +343,60 @@ TEST_CASE( "help_shows_physical_keys_even_in_character_input_mode", "[guide_keys
     }
 }
 
+TEST_CASE( "classic_realtime_menus_own_navigation_until_release", "[fp3d][input][classic_pickup]" )
+{
+    using fp3d_input::mode;
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    fp3d_input::movement_keys local;
+    fp3d_input::movement_keys guest;
+    std::set<int> down;
+    const auto held = [&]( int key ) { return down.count( key ) != 0; };
+    const auto motion = [&]( fp3d_input::movement_keys &keys, bool menu ) {
+        return keys.resolve( mode::original_2d, 90, held, false, false, menu );
+    };
+    input_context inventory( "INVENTORY" );
+    inventory.register_action( "UP" );
+    inventory.register_action( "DOWN" );
+    for( const int key : { SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT, SDLK_H, SDLK_J, SDLK_K,
+                           SDLK_L, SDLK_KP_1, SDLK_KP_8, SDLK_9 } ) {
+        CAPTURE( key );
+        down = { key };
+        const auto world = motion( local, false );
+        REQUIRE( ( world.x || world.y ) );
+        const auto list = motion( local, true );
+        CHECK( list.x == 0 );
+        CHECK( list.y == 0 );
+        if( key == SDLK_UP || key == SDLK_DOWN || key == SDLK_J || key == SDLK_K ) {
+            const input_event event( key, input_event_t::keyboard_code );
+            CHECK( inventory.input_to_action( event ) == ( world.y > 0 ? "DOWN" : "UP" ) );
+        }
+        // One player's input capture never stops another player walking.
+        CHECK( motion( guest, false ).x == world.x );
+        CHECK( motion( guest, false ).y == world.y );
+        CHECK( motion( local, false ).x == 0 );
+        CHECK( motion( local, false ).y == 0 );
+        down.clear();
+        motion( local, false );
+        down.insert( key );
+        CHECK( motion( local, false ).x == world.x );
+        CHECK( motion( local, false ).y == world.y );
+    }
+    down = { SDLK_DOWN, SDLK_J, SDLK_SPACE };
+    CHECK( motion( guest, true ).brake );
+    down.erase( SDLK_SPACE );
+    CHECK_FALSE( motion( guest, true ).brake );
+    down = { SDLK_J, SDLK_RIGHT };
+    const auto fresh = motion( guest, false );
+    CHECK( fresh.x == 1 );
+    CHECK( fresh.y == 0 );
+    down = { SDLK_W };
+    for( const auto modern : { mode::modern_2d, mode::first_person_3d } ) {
+        CHECK( local.resolve( modern, 90, held, false, false, true ).y == -1 );
+    }
+}
+
 TEST_CASE( "realtime_movement_reads_physical_bindings_in_character_input_mode",
            "[fp3d][input][realtime_input]" )
 {

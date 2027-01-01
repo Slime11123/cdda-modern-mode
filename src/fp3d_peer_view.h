@@ -4,6 +4,7 @@
 #include <chrono>
 #include <deque>
 #include "fp3d_fast.h"
+#include "fp3d_input.h"
 #include "realtime_monster_life.h"
 #include "realtime_evolution.h"
 #include "fp3d_spell_preview.h"
@@ -118,6 +119,7 @@ struct peer_tile {
     std::string writing = {}; // Visible signs and graffiti, filtered by the host for this viewer.
     // Host terrain and furniture flags for this visible cell. Up = 1, down = 2.
     int stair_directions = 0;
+    unsigned furniture_turns = 0; // Player rotation in addition to automatic facing.
     bool climb_back = false; // Unpaired down stair directly over this viewer's feet.
     enum : int { can_hold = 1, can_wear = 2, can_use = 4 };
     int ground_actions = 0;
@@ -148,6 +150,7 @@ struct peer_tile {
                token == other.token && door == other.door && vehicle == other.vehicle &&
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
                writing == other.writing && stair_directions == other.stair_directions &&
+               furniture_turns == other.furniture_turns &&
                climb_back == other.climb_back &&
                washable == other.washable && revivable == other.revivable &&
                ground_actions == other.ground_actions &&
@@ -168,8 +171,10 @@ struct peer_storey_tile {
     std::string furniture;
     bool remembered = false;
     bool covered = true;
+    unsigned furniture_turns = 0;
     bool operator==( const peer_storey_tile &other ) const {
         return terrain == other.terrain && furniture == other.furniture &&
+               furniture_turns == other.furniture_turns &&
                remembered == other.remembered && covered == other.covered;
     }
 };
@@ -438,6 +443,7 @@ struct peer_view {
     // The temporary guest WORLD is destroyed before the first playable frame.
     std::vector<mod_id> room_mods;
     std::uint64_t pickup_request = 0;
+    fp3d_input::movement_keys movement_keys;
     void request_inventory( const std::string &connection, int page = 0, action_id action = {} );
     void request_pickup( const std::string &connection, bool browse );
     void receive_inventory( const std::string &payload );

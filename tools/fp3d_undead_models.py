@@ -30,7 +30,8 @@ class Model:
 
     def overrides(self):
         # Multiple adjacent identical pieces need only one texture binding.
-        for (face, rect), indices in self.faces.items():
+        # Put stock first even when another part declared the same panel earlier.
+        for (face, rect), indices in sorted(self.faces.items(), key=lambda item: item[0][0] != "all"):
             first = last = indices[0]
             for i in indices[1:]:
                 if i != last + 1:
@@ -51,8 +52,12 @@ class Model:
             self.box(sign*pull_x, z+4, 3, 4, pull_y, pull_y+length, pull)
 
 
+def tile_id(name):
+    return name if name.startswith("t_") else "f_" + name
+
+
 def surfaces():
-    return {"f_"+n: (m.stock, tuple(m.overrides())) for m in models for n in m.names}
+    return {tile_id(n): (m.stock, tuple(m.overrides())) for m in models for n in m.names}
 
 
 def write_layouts(path):
@@ -60,7 +65,9 @@ def write_layouts(path):
     unique = {}
     entries = {}
     flags = {"box": "", "round": ", true", "disc": ", true, false, true",
-             "rim": ", true, false, true, true, 0.73f", "glass": ", false, true"}
+             "rim": ", true, false, true, true, 0.73f", "glass": ", false, true",
+             "lip": ", true, false, true, true, 0.80f",
+             "band": ", true, false, false, true, 0.93f"}
     for m in models:
         key = tuple(m.parts)
         if key not in unique:
@@ -76,7 +83,7 @@ def write_layouts(path):
             entries[name] = unique[key]
     lines.append("static const std::unordered_map<std::string_view, const std::vector<part> *> layouts{")
     for name, symbol in sorted(entries.items()):
-        lines.append(f'    {{ "f_{name}", &{symbol} }},')
+        lines.append(f'    {{ "{tile_id(name)}", &{symbol} }},')
     lines.append("};")
     content = ("\n".join(lines)+"\n").encode()
     if not path.exists() or path.read_bytes().replace(b"\r\n", b"\n") != content:
@@ -114,6 +121,11 @@ for small in (False, True):
     m.box(0, 35, 80, 2, 2, h-2, (22, 58, 43, 58))
     m.box(0, 38, 81, 4, split+1, h-1, front=(18, 44, 46, 57))
     m.box(0, 38, 81, 4, 3, split-1, front=(18, 59, 46, 78))
+    for a, b in ((split-32, split-6), (split+6, split+29)):
+        m.box(-32, 43, 3, 4, a, b, (22, 58, 43, 58))
+        for y in (a, b-3):
+            m.box(-32, 40, 3, 4, y, y+3)
+    m.box(0, 36, 74, 3, 0, 3, (22, 58, 43, 58))
 
 m = Model("washer dryer", (1, 11, 4, 25))
 m.box(0, -3, 84, 70, 0, 88, lid=(3, 1, 28, 4))
@@ -121,6 +133,9 @@ m.box(0, 33, 83, 2, 70, 87, front=(1, 5, 30, 9))
 m.box(0, 35, 58, 6, 9, 67, (6, 17, 6, 21), shape="disc")
 m.box(0, 39, 49, 2, 13.5, 62.5, (8, 17, 9, 21), front=(8, 12, 23, 27), shape="disc")
 m.box(-29, 33, 11, 2, 3, 13, front=(4, 27, 7, 30))
+m.box(28, 35, 6, 4, 73, 79, (26, 7, 27, 8), shape="disc")
+m.box(-28, 35, 20, 4, 74, 84, front=(2, 5, 8, 8))
+m.box(0, 33, 74, 2, 0, 3, (6, 17, 6, 21))
 
 m = Model("dishwasher", (3, 13, 10, 24))
 m.box(0, -4, 84, 66, 0, 88, lid=(4, 4, 27, 6))
@@ -137,6 +152,12 @@ m.box(0, 35, 86, 4, 23, 86, front=(1, 10, 30, 25))
 m.box(0, 38, 61, 2, 34, 66, (5, 15, 5, 21), front=(5, 15, 26, 22))
 m.box(0, 39, 76, 4, 74, 78, (6, 10, 29, 11))
 m.box(0, 35, 86, 4, 3, 21, front=(2, 26, 29, 30))
+for x in (-21, 21):
+    for z in (-15, 17):
+        m.box(x, z, 26, 26, 89, 90.4, (5, 6, 7, 7), shape="rim")
+        m.box(x, z, 13, 13, 89, 90, (12, 6, 14, 8), shape="round")
+for x in (-26, -9, 9, 26):
+    m.box(x, 38, 6, 4, 79, 85, (9, 2, 12, 3), shape="disc")
 
 # Doors and pull relief come from the same row as the original hardware.
 m = Model("cupboard", (3, 11, 5, 28), "bullettrailer_cabinet")
@@ -363,11 +384,14 @@ m.box(0, 0, 5, 45, 3, 7)
 for x, z in ((20, 0), (-20, 0), (0, 20), (0, -20)):
     m.box(x, z, 7, 7, 0, 4, shape="round")
 
-m = Model("chair", (7, 23, 7, 29), "chair_folding chair_plywood chair_black chair_white")
-m.feet(24, 22, 5, 38, (7, 23, 7, 29))
+m = Model("chair", (6, 19, 24, 20), "chair_folding chair_plywood chair_black chair_white")
+m.feet(24, 22, 5, 38, (6, 24, 6, 29))
 m.box(0, 0, 58, 56, 37, 41)
 m.box(0, 1, 57, 55, 41, 48, (6, 19, 24, 20), lid=(7, 15, 24, 17))
-m.box(0, -25, 53, 7, 48, 102, front=(8, 2, 23, 13))
+m.box(0, -25, 53, 7, 48, 102, (10, 4, 20, 12), front=(8, 2, 23, 13))
+for sign in (-1, 1):
+    m.box(27*sign, -25, 4, 7, 46, 103, (7, 4, 7, 12))
+m.box(0, -25, 56, 7, 101, 105, (9, 1, 23, 2))
 
 for name, cloth, pad, arm, legs, aliases in (
         ("armchair", (9, 5, 20, 12), (8, 18, 20, 22), (4, 14, 6, 19), (6, 27, 7, 29),
@@ -381,8 +405,12 @@ for name, cloth, pad, arm, legs, aliases in (
     m.feet(w/2-8, 28, 7, 13, legs)
     m.box(0, 0, w, 71, 12, 32, legs)
     m.box(0, -31, w-6, 12, 32, 90 if wide else 98)
-    m.box(0, -21, w-23, 10, 46, 89 if wide else 92, pad)
-    m.box(0, 10, w-22, 52, 32, 46, pad)
+    sections = 3 if wide else 1
+    span = (w-23)/sections
+    for j in range(sections):
+        x = span*(j-(sections-1)/2)
+        m.box(x, -20, span-.6, 12, 46, 89 if wide else 92, cloth, front=pad)
+        m.box(x, 11, span-.6, 51, 32, 46, cloth, lid=pad)
     for x in (6-w/2, w/2-6):
         m.box(x, 5, 11, 59, 32, 65, arm)
 
@@ -412,8 +440,15 @@ for name, height, stock, aliases in (
         m.box(x, 0, 6, 59, height-15, height-7)
     if name == "desk":
         m.box(0, -34, 69, 5, 17, height-15)
+        m.box(21, 0, 27, 61, 6, 64)
+        for y in (8, 27, 46):
+            m.box(21, 32, 26, 4, y, y+17, front=(5, 3, 26, 12))
+            m.box(21, 36, 10, 4, y+10, y+12, (2, 4, 3, 6))
     if name == "workbench":
         m.box(0, -34, 69, 7, 12, 21)
+        m.box(0, 0, 69, 67, 13, 18, lid=(5, 4, 25, 28))
+        for x in (-39, 39):
+            m.box(x, 0, 9, 62, 12, 18)
 
 m = Model("coffee_table", (4, 20, 25, 21))
 m.feet(37, 23, 7, 34, (3, 22, 3, 24))
@@ -452,12 +487,199 @@ m.feet(41, 16, 6, 41, (1, 28, 4, 29))
 m.box(0, 0, 96, 45, 41, 47, lid=(1, 8, 30, 24))
 m.box(0, 0, 91, 6, 35, 41)
 
-# Keep the planter soil at the crop anchor. Never sample leaves for the box.
+# The soil square is framed by a two-pixel rim. The narrow board under it
+# is the facade. Reconstruct courses, corner posts and a mitred top rail.
 m = Model("planter", (2, 27, 29, 29),
           "planter_seed planter_seedling planter_mature planter_harvest planter_unharvested_overgrown")
-m.box(0, 0, 91, 91, 0, 5)
-m.box(0, 0, 82, 82, 5, 39, (5, 5, 26, 22))
-for x in (-44, 44):
-    m.box(x, 0, 6, 94, 5, 45, lid=(1, 3, 2, 22))
-for z in (-44, 44):
-    m.box(0, z, 82, 6, 5, 45, lid=(3, 1, 27, 2))
+m.box(0, 0, 90, 90, 1, 6, (3, 26, 27, 26))
+m.box(0, 0, 81, 81, 6, 39, (4, 19, 7, 23), lid=(4, 4, 27, 23))
+for y in (5, 17, 29):
+    for sign in (-1, 1):
+        m.box(43*sign, 0, 6, 82, y, y+12)
+        m.box(0, 43*sign, 82, 6, y, y+12, front=(1, 27, 30, 30))
+m.feet(43, 43, 8, 41, (1, 4, 2, 22))
+for sign in (-1, 1):
+    m.box(44*sign, 0, 8, 80, 41, 45, (2, 25, 29, 25), lid=(1, 3, 2, 22))
+    m.box(0, 44*sign, 96, 8, 41, 45, (2, 25, 29, 25), lid=(3, 1, 27, 2))
+
+# Terracotta body, raised open collar, recessed soil, foot and rolled bead.
+# The yellow plant's root overlaps the central pixel of the rim at (16,27).
+for name, rim in (("indoor_plant", (14, 27, 19, 27)), ("indoor_plant_y", (13, 27, 15, 27))):
+    m = Model(name, (14, 28, 18, 30))
+    m.box(0, 0, 22, 22, 3, 26, shape="round")
+    m.box(0, 0, 36, 36, 25, 31, rim, shape="lip")
+    m.box(0, 0, 29, 29, 26, 29, shape="round")
+    m.box(0, 0, 22, 22, 0, 4, (14, 30, 18, 30), shape="round")
+    m.box(0, 0, 38, 38, 29, 32, rim, shape="lip")
+
+for name, stock in (("gunsafe_c gun_safe_el gunsafe_mj gunsafe_ml", (9, 13, 12, 26)),
+                    ("gunsafe_o", (9, 3, 19, 8))):
+    opened = name == "gunsafe_o"
+    m = Model(name, stock)
+    m.box(0, -35, 78, 6, 0, 179, front=(11, 13, 18, 26))
+    for x in (-36, 36):
+        m.box(x, -4, 6, 56, 0, 179)
+    m.box(0, -7, 78, 62, 179, 185, lid=(7, 1, 26, 9))
+    m.box(0, -4, 66, 56, 0, 8)
+    for y in (51, 112, 149):
+        m.box(0, -4, 66, 55, y, y+3, (8, 8, 24, 9))
+    if opened:
+        m.box(-34, 36, 6, 24, 6, 179)
+    else:
+        m.box(0, 27, 70, 6, 6, 179, front=(7, 11, 25, 29))
+        m.box(16, 32, 18, 4, 81, 106, front=(19, 19, 23, 24))
+        for y in (23, 145):
+            m.box(-35, 30, 5, 6, y, y+16, (6, 14, 6, 25), shape="round")
+
+m = Model("air_filter", (2, 3, 10, 7))
+m.box(0, -3, 77, 61, 0, 104, lid=(3, 1, 28, 8))
+m.box(0, 29, 74, 4, 7, 82, (4, 20, 12, 20))
+for y in range(9, 81, 8):
+    m.box(0, 32, 68, 5, y, y+4, (5, 21, 24, 21))
+m.box(0, 33, 4, 6, 7, 82)
+m.box(0, 29, 74, 4, 82, 101, front=(2, 9, 29, 13))
+
+m = Model("cardboard_box", (8, 22, 13, 27))
+m.box(0, 0, 76, 76, 0, 55, front=(6, 20, 25, 30))
+for x, u in ((-19.5, 6), (19.5, 17)):
+    m.box(x, 0, 38, 77, 55, 58, lid=(u, 1, u+8, 17))
+
+for name in ("metal_crate_c", "metal_crate_o", "metal_crate_r"):
+    m = Model(name, (6, 21, 10, 28))
+    m.box(0, 0, 86, 80, 0, 10, lid=(5, 4, 25, 14))
+    for sign in (-1, 1):
+        m.box(40*sign, 0, 6, 80, 10, 62)
+        m.box(0, 37*sign, 74, 6, 10, 62, front=(3, 18, 27, 29))
+    if name != "metal_crate_o":
+        m.box(0, 0, 88, 82, 62, 72, lid=(3, 2, 27, 15))
+    if name == "metal_crate_c":
+        m.box(0, 42, 12, 4, 52, 68, front=(13, 16, 17, 21))
+
+# The stack artwork is 64x80 including large transparent margins. End grain
+# starts below the long parallel streaks, at a different row for each height.
+for level, rows in enumerate(("short", "mid", "tall")):
+    for kind, count, size, start in (("log", 4, 21, 38-5*level),
+                                     ("plank", 5, 17, 39-8*level),
+                                     ("pipe", 7, 12, 40-8*level),
+                                     ("rebar", 9, 9, 41-8*level),
+                                     ("stick", 9, 9, 41-8*level),
+                                     ("stick_long", 9, 9, 41-8*level)):
+        rod = kind != "plank"
+        step = size if rod else 9
+        m = Model(kind+"_stack_"+rows, (17, start+3, 19, start+26))
+        for course in range((2+level) if kind == "log" else (3+level*2)):
+            n = count - (course%2 if rod else 0)
+            bottom = course*step*(.87 if rod else 1)
+            for i in range(n):
+                m.box((i-(n-1)/2)*size, 0, size, 78 if kind == "stick" else 94,
+                      bottom, bottom+step, front=(17, 76, 19, 78),
+                      shape="disc" if rod else "box")
+    for material in ("adobe", "brick"):
+        m = Model(material+"_stack_"+rows, (19, 49, 29, 57))
+        for j in range(3+level*2):
+            for sign in (-1, 1):
+                x = sign*22
+                m.box(x, 0, 44, 88, j*14, j*14+14, lid=(18, 44, 31, 63),
+                      front=(18, 70, 31, 78))
+
+for name in ("pallet_brick pallet_brick_adobe pallet_cement", "pallet_belted pallet_belted_open"):
+    m = Model(name, (6, 9, 14, 12))
+    for x in (-37, 0, 37):
+        m.box(x, 0, 11, 85, 0, 9, (6, 28, 20, 29))
+    for z in (-35, -17, 0, 17, 35):
+        m.box(0, z, 94, 15, 9, 13, (6, 28, 20, 29))
+    m.box(0, 0, 86, 79, 13, 56, front=(4, 17, 27, 26))
+    m.box(0, 0, 86, 79, 56, 93, lid=(4, 7, 27, 13), front=(4, 7, 27, 14))
+    for x in (-30, 30):
+        m.box(x, 0, 3, 81, 93, 94, (6, 15, 24, 15))
+        for z in (-40, 40):
+            m.box(x, z, 3, 1, 13, 93, (6, 15, 24, 15))
+
+for name, width, height in (("30gal_firebarrel", 56, 77), ("55gal_firebarrel", 66, 94),
+                            ("432gal_drum_rubber", 85, 113)):
+    m = Model(name, (11, 15, 20, 20))
+    m.box(0, 0, width, width, 0, height-4, lid=(12, 2, 19, 4), shape="round")
+    for y in (0, height*.32, height*.68, height-5):
+        m.box(0, 0, width+2, width+2, y, y+5, (11, 11, 20, 12), shape="lip")
+
+for name in ("diesel_tank gas_tank", "diesel_tank_smashed gas_tank_smashed"):
+    m = Model(name, (7, 6, 24, 9))
+    for x in (-31, 31):
+        m.box(x, 0, 14, 64, 0, 36, (6, 25, 10, 26))
+        m.box(x, 0, 23, 71, 0, 6, (6, 25, 10, 26))
+    m.box(0, 0, 88, 70, 26, 110, front=(4, 7, 27, 23), shape="disc")
+    for z in (-32, 32):
+        m.box(0, z, 92, 6, 24, 112, (4, 7, 6, 21), shape="band")
+    m.box(0, 0, 16, 16, 109, 122, (7, 5, 23, 6), shape="round")
+
+m = Model("standing_tank", (11, 9, 20, 16))
+m.feet(21, 21, 6, 20, (9, 26, 16, 27))
+m.box(0, 0, 76, 76, 16, 146, lid=(10, 2, 22, 4), front=(8, 6, 23, 25), shape="round")
+for y in (15, 143):
+    m.box(0, 0, 79, 79, y, y+4, (10, 5, 22, 6), shape="lip")
+
+for name in ("GC", "HPLC", "MS", "NMR", "centrifuge", "electron_microscope"):
+    m = Model(name, (3, 27, 11, 29))
+    m.box(0, -3, 85, 72, 0, 99, lid=(6, 2, 25, 4))
+    m.box(0, 35, 81, 5, 23, 95, front=(2, 5, 29, 24))
+    m.box(0, 36, 81, 7, 4, 22, front=(2, 25, 29, 30))
+    for x in (-39, 39):
+        m.box(x, 38, 4, 4, 24, 95, (2, 11, 3, 19))
+
+m = Model("shredder", (8, 18, 23, 23))
+m.box(0, 0, 67, 61, 0, 82, front=(7, 15, 25, 29))
+m.box(0, 0, 71, 64, 82, 99, lid=(7, 2, 25, 9), front=(7, 10, 25, 13))
+m.box(0, 0, 52, 7, 99, 100, (10, 4, 23, 4))
+
+
+# Dispensers. The upper six rows are the enamel lid, the next six the
+# readout. Rebuild the nozzle and the hanging hose outside the cabinet.
+m = Model("t_gas_pump t_gas_pump_a t_diesel_pump t_diesel_pump_a t_jp8_pump",
+          (8, 16, 18, 21), "t_avgas_pump")
+m.box(0, 0, 54, 45, 0, 16, (7, 24, 21, 29))
+m.box(0, 0, 49, 39, 16, 29, (6, 25, 12, 27), front=(6, 23, 23, 29))
+m.box(0, 0, 48, 38, 29, 91, front=(7, 16, 20, 22))
+m.box(0, 0, 52, 40, 90, 124, (6, 7, 24, 7))
+m.box(0, 21, 48, 3, 94, 120, front=(6, 8, 24, 14))
+m.box(0, 0, 54, 42, 124, 136, (7, 4, 24, 6), lid=(6, 1, 24, 5))
+hose = (11, 8, 18, 8)
+m.box(30, 0, 12, 4, 89, 93, hose)
+m.box(35, 0, 4, 4, 17, 92, hose, shape="round")
+m.box(31, 9, 4, 22, 14, 18, hose)
+m.box(33, 0, 6, 4, 14, 18, hose)
+m.box(27, 20, 12, 4, 14, 18, hose)
+m.box(22, 20, 4, 4, 15, 61, hose, shape="round")
+m.box(21, 21, 8, 6, 60, 82, (21, 17, 23, 22))
+m.box(19, 21, 10, 5, 81, 86, (8, 24, 14, 25))
+
+# Cash and ticket dispensers use related frames with separate face art.
+m = Model("t_atm t_ticket_vendor", (9, 4, 22, 6), "atm atm_off")
+m.box(0, -2, 60, 51, 0, 8, (9, 7, 22, 7))
+m.box(0, -4, 58, 46, 8, 145)
+m.box(0, 18, 54, 8, 68, 140, (8, 6, 23, 7))
+m.box(0, 22, 46, 3, 74, 132, front=(10, 9, 22, 20))
+m.box(0, 22, 53, 12, 50, 67, front=(9, 23, 23, 28))
+m.box(0, 21, 29, 5, 35, 40, (10, 27, 14, 27))
+m.box(0, -1, 62, 52, 144, 153, lid=(8, 3, 23, 6))
+
+m = Model("t_slot_machine", (2, 28, 28, 30))
+m.box(0, 0, 70, 55, 0, 23)
+m.box(0, -2, 66, 50, 22, 73, front=(2, 27, 29, 30))
+m.box(0, -9, 68, 42, 73, 149, (1, 17, 30, 18))
+m.box(0, 13, 64, 5, 82, 144, front=(2, 1, 29, 16))
+m.box(0, 18, 67, 33, 70, 78, lid=(1, 19, 30, 25))
+m.box(0, -8, 70, 45, 148, 154, lid=(3, 0, 28, 0))
+
+m = Model("t_switchgear_s", (8, 2, 23, 7))
+m.box(0, -4, 72, 49, 0, 9, (7, 29, 24, 30))
+m.box(0, -5, 69, 45, 8, 127)
+m.box(0, 20, 64, 6, 13, 122, front=(7, 9, 24, 30))
+for x in (-11, 11):
+    m.box(x, 23, 2, 2, 12, 123, (12, 12, 12, 27))
+m.box(0, -3, 73, 52, 127, 134, lid=(7, 2, 24, 7))
+
+m = Model("bulletin", (4, 22, 28, 23))
+for sign in (-1, 1):
+    m.box(sign*40, 0, 9, 10, 0, 170, (4, 25, 5, 29))
+m.box(0, 6, 94, 7, 93, 163, front=(4, 6, 29, 22))
+m.box(0, 5, 98, 11, 163, 168, (5, 5, 28, 6))

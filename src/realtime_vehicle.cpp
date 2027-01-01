@@ -1,4 +1,5 @@
 #include "realtime_vehicle.h"
+#include "realtime_vehicle_impact.h"
 #include "realtime_monster_motion.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_menu_demo.h"
@@ -470,11 +471,10 @@ void resolve_contact( map &here, vehicle &veh, const vehicle_contact &contact )
             if( part >= 0 ) {
                 const point_rel_ms mount = veh.part( part ).mount;
                 static const damage_type_id bash( "bash" );
-                // Continuous sweeps concentrate a whole impact on the first
-                // contacting mount. Reduce local damage and transmitted shock.
-                const int damage = hit.imp * 2 / 3;
+                const int damage = impact_damage( hit.imp );
+                const int shock = impact_shock( damage );
                 veh.damage( here, part, damage, bash );
-                veh.damage_all( here, damage / 4, damage / 2, bash, mount );
+                veh.damage_all( here, shock / 2, shock, bash, mount );
             }
         }
         const auto tile = here.get_bub( contact.tile );
@@ -1630,6 +1630,30 @@ bool change_altitude( avatar &you, map &area, vehicle &veh, int dz )
             }
         }
     }
+    return true;
+}
+
+int autodrive_kmh( const avatar &you )
+{
+    const auto *saved = you.maybe_get_value( "fp3d_autodrive_kmh" );
+    if( saved && saved->is_dbl() ) {
+        const double speed = saved->dbl();
+        if( speed >= autodrive_min_kmh && speed <= autodrive_max_kmh &&
+            std::fmod( speed, autodrive_step_kmh ) == 0 ) {
+            return static_cast<int>( speed );
+        }
+    }
+    return autodrive_default_kmh;
+}
+
+bool set_autodrive_kmh( const map &here, avatar &you, std::uint64_t chassis, int kmh )
+{
+    const vehicle *const car = driven_vehicle( here, you );
+    if( !valid_autodrive_kmh( kmh ) || !chassis || !car || car->realtime_entity_id != chassis ||
+        !you.in_vehicle || you.is_dead_state() || you.in_sleep_state() || driver_controls( you, *car ) < 0 ) {
+        return false;
+    }
+    you.set_value( "fp3d_autodrive_kmh", kmh );
     return true;
 }
 
@@ -3274,7 +3298,37 @@ struct auto_driver {
     double dx = 0;
     double dy = 0;
     double limit = 0;
+    double max_turn = 360.0;
 };
+
+static constexpr double corner_speed = 550.0;
+static constexpr double velocity_per_kmh = 1.0 / ( tiles_per_second_per_velocity * 3.6 );
+
+// The route is stored in reverse. A straight road may contain many intermediate
+// overmap centres. Only brake for the first bend or the actual destination.
+static double route_speed_limit( const avatar &you, double bearing, double remaining )
+{
+    const double requested = autodrive_kmh( you ) * velocity_per_kmh;
+    // Reach corner speed before steering starts at 7.5 tiles. Reserve part of
+    // the available braking force for the next simulation step and obstacles.
+    constexpr double approach = 9.0;
+    constexpr double deceleration = 0.7 * brake_rate;
+    const double lookahead = approach + requested * requested * tiles_per_second_per_velocity /
+                             ( 2.0 * deceleration );
+    const auto &points = you.activity.coords;
+    for( size_t i = points.size(); i > 1 && remaining < lookahead; --i ) {
+        const auto segment = points[i - 2] - points[i - 1];
+        const double next = std::atan2( segment.y(), segment.x() ) / radians;
+        if( std::abs( std::remainder( next - bearing, 360.0 ) ) > 15.0 ) {
+            break;
+        }
+        remaining += std::hypot( segment.x(), segment.y() );
+        bearing = next;
+    }
+    const double space = std::max( 0.0, remaining - approach );
+    return std::min( requested, std::sqrt( corner_speed * corner_speed +
+                                          2.0 * deceleration * space / tiles_per_second_per_velocity ) );
+}
 
 static drive_state player_route( map &here, vehicle &veh, auto_driver &driver,
                                  const vehicle_pose &pose, const std::map<point_rel_ms, mount_step> &mounts,
@@ -3336,9 +3390,8 @@ static drive_state player_route( map &here, vehicle &veh, auto_driver &driver,
 static drive_state plan_drive_step( map &here, vehicle &veh, auto_driver &driver, const vehicle_pose &pose,
                                     movement_intent &input, const std::map<point_rel_ms, mount_step> &mounts,
                                     const std::set<const Creature *> &riders, const std::vector<vehicle_obstacle> &other_parts,
-                                    double radius, double &speed_limit )
+                                    double radius, double stopping, double ahead, double &speed_limit )
 {
-    const double stopping = pose.speed * pose.speed * tiles_per_second_per_velocity / ( 2 * brake_rate );
     if( driver.you ) {
         const auto state = player_route( here, veh, driver, pose, mounts, stopping );
         if( state != drive_state::moving ) {
@@ -3349,31 +3402,37 @@ static drive_state plan_drive_step( map &here, vehicle &veh, auto_driver &driver
     const double remaining = std::hypot( driver.dx, driver.dy );
     const double bearing = std::atan2( driver.dy, driver.dx ) / radians;
     const double error = std::remainder( bearing - pose.heading, 360.0 );
-    if( ( driver.you && std::abs( error ) > 110.0 ) || stopping > 6.0 ) {
+    if( driver.you ? std::abs( error ) > 110.0 || pose.speed > autodrive_max_kmh * velocity_per_kmh :
+        stopping > 6.0 ) {
         return drive_state::blocked;
     }
     const double steering = 8.0 * std::clamp( veh.steering_effectiveness( here ), 0.0f, 1.0f );
-    speed_limit = std::min<double>( veh.safe_velocity( here ),
-                                   std::abs( error ) > 15.0 || remaining < 9.0 ? 550.0 : 1100.0 );
-    if( !driver.you ) {
-        speed_limit = std::min( speed_limit, driver.limit );
+    speed_limit = veh.safe_velocity( here );
+    if( driver.you ) {
+        speed_limit = std::min( speed_limit, std::abs( error ) > 15.0 ? corner_speed :
+                                route_speed_limit( *driver.you, bearing, remaining ) );
+    } else {
+        speed_limit = std::min( { speed_limit, driver.limit,
+                                 std::abs( error ) > 15.0 || remaining < 9.0 ? corner_speed : 1100.0 } );
     }
     const int preferred = std::abs( error ) <= 1.0 ? 0 : ( error > 0 ? 1 : -1 );
     // Sweep the real mount footprints along the intended arc. Preview copies
     // only the mount projections and never calls the damage/commit path.
-    const double ahead = std::max( 2.75, stopping + 1.25 );
     const auto clear_arc = [&]( int direction ) {
         auto projected = mounts;
         std::vector<Creature *> occupants;
         vehicle_pose probe = pose;
         const double turn = direction * steering;
+        double turn_left = driver.you && direction == preferred ? std::abs( error ) : 360.0;
         const int steps = static_cast<int>( std::ceil( ahead * ( 1.0 + std::abs( turn ) * radians * radius ) / 0.2 ) );
         const double ds = ahead / steps;
         auto origin = anchor;
         for( int i = 0; i < steps; ++i ) {
             const auto before = probe;
-            const rotation r = axes( probe.heading + 0.5 * turn * ds );
-            probe.heading += turn * ds;
+            const double delta = std::copysign( std::min( std::abs( turn * ds ), turn_left ), turn );
+            turn_left -= std::abs( delta );
+            const rotation r = axes( probe.heading + 0.5 * delta );
+            probe.heading += delta;
             probe.x += r.c * ds;
             probe.y += r.s * ds;
             origin = on_entering_tile( here, origin, projected_origin( probe, origin.z() ).xy() );
@@ -3394,6 +3453,12 @@ static drive_state plan_drive_step( map &here, vehicle &veh, auto_driver &driver
     // Disabling the optional preview never disables the physical sweep.
     if( ( !driver.you && !veh.precollision_on ) || clear_arc( preferred ) ) {
         input.x = preferred;
+        if( driver.you ) {
+            driver.max_turn = std::abs( error );
+        }
+    } else if( driver.you && pose.speed > 1100.0 ) {
+        // Brake on the current heading before considering a low-speed detour.
+        return drive_state::blocked;
     } else if( preferred && clear_arc( 0 ) ) {
         input.x = 0;
     } else if( !preferred && clear_arc( side ) ) {
@@ -3403,7 +3468,7 @@ static drive_state plan_drive_step( map &here, vehicle &veh, auto_driver &driver
     } else {
         return drive_state::blocked;
     }
-    input.brake = pose.speed > speed_limit + 100;
+    input.brake = pose.speed > speed_limit + ( driver.you ? 0.0 : 100.0 );
     input.y = pose.speed < speed_limit ? -1 : 0;
     return drive_state::moving;
 }
@@ -3560,9 +3625,14 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
     };
     double speed_limit = 0.0;
     if( automatic ) {
-        prepare_sweep( std::max( 8.0, std::abs( pose.speed ) * tiles_per_second_per_velocity * dt ) );
+        const double stopping = pose.speed * pose.speed * tiles_per_second_per_velocity / ( 2 * brake_rate );
+        const double step = std::abs( pose.speed ) * tiles_per_second_per_velocity * dt;
+        // Include travel and growth in braking distance during this tick. The
+        // vehicle broad phase must cover the same arc as terrain and creatures.
+        const double ahead = std::max( 2.75, stopping + 1.25 + ( automatic->you ? 2.0 * step : 0.0 ) );
+        prepare_sweep( std::max( { 8.0, step, ahead } ) );
         automatic->state = plan_drive_step( here, veh, *automatic, pose, input, mounts, riders,
-                                            other_parts, radius, speed_limit );
+                                            other_parts, radius, stopping, ahead, speed_limit );
         if( automatic->state != drive_state::moving ) {
             input.brake = true;
         }
@@ -3593,7 +3663,9 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
                        std::max( 0.0f, veh.k_traction( here, here.vehicle_wheel_traction( veh ) ) );
     }
     if( input.brake || ( throttle != 0 && throttle * pose.speed < 0 ) ) {
-        pose.speed = std::copysign( std::max( 0.0, std::abs( pose.speed ) - brake_rate * dt ), pose.speed );
+        const double floor_speed = automatic && automatic->you && automatic->state == drive_state::moving ?
+                                   speed_limit : 0.0;
+        pose.speed = std::copysign( std::max( floor_speed, std::abs( pose.speed ) - brake_rate * dt ), pose.speed );
     } else if( cruise && std::abs( pose.speed ) > std::abs( target ) ) {
         pose.speed = std::copysign( std::max( std::abs( target ),
                                              std::abs( pose.speed ) - brake_rate * dt ), target );
@@ -3642,6 +3714,9 @@ static bool step_ground_vehicle( map &here, vehicle &veh, movement_intent input,
     }
     double turn = driving ? input.x * rotation_step *
                   std::clamp( veh.steering_effectiveness( here ), 0.0f, 1.0f ) : 0.0;
+    if( automatic && automatic->you ) {
+        turn = std::clamp( turn, -automatic->max_turn, automatic->max_turn );
+    }
     std::optional<double> track;
     if( !airborne && distance != 0 && !pull && !veh.skidding && veh.can_use_rails( here ) ) {
         track = rail_bearing( here, veh, pose.heading, driving ? input.x : 0 );

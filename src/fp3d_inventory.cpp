@@ -373,7 +373,8 @@ bool removable_cell( const item_location &device, avatar &who, const map &here )
     }
     const item *cell = device->magazine_current();
     return cell && !cell->is_irremovable() &&
-           ( cell->is_battery() || realtime::mana_crystal( *cell->type ) );
+           ( cell->is_battery() || realtime::mana_crystal( *cell->type ) ||
+             ( cell->is_magazine() && cell->ammo_types().count( ammotype( "weldgas" ) ) ) );
 }
 
 bool remove_cell( item_location device, avatar &who, const map &here )

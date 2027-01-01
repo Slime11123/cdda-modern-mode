@@ -40,6 +40,7 @@
 #include "monster.h"
 #include "npc.h"
 #include "realtime_player_simulation.h"
+#include "realtime_vehicle.h"
 #include "vehicle.h"
 #include "veh_type.h"
 #include "vpart_position.h"
@@ -304,6 +305,11 @@ vehicle_view vehicle_status( const avatar &you, map &here, const vehicle &vehicl
     };
     result.speed = velocity( car->velocity );
     result.cruise = velocity( car->cruise_velocity );
+    if( you.activity.id().str() == "ACT_AUTODRIVE" && you.activity.get_str_value( 0 ) == "realtime_drive" &&
+        you.activity.get_str_value( 1 ) == std::to_string( car->realtime_entity_id ) ) {
+        result.status.emplace_back( string_format( fp3d_ui::text( "Autodrive limit %d km/h",
+                                    "自动驾驶限速 %d 公里/小时" ), realtime::autodrive_kmh( you ) ) );
+    }
     if( car->autopilot_on && get_creature_tracker().continuous_projection() ) {
         if( car->is_following ) {
             result.status.emplace_back( car->velocity ?
@@ -775,6 +781,7 @@ static data capture_impl( avatar &you, bool remote )
     }
     result.weapon_mode = weapon_mode::selected( you );
     if( const auto held = you.get_wielded_item() ) {
+        result.held_two_handed = held->is_two_handed( you );
         result.held_item_icon = { held->typeId().str(),
                                  held->has_itype_variant() ? held->itype_variant().id : std::string() };
     }

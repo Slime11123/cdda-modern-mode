@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include "fp3d_model_profile.h"
+#include "fp3d_udp_plants.h"
 #include "fp3d_wooden_mannequin.h"
 #include <unordered_map>
 #include <utility>
@@ -15,6 +16,9 @@ namespace fp3d_furniture
 
 std::optional<model> describe( const std::string &id )
 {
+    if( fp3d_models::undead() && fp3d_models::udp_foliage_height( id ) > 0 ) {
+        return std::nullopt;
+    }
     // These are a crafting stat holder and a fog emitter. Their transparent
     // sprites have no physical chair or cabinet to receive a surface.
     if( id == "f_fake_bench_hands" || id == "f_fog_breather" ) {
@@ -24,10 +28,8 @@ std::optional<model> describe( const std::string &id )
         id == "f_sojourners_palm" || id == "f_wildpumpkin" || id == "f_wildsbeet" ) {
         return std::nullopt;
     }
-    if( !fp3d_models::undead() ) {
-        if( const auto special = native_extra( id ) ) {
-            return model{ id, *special };
-        }
+    if( const auto special = native_extra( id ); special && !fp3d_models::undead() ) {
+        return model{ id, *special };
     }
     // These IDs have native UnDeadPeople art.  f_battery and the powered
     // lamp can be supplied by appliance/mod content without an 0.I furniture
@@ -220,6 +222,11 @@ std::optional<model> describe( const std::string &id )
             return model{ id, *extra };
         }
         appearance = definition->looks_like;
+    }
+    if( fp3d_models::undead() ) {
+        if( const auto special = native_extra( id ) ) {
+            return model{ id, *special };
+        }
     }
     return std::nullopt;
 }
@@ -1111,6 +1118,11 @@ const std::vector<fp3d_furniture::part> &fp3d_models::native_object_parts(
         // Art IDs and their looks_like variants share immutable layouts. Build
         // this table only on the first UDP scene, never on another profile.
 #include "fp3d_undead_models.inc"
+        if( id.substr( 0, 12 ) == "f_vitrified_" ) {
+            // Black glass changes the material, not the shape of the object.
+            const auto base = layouts.find( "f_" + std::string( id.substr( 12 ) ) );
+            if( base != layouts.end() ) { return *base->second; }
+        }
         const auto found = layouts.find( id );
         return found == layouts.end() ? parts( k ) : *found->second;
     }

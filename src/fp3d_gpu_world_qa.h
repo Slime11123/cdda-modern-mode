@@ -23,6 +23,8 @@
 #include "fp3d_snapshot.h"
 #include "fp3d_item_float.h"
 #include "fp3d_model_profile.h"
+#include "fp3d_udp_plants.h"
+#include "fp3d_udp_geometry.h"
 #include "fp3d_regression.h"
 #include "fp3d_gpu_timestamps.h"
 #include "fp3d_materials.h"
@@ -1625,6 +1627,13 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
     fp3d_geometry::quad_mesh_sink sink( mesh );
     const size_t first_vertex = mesh.vertices.size();
     const auto box = [&]( const fp3d_furniture::part &part, bool top = true ) {
+        if( fp3d_models::undead() && top && model.type != shape::glass_barrier &&
+            part.width > 0 && part.depth > 0 && part.top > part.bottom ) {
+            std::vector<fp3d_geometry::draw_range> ranges;
+            fp3d_geometry::primitive_mesh_sink frame( mesh, ranges );
+            fp3d_geometry::udp_solid( frame, part, { unit_uv, unit_uv, unit_uv } );
+            return;
+        }
         fp3d_geometry::box_faces( sink, part.x, part.z, part.width, part.depth,
                                   part.bottom, part.top, unit_uv, false,
                                   static_cast<const fp3d_materials::furniture_uv *>( nullptr ), top );
@@ -1864,6 +1873,10 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
             const auto uv = fp3d_geometry::damaged_door_uv( *unit_uv, part,
                             fp3d_camera::floor_height );
             const fp3d_materials::furniture_uv faces{ uv, uv, uv };
+            if( fp3d_models::undead() && model.door_kind != kind::damaged_door ) {
+                box( part, fp3d_scene::door_part_owns_cap( part.top, model.upper_floor ) );
+                continue;
+            }
             fp3d_geometry::box_faces( sink, part.x, part.z, part.width, part.depth,
                                       part.bottom, part.top, unit_uv, false,
                                       model.door_kind == kind::damaged_door ? &faces : nullptr,
@@ -1897,6 +1910,11 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
     } else if( model.type == shape::window ) {
         fp3d_geometry::window_frame<fp3d_materials::furniture_uv>( sink, unit_uv,
                 fp3d_camera::floor_height, model.upper_floor );
+        if( fp3d_models::undead() ) {
+            // Keep the clear opening identical to the pane and picking bounds.
+            box( { 0, 0, 1, .29f, .83f, .901f } );
+            box( { 0, 0, 1, .24f, 2.099f, 2.16f } );
+        }
     } else if( model.type == shape::glass_shards ) {
         if( fp3d_snapshot::broken_glass_wall( model.terrain_id ) ) {
             std::array<bool, 4> links{};
@@ -1927,12 +1945,10 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
         fp3d_snapshot::cell profile;
         profile.stairs = fp3d_snapshot::stair_section{ model.stair_rows, 1, model.stair_south, 0 };
         for( const auto &part : fp3d_snapshot::stair_parts( profile ) ) {
-            fp3d_geometry::box_faces( sink, part.x, part.z, part.width, part.depth,
-                                      part.bottom, part.top, unit_uv, false,
-                                      static_cast<const fp3d_materials::furniture_uv *>( nullptr ), true );
+            box( part );
         }
     } else if( model.type == shape::pad ) {
-        fp3d_geometry::floor_face( sink, 0, 0, .015f, *unit_uv, .5f );
+        fp3d_geometry::floor_face( sink, 0, 0, .015f, *unit_uv, model.param_x > 0 ? model.param_x * .5f : .5f );
     } else if( model.type == shape::landscape_ground ) {
         fp3d_geometry::floor_face( sink, 0, 0, 0, *unit_uv, .5f );
         for( size_t i = first_vertex; i < mesh.vertices.size(); ++i ) {
@@ -2122,21 +2138,37 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                     furniture.texcoord( ( faces.side->left + faces.side->right ) * .5f,
                                         ( faces.side->top + faces.side->bottom ) * .5f );
                 }
+                const auto first = mesh.vertices.size();
                 fp3d_geometry::shaped_furniture_part( furniture, part );
+                if( fp3d_models::undead() ) {
+                    fp3d_geometry::udp_project_facets( mesh, first, part, faces );
+                }
                 continue;
             }
             if( part.sphere ) {
-                fp3d_geometry::furniture_ellipsoid( furniture, part, faces );
+                if( fp3d_models::undead() ) {
+                    fp3d_geometry::udp_globe( furniture, part, faces );
+                } else {
+                    fp3d_geometry::furniture_ellipsoid( furniture, part, faces );
+                }
                 continue;
             }
             if( model.furniture_shape == furniture_kind::floor_lamp && index == 3 ) {
-                fp3d_geometry::round_furniture_part( furniture, part, faces, .39f );
+                if( fp3d_models::undead() ) {
+                    fp3d_geometry::udp_solid( furniture, part, faces, .39f );
+                } else {
+                    fp3d_geometry::round_furniture_part( furniture, part, faces, .39f );
+                }
                 continue;
             }
             if( part.round ) {
                 if( model.furniture_shape == furniture_kind::beaded_curtain ||
                     model.furniture_shape == furniture_kind::open_beaded_curtain ) {
-                    fp3d_geometry::round_furniture_part<8>( furniture, part, faces, .88f );
+                    if( fp3d_models::undead() ) {
+                        fp3d_geometry::udp_solid( furniture, part, faces, .88f );
+                    } else {
+                        fp3d_geometry::round_furniture_part<8>( furniture, part, faces, .88f );
+                    }
                 } else if( part.hollow && part.horizontal ) {
                     // The standard ring opens towards +Z. Rotate the aperture
                     // onto the horizontal plane for hatches and drain collars.
@@ -2146,7 +2178,13 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                     ring.top = -ring.bottom;
                     ring.depth = part.top - part.bottom;
                     const size_t first = mesh.vertices.size();
-                    fp3d_geometry::furniture_hollow_ring( furniture, ring, faces );
+                    if( fp3d_models::undead() ) {
+                        auto lip = faces;
+                        lip.front = faces.top;
+                        fp3d_geometry::udp_ring( furniture, ring, lip );
+                    } else {
+                        fp3d_geometry::furniture_hollow_ring( furniture, ring, faces );
+                    }
                     for( size_t i = first; i < mesh.vertices.size(); ++i ) {
                         auto &v = mesh.vertices[i];
                         const auto [x, y, z] = v.position;
@@ -2155,12 +2193,22 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                         v.normal = { nx, nz, -ny };
                     }
                 } else if( part.hollow ) {
-                    fp3d_geometry::furniture_hollow_ring( furniture, part, faces );
+                    if( fp3d_models::undead() ) {
+                        fp3d_geometry::udp_ring( furniture, part, faces );
+                    } else {
+                        fp3d_geometry::furniture_hollow_ring( furniture, part, faces );
+                    }
                 } else if( part.horizontal ) {
                     const size_t first = mesh.vertices.size();
-                    fp3d_geometry::round_furniture_part( furniture,
-                            fp3d_geometry::horizontal_furniture_cylinder( part ),
-                            fp3d_geometry::horizontal_furniture_surfaces( faces ), 1.f );
+                    const auto cylinder = fp3d_geometry::horizontal_furniture_cylinder( part );
+                    const auto caps = fp3d_geometry::horizontal_furniture_surfaces( faces );
+                    if( fp3d_models::undead() && model.furniture_shape != furniture_kind::udp_stop_sign ) {
+                        auto disc = cylinder;
+                        disc.round = true;
+                        fp3d_geometry::udp_solid( furniture, disc, caps );
+                    } else {
+                        fp3d_geometry::round_furniture_part( furniture, cylinder, caps, 1.f );
+                    }
                     const float center = .5f * ( part.bottom + part.top );
                     for( size_t i = first; i < mesh.vertices.size(); ++i ) {
                         auto &vertex = mesh.vertices[i];
@@ -2173,6 +2221,11 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                            model.furniture_shape == furniture_kind::prop_pit_bridge_points ||
                            model.furniture_shape == furniture_kind::prop_pit_bridge_glass ) {
                     fp3d_geometry::round_furniture_part<6>( furniture, part, faces, .08f );
+                } else if( fp3d_models::undead() ) {
+                    float radius = 1.f;
+                    if( model.furniture_shape == furniture_kind::gap_pot && index == 0 ) { radius = 1.42f; }
+                    if( model.furniture_shape == furniture_kind::prop_stump ) { radius = index == 0 ? .79f : .42f; }
+                    fp3d_geometry::udp_solid( furniture, part, faces, radius );
                 } else if( model.furniture_shape == furniture_kind::gap_pot && index == 0 ) {
                     fp3d_geometry::round_furniture_part( furniture, part, faces, 1.42f );
                 } else if( model.furniture_shape == furniture_kind::prop_stump ) {
@@ -2190,25 +2243,34 @@ inline void emit_model( const model_key &model, fp3d_geometry::mesh &mesh )
                 p.top = -p.bottom;
             }
             const size_t first = mesh.vertices.size();
-            furniture.begin( fp3d_geometry::primitive::quads );
             const unsigned hidden_sides = p.width == 1.f && p.depth == 1.f ? model.bed_links : 0;
-            fp3d_geometry::box_faces( furniture, p.x, p.z, p.width, p.depth, p.bottom, p.top,
-                                      faces.side, false, &faces, true, hidden_sides );
-            const auto uv = faces.side.value_or( *unit_uv );
-            const float left = p.x - p.width / 2;
-            const float right = p.x + p.width / 2;
-            const float north = p.z - p.depth / 2;
-            const float south = p.z + p.depth / 2;
-            furniture.normal( 0, -1, 0 );
-            furniture.texcoord( uv.left, uv.top );
-            furniture.point( left, p.bottom, south );
-            furniture.texcoord( uv.left, uv.bottom );
-            furniture.point( left, p.bottom, north );
-            furniture.texcoord( uv.right, uv.bottom );
-            furniture.point( right, p.bottom, north );
-            furniture.texcoord( uv.right, uv.top );
-            furniture.point( right, p.bottom, south );
-            furniture.end();
+            if( fp3d_models::undead() && !p.glass && !hidden_sides ) {
+                const bool soft = model.furniture_shape == furniture_kind::armchair ||
+                                  model.furniture_shape == furniture_kind::sofa ||
+                                  model.furniture_shape == furniture_kind::prop_cushion ||
+                                  model.furniture_shape == furniture_kind::udp_mattress ||
+                                  ( model.furniture_shape == furniture_kind::bed && index > 0 && index < 4 );
+                fp3d_geometry::udp_solid( furniture, p, faces, 1.f, soft );
+            } else {
+                furniture.begin( fp3d_geometry::primitive::quads );
+                fp3d_geometry::box_faces( furniture, p.x, p.z, p.width, p.depth, p.bottom, p.top,
+                                          faces.side, false, &faces, true, hidden_sides );
+                const auto uv = faces.side.value_or( *unit_uv );
+                const float left = p.x - p.width / 2;
+                const float right = p.x + p.width / 2;
+                const float north = p.z - p.depth / 2;
+                const float south = p.z + p.depth / 2;
+                furniture.normal( 0, -1, 0 );
+                furniture.texcoord( uv.left, uv.top );
+                furniture.point( left, p.bottom, south );
+                furniture.texcoord( uv.left, uv.bottom );
+                furniture.point( left, p.bottom, north );
+                furniture.texcoord( uv.right, uv.bottom );
+                furniture.point( right, p.bottom, north );
+                furniture.texcoord( uv.right, uv.top );
+                furniture.point( right, p.bottom, south );
+                furniture.end();
+            }
             if( rolled ) {
                 constexpr float radians_per_degree = .017453292519943295769f;
                 const float sine = std::sin( part.roll * radians_per_degree );
@@ -3311,13 +3373,16 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         if( !tile.vegetation.empty() ) {
             if( const auto uv = fp3d_materials::lookup_gpu( "$plant:" + tile.vegetation ) ) {
                 const shape plant_type = ( tile.vegetation == "f_lilypad" ||
-                                           tile.vegetation == "f_lotus" || tile.vegetation == "f_plant_seed" ) ? shape::pad :
-                                         !fp3d_models::family() && tile.vegetation.compare( 0, 7, "t_grass" ) == 0 ?
+                                           ( !fp3d_models::undead() && tile.vegetation == "f_lotus" ) || tile.vegetation == "f_plant_seed" ) ? shape::pad :
+                                         !fp3d_models::family() && !fp3d_models::undead() && tile.vegetation.compare( 0, 7, "t_grass" ) == 0 ?
                                          shape::grass : shape::plant;
                 // The original tree sprite has translucent pixels joining its branches.
                 const bool tree = tile.vegetation == tile.terrain &&
                                   tile.vegetation_height >= fp3d_camera::floor_height;
                 model_key plant{ plant_type, plant_type == shape::pad ? 0.f : tile.vegetation_height };
+                if( fp3d_models::undead() && plant_type == shape::plant ) {
+                    plant.param_y = fp3d_models::udp_plant_width( tile.vegetation, tile.vegetation_height );
+                }
                 if( !tree && plant_type != shape::pad &&
                     tile.vegetation.compare( 0, 6, "t_tree" ) != 0 &&
                     tile.vegetation != "f_decorative_tree" && tile.vegetation != "f_mutant_tree_sprout" &&
@@ -3412,36 +3477,30 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                             { rel.x() + left, storey + bottom, rel.y() + south }
                         } }, top - bottom, pickup_edge_color } );
                 }
-                if( furniture.shape == furniture_kind::gap_pot ) {
-                    const std::string plant_art = "$plant:" + furniture.id;
-                    if( const auto foliage = fp3d_materials::lookup_horizons_gpu( plant_art ) ) {
-                        const bool yellow = furniture.id == "f_indoor_plant_y";
-                        model_key plant{ shape::plant, yellow ? .57f : .50f, .57f };
-                        plant.plant_art = plant_art;
-                        if( iris_materials && !preview ) {
-                            plant.iris_terrain_material = iris_materials->resolve(
-                                    fp3d_iris::vegetation_material( furniture.id, false ) ).value_or( -1 );
-                        }
-                        add_instance( plant, foliage, storey + parts[2].top );
-                        ++result.plant_count;
+                const auto crop = [&]() -> fp3d_models::planting {
+                    if( fp3d_models::undead() ) { return fp3d_models::udp_planting( furniture ); }
+                    if( furniture.shape == furniture_kind::gap_pot ) {
+                        return { furniture.id == "f_indoor_plant_y" ? .57f : .50f, .57f, parts[2].top };
                     }
-                }
-                if( furniture.id == "f_planter_seedling" || furniture.id == "f_planter_mature" ||
-                    furniture.id == "f_planter_harvest" ||
-                    furniture.id == "f_planter_unharvested_overgrown" ) {
+                    if( furniture.id == "f_planter_seedling" ) { return { .26f, .47f, parts[1].top }; }
+                    if( furniture.id == "f_planter_mature" ) { return { .52f, .66f, parts[1].top }; }
+                    if( furniture.id == "f_planter_harvest" || furniture.id == "f_planter_unharvested_overgrown" ) {
+                        return { .65f, .66f, parts[1].top };
+                    }
+                    return {};
+                }();
+                if( crop.width > 0 ) {
                     const std::string plant_art = "$plant:" + furniture.id;
-                    if( const auto shoots = fp3d_materials::lookup_gpu( plant_art ) ) {
-                        const bool seedling = furniture.id == "f_planter_seedling";
-                        const bool mature = furniture.id == "f_planter_mature";
-                        const float height = seedling ? .26f : mature ? .52f : .65f;
-                        const float width = seedling ? .47f : .66f;
-                        model_key plant{ shape::plant, height, width };
-                        plant.plant_art = plant_art;
+                    if( const auto shoots = fp3d_materials::lookup_horizons_gpu( plant_art ) ) {
+                        model_key plant = crop.height > 0 ? model_key{ shape::plant, crop.height, crop.width } :
+                                          model_key{ shape::pad, crop.width };
+                        if( crop.height > 0 ) { plant.plant_art = plant_art; }
                         if( iris_materials && !preview ) {
                             plant.iris_terrain_material = iris_materials->resolve(
                                     fp3d_iris::vegetation_material( furniture.id, false ) ).value_or( -1 );
                         }
-                        add_instance( plant, shoots, storey + parts[1].top );
+                        // The ground-card helper has a 15 mm anti-z-fighting bias.
+                        add_instance( plant, shoots, storey + crop.soil - ( fp3d_models::undead() ? .013f : 0.f ) );
                         ++result.plant_count;
                     }
                 }
@@ -7940,6 +7999,21 @@ inline fp3d_iris::material_route resolve_iris_route( const batch &draw, bool opa
     } );
 }
 
+// GPU entities include ordinary actor and item cards as well as vehicle parts.
+// Select their moving receiver independently of the VRM-only player draw.
+// Both caster and vehicle_surface participate in the uniform cache key.
+inline void set_model_receiver( fp3d_iris::uniform_values &frame, iris_caster caster,
+                                bool vehicle_surface, bool uses_actor, bool uses_vehicle )
+{
+    if( uses_actor ) {
+        const bool actor = caster == iris_caster::entity && !vehicle_surface;
+        frame["cata_iris_avatar"] = std::vector<std::int32_t>{ actor ? 1 : 0 };
+    }
+    if( uses_vehicle ) {
+        frame["cata_iris_vehicle"] = std::vector<std::int32_t>{ vehicle_surface ? 1 : 0 };
+    }
+}
+
 inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
         const world_meshes &meshes, const fp3d_iris::shader_layout &vertex,
         const fp3d_iris::shader_layout &fragment, fp3d_iris::uniform_values frame,
@@ -7949,6 +8023,7 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
     const bool model = fp3d_shaderpacks::is_iris_model_program( name );
     const auto frame_alpha = frame.extract( "alphaTestRef" );
     const bool uses_alpha_test = model && fragment.uniforms.count( "alphaTestRef" );
+    const bool uses_actor = model && fragment.uniforms.count( "cata_iris_avatar" );
     const bool uses_vehicle = model && fragment.uniforms.count( "cata_iris_vehicle" );
     const bool uses_wind = vertex.uniforms.count( "cata_iris_plant_exposure" );
     using uniform_key = std::tuple<bool, int, iris_caster, int, std::optional<float>, bool, float, Uint32, bool>;
@@ -8005,11 +8080,7 @@ inline water_draw_binding bind_iris_opaque_draws( const prepared_world &world,
             frame["cata_iris_plant_height"] = std::vector<float>{ draw.iris_plant_height };
         }
         if( model ) {
-            // Vehicle paint and unrelated models can share the same material
-            // number. Their fragment constants must not be coalesced.
-            if( uses_vehicle ) {
-                frame["cata_iris_vehicle"] = std::vector<std::int32_t>{ vehicle_surface ? 1 : 0 };
-            }
+            set_model_receiver( frame, draw.shadow_caster, vehicle_surface, uses_actor, uses_vehicle );
             if( name == "gbuffers_basic" ) {
                 frame["renderStage"] = std::vector<std::int32_t>{ 0 };
             }
@@ -8173,9 +8244,11 @@ inline water_draw_binding bind_iris_weather_draws( const prepared_world &world,
 
 inline void iris_hand_camera( fp3d_iris::uniform_values &frame,
                               const fp3d_player_model::hand_view &view,
-                              fp3d_player_model::avatar_hand side = fp3d_player_model::avatar_hand::right )
+                              std::optional<fp3d_player_model::avatar_hand> side = std::nullopt )
 {
-    auto values = iris_camera_uniforms( view.arm_projection( side ), .02f, 5.f );
+    // The held mesh has already been rotated into grip space. Only the
+    // skinned arms need the additional rotation around each wrist.
+    auto values = iris_camera_uniforms( side ? view.arm_projection( *side ) : view.projection, .02f, 5.f );
     // Match MC_HAND_DEPTH. Retain depth ordering within the grip and keep
     // the hand in front of nearby walls. Leave world lighting and time intact.
     auto &projection = std::get<std::vector<float>>( values.at( "gbufferProjection" ) );

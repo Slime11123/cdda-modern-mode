@@ -92,6 +92,17 @@ bool consume_vehicle_requirements( avatar &who, const requirement_data &requirem
                                    std::vector<item> &used, const itype_id &required_base );
 tripoint_rel_ms project_ground_mount( const vehicle_pose &pose, const point_rel_ms &local );
 vehicle *driven_vehicle( const map &here, const avatar &you );
+// Personal map navigation preference, independent of the vehicle's manual cruise control.
+constexpr int autodrive_min_kmh = 10;
+constexpr int autodrive_max_kmh = 100;
+constexpr int autodrive_default_kmh = 40;
+constexpr int autodrive_step_kmh = 5;
+constexpr bool valid_autodrive_kmh( int kmh )
+{
+    return kmh >= autodrive_min_kmh && kmh <= autodrive_max_kmh && kmh % autodrive_step_kmh == 0;
+}
+int autodrive_kmh( const avatar &you );
+bool set_autodrive_kmh( const map &here, avatar &you, std::uint64_t chassis, int kmh );
 // The preview includes the chassis origin. Only a confirmed route becomes a driving activity.
 std::vector<tripoint_abs_omt> driving_path( map &here, const avatar &you,
         const tripoint_abs_omt &destination );

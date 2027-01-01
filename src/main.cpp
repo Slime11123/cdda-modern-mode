@@ -76,6 +76,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_compositor.h"
 #include "fp3d_multiplayer.h"
+#include "fp3d_eos_directory.h"
 #include "fp3d_menu_demo_worker.inc"
 #include "fp3d_menu_prewarm.h"
 #include "fp3d_menu_startup.h"
@@ -1024,7 +1025,10 @@ int main( int argc, const char *argv[] )
         }
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+        fp3d_eos::set_activity( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ?
+                                fp3d_eos::activity::multiplayer : fp3d_eos::activity::solo );
         const on_out_of_scope close_room( [] {
+            fp3d_eos::set_activity( fp3d_eos::activity::online );
             if( fp3d_multiplayer::session_phase() != fp3d_multiplayer::phase::lobby ) {
                 fp3d_multiplayer::stop();
             }
@@ -1056,6 +1060,9 @@ int main( int argc, const char *argv[] )
         while( !do_turn() ) {}
     }
 
+#if defined(TILES) && defined(ENABLE_FP3D)
+    fp3d_eos::close_directory();
+#endif
     exit_handler( -999 );
     return 0;
 }

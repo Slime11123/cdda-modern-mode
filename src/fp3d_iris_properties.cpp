@@ -707,6 +707,7 @@ static void adapt_photon_model_shadow_receivers( pack_text &pack )
         const char *file;
         std::string_view anchor;
         std::string_view replacement;
+        int count = 1;
     };
     constexpr const char *solid = "program/gbuffers_all_solid.fsh";
     constexpr const char *deferred = "program/d4_deferred_shading.fsh";
@@ -746,21 +747,102 @@ static void adapt_photon_model_shadow_receivers( pack_text &pack )
             if( source == pack.files.end() ) {
                 return false;
             }
-            const auto offset = source->second.find( edit.anchor );
-            if( offset == std::string::npos ||
-                source->second.find( edit.anchor, offset + edit.anchor.size() ) != std::string::npos ) {
+            size_t after = 0;
+            for( int i = 0; i < edit.count; ++i ) {
+                const auto offset = source->second.find( edit.anchor, after );
+                if( offset == std::string::npos ) {
+                    return false;
+                }
+                after = offset + edit.anchor.size();
+            }
+            if( source->second.find( edit.anchor, after ) != std::string::npos ) {
                 return false;
             }
         }
         for( const auto &edit : group ) {
             auto &source = pack.files.at( edit.file );
-            source.replace( source.find( edit.anchor ), edit.anchor.size(), edit.replacement );
+            size_t after = 0;
+            for( int i = 0; i < edit.count; ++i ) {
+                const auto offset = source.find( edit.anchor, after );
+                source.replace( offset, edit.anchor.size(), edit.replacement );
+                after = offset + edit.replacement.size();
+            }
         }
         return true;
     };
     if( !apply_group( edits ) ) {
         return;
     }
+
+    // PCSS samples are offset in undistorted orthographic clip space. Project
+    // the receiver plane into that space for both the blocker search and the
+    // filter. Otherwise the nearest edge of a sloping card occludes the rest
+    // of the same card as the shadow texel grid moves across it. Leave terrain,
+    // translucent materials and unrecognised pack layouts on their own path.
+    constexpr source_edit plane_edits[] = {
+        { pcss, "vec2 blocker_search(vec3 scene_pos,",
+          R"(// Undo the radial distortion at an actual texel centre. The comparison
+// depth is linear on the original plane, not on the distorted shadow map.
+vec2 cata_plane_offset(vec2 uv, vec2 center) {
+    vec2 p = 2.0 * uv - 1.0;
+    float inv = (1.0 - SHADOW_DISTORTION) / max(1e-4, 1.0 - SHADOW_DISTORTION * quartic_length(p));
+    return p * inv - center;
+}
+
+float cata_plane_shadow(vec2 uv, float z, vec2 center, vec2 offset, vec3 slope) {
+    if (slope.z == 0.0) {
+        return texture(shadowtex1, vec3(uv, z + dot(slope.xy, offset)));
+    }
+    // At grazing angles or far from the camera the four neighbours need
+    // different reference depths. Preserve the sampler's bilinear weights.
+    vec2 grid = uv * float(shadow_map_res) - 0.5;
+    vec2 f = fract(grid);
+    float visibility = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 corner = vec2(i & 1, i >> 1);
+        vec2 sample_uv = (floor(grid) + corner + 0.5) * shadow_map_pixel_size;
+        float ref = z + dot(slope.xy, cata_plane_offset(sample_uv, center));
+        vec2 w = mix(1.0 - f, f, corner);
+        visibility += w.x * w.y * texture(shadowtex1, vec3(sample_uv, ref));
+    }
+    return visibility;
+}
+
+vec2 blocker_search(vec3 receiver_slope, vec3 scene_pos,)" },
+        { pcss, "float weight = step(depth, ref_z);",
+          R"(vec2 tap = receiver_slope.z == 0.0 ? offset : cata_plane_offset(
+            (floor(uv * float(shadow_map_res)) + 0.5) * shadow_map_pixel_size, shadow_clip_pos.xy);
+        float weight = step(depth, ref_z + dot(receiver_slope.xy, tap));)" },
+        { pcss, "vec3 shadow_pcf(\n", "vec3 shadow_pcf(\n    vec3 receiver_slope,\n" },
+        { pcss, "texture(shadowtex1, vec3(uv, shadow_screen_pos.z))",
+          "cata_plane_shadow(uv, shadow_screen_pos.z, shadow_clip_pos.xy, offset, receiver_slope)", 2 },
+        { pcss, "step(depth, shadow_screen_pos_translucent.z)",
+          R"(step(depth, shadow_screen_pos_translucent.z + dot(receiver_slope.xy,
+                receiver_slope.z == 0.0 ? offset : cata_plane_offset(
+                    (vec2(texel) + 0.5) * shadow_map_pixel_size, shadow_clip_pos_translucent.xy))))" },
+        { pcss, "    if (avatar_receiver) {\n        edge_factor = vec3(0.0);\n"
+          "        bias *= min(1.0, 0.012 / max(length(bias), 1e-5));\n    }",
+          R"(    vec3 receiver_slope = vec3(0.0);
+    if (avatar_receiver) {
+        edge_factor = vec3(0.0);
+        vec3 n = mat3(shadowModelView) * flat_normal;
+        vec2 proj = vec2(shadowProjection[0].x, shadowProjection[1].y);
+        float nz = (n.z < 0.0 ? -1.0 : 1.0) * max(abs(n.z), 0.05);
+        receiver_slope.xy = -0.5 * SHADOW_DEPTH_SCALE * shadowProjection[2].z * n.xy / (proj * nz);
+        // Cover the remaining bilinear footprint after shadow-map distortion.
+        vec2 center = project_ortho(shadowProjection, transform(shadowModelView, scene_pos)).xy;
+        float d = get_distortion_factor(center);
+        float texel = 2.0 * shadow_map_pixel_size * d * d / ((1.0 - SHADOW_DISTORTION) * abs(proj.x));
+        float footprint = 0.003 + 1.45 * texel * length(n.xy);
+        float limit = 0.006 + 0.07 * abs(n.z);
+        receiver_slope.z = footprint > limit ? 1.0 : 0.0;
+        bias = flat_normal * min(footprint, limit);
+    })" },
+        { pcss, "blocker_search(scene_pos, dither,",
+          "blocker_search(receiver_slope, avatar_receiver ? scene_pos + bias : scene_pos, dither," },
+        { pcss, "vec3 shadow = shadow_pcf(\n", "vec3 shadow = shadow_pcf(\n        receiver_slope,\n" }
+    };
+    apply_group( plane_edits );
 
     // Photon uses its basic program for lines and assumes a constant up
     // normal. Our untextured vehicle paint also goes through this program.

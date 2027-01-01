@@ -2,6 +2,7 @@
 #include "realtime_fling.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_udp_plants.h"
 #include "fp3d_peer_vehicles.h"
 #include "fp3d_scene.h"
 #include "fp3d_interaction.h"
@@ -69,6 +70,7 @@
 #include "veh_type.h"
 #include "vehicle.h"
 #include "realtime_vehicle.h"
+#include "realtime_cabin_sight.h"
 #include "realtime_session.h"
 #include "vpart_position.h"
 #include "weather.h"
@@ -752,6 +754,10 @@ void capture_landscape( scene_snapshot &scene, scene_snapshot *previous )
 
 float plant_height( const std::string &id )
 {
+    if( fp3d_models::undead() ) {
+        const float height = fp3d_models::udp_foliage_height( id );
+        if( height > 0 ) { return height; }
+    }
     constexpr float hydrangea_height = 1.2f;
     if( id == "f_decorative_tree" ) { return 1.95f; }
     if( id == "f_mutant_tree_sprout" ) { return .19f; }
@@ -2773,6 +2779,10 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     };
     std::vector<unsigned char> air_has_creature( skip_uniform_air ?
             ( result.max_z - result.min_z + 1 ) * grid_size * grid_size : 0 );
+    std::optional<realtime::cabin_sight> cabin;
+    if( fresh && realtime && camera_geometry && you.in_vehicle && !blind ) {
+        cabin.emplace( here, you );
+    }
     creatures_by_tile creatures;
     if( fresh && g ) {
         // Native lookup scans NPCs. Do it at occupied positions, not 100k cells.
@@ -2787,7 +2797,11 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
             if( !( perception[index( p )] & visible_bit ) ) {
                 // Around a corner the actor can be visible before the cell
                 // center. Do not expose unrelated items or terrain in that cell.
-                if( realtime && !blind && p.z() == player.z() && you.sees( here, critter ) ) {
+                // The grid mask may still contain our rounded chassis. Use
+                // the same light-independent actor test as capture_sprites.
+                if( realtime && !blind && p.z() == player.z() &&
+                    ( ( realtime::cabin_sight::at( here, &you ) && you.Creature::sees( here, critter, true ) ) ||
+                      you.sees( here, critter ) ) ) {
                     sprite image = describe_creature( critter, you, here, true );
                     if( !image.id.empty() ) {
                         result.sprites.push_back( std::move( image ) );

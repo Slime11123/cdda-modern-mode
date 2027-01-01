@@ -15,6 +15,7 @@ enum class family { none, drill, wrench, hammer, torch, bar };
 
 class builder
 {
+    friend class melee_builder;
     using point = std::array<float, 3>;
     fp3d_geometry::mesh &mesh;
     float scale = .001f;

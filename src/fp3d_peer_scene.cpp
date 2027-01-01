@@ -103,9 +103,12 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
         changed = scene.held_item.has_value();
         scene.held_item.reset();
         scene.held_item_type.clear();
+        scene.hud.held_two_handed.reset();
     } else if( !scene.held_item || scene.held_item_type != held_id ||
-               scene.held_item->variant != icon.variant ) {
+               scene.held_item->variant != icon.variant ||
+               scene.hud.held_two_handed != view.hud.held_two_handed ) {
         scene.held_item_type = held_id;
+        scene.hud.held_two_handed = view.hud.held_two_handed;
         auto &held = scene.held_item.emplace();
         held.kind = fp3d_snapshot::sprite_kind::held_item;
         held.position = scene.origin;
@@ -293,6 +296,7 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
         }
         if( !source.second.empty() ) {
             tile.furniture = fp3d_furniture::describe( source.second );
+            tile.furniture_turns = source.furniture_turns;
             const auto height = vegetation_height( source.second );
             if( height > 0 || source.second == "f_lilypad" ) {
                 tile.vegetation = source.second;
@@ -360,6 +364,12 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
         tile.known = source.remembered ? knowledge::remembered : knowledge::visible;
         if( !source.furniture.empty() ) {
             tile.furniture = fp3d_furniture::describe( source.furniture );
+            tile.furniture_turns = source.furniture_turns;
+            const float height = vegetation_height( source.furniture );
+            if( height > 0 || source.furniture == "f_lilypad" ) {
+                tile.vegetation = source.furniture;
+                tile.vegetation_height = height;
+            }
         }
         // No synthetic roof on an unobserved adjacent cell.
         tile.ceiling_present = !source.remembered && source.covered &&
@@ -559,9 +569,15 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
     }
     scene.collapses = view.collapses;
     if( std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ) {
+        // A rider can cross several cells between two reliable terrain updates.
+        // Only a newer, server-authorized actor sample can supersede that stale
+        // mask for drawing. Do not reveal the cell or grant interaction with it.
+        const bool riding = display.front().flags & ( peer_pose::passenger | peer_pose::driving );
         for( const auto &[id, pose] : view.creatures ) {
             const auto *floor = at( tile_of( pose ) );
-            if( !view.creature_sprite_visible( pose ) || pose.layers.empty() ) {
+            const bool newer_sight = riding && terrain.vehicle_tick && pose.z == terrain.z &&
+                                     std::max( view.creature_tick, pose.motion_tick ) > terrain.vehicle_tick;
+            if( pose.layers.empty() || ( !newer_sight && !view.creature_sprite_visible( pose ) ) ) {
                 continue;
             }
             auto &image = scene.sprites.emplace_back();

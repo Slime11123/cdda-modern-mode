@@ -4114,7 +4114,8 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
     const bool show_prop = !frame_motion.death && !face.sleeping && !trying_to_sleep &&
                            !scene.player_blind && ( first_person || !frame_motion.activities.full_body );
     if( gpu_live_world ) {
-        gpu_live_world->avatar_renderer().select_held_item( show_prop ? scene.held_item_type : std::string{} );
+        gpu_live_world->avatar_renderer().select_held_item( show_prop ? scene.held_item_type : std::string{},
+                scene.hud.held_two_handed );
     }
     const bool replace_avatar = gpu_live_world &&
                                 gpu_live_world->update_player( get_option<std::string>( "FP3D_PLAYER_VRM" ),

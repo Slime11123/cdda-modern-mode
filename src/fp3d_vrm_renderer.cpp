@@ -23,6 +23,7 @@
 
 #include "fp3d_iris_layout.h"
 #include "fp3d_held_tools.h"
+#include "fp3d_melee_models.h"
 #include "fp3d_iris_tangents.h"
 #include "fp3d_mmd_actions.h"
 #include "fp3d_player_model_loader.h"
@@ -125,6 +126,9 @@ struct held_prop {
     std::string id;
     entry selected{};
     fp3d_held_tools::family tool = fp3d_held_tools::family::none;
+    std::optional<bool> two_handed;
+    const fp3d_held_tools::recipe *melee = nullptr;
+    float support_span = 0.f;
     float tool_height = 0.f;
     float string_depth = 0.f;
     float limb_length = 0.f;
@@ -204,10 +208,28 @@ struct held_prop {
         tool_height = 0.f;
         string_depth = limb_length = 0.f;
         backstrap_offset = 0.f;
+        melee = nullptr;
+        support_span = 0.f;
         tool = fp3d_held_tools::builder( mesh ).make( id );
-        if( tool != fp3d_held_tools::family::none ) {
+        using family = fp3d_held_tools::family;
+        if( tool == family::none && !id.empty() ) {
+            melee = fp3d_held_tools::melee_recipe( id );
+            if( melee ) {
+                support_span = fp3d_held_tools::melee_builder( mesh, *melee,
+                               two_handed.value_or( melee->paired ) ).make();
+            }
+        }
+        if( tool != family::none || melee ) {
             for( const auto &vertex : mesh.vertices ) {
                 tool_height = std::max( tool_height, vertex.position[1] );
+            }
+            if( tool == family::hammer || tool == family::bar || tool == family::wrench ) {
+                const bool heavy = id == "hammer_sledge" || id == "hammer_sledge_heavy" ||
+                                   id == "hammer_sledge_short" || id == "wrench_48" ||
+                                   id == "heavy_crowbar" || id == "exodii_prybar" || id == "halligan";
+                if( two_handed.value_or( heavy ) ) {
+                    support_span = std::clamp( tool_height - .128f, .105f, .30f );
+                }
             }
             selected.type = kind::sidearm;
             part.idle_vertices = mesh.vertices.size();
@@ -357,12 +379,15 @@ struct held_prop {
         }
         using action = activity_action;
         const bool bow = selected.type == kind::bow;
-        const bool single = selected.type == kind::sidearm;
+        const bool single = selected.type == kind::sidearm && support_span == 0.f;
         const auto available = [&]( action clip ) {
             return durations[static_cast<unsigned>( clip )] > 0.f;
         };
         if( !input.upper_body || ( !single && input.upper_body == action::aim ) ) {
-            const auto low = bow ? action::bow_low : single ? action::sidearm_idle : action::long_idle;
+            // The low guard has a closed right fist. Sidearm idle extends
+            // the trigger finger through a sword guard and braces the wrist.
+            const auto low = bow ? action::bow_low : single && !melee ? action::sidearm_idle :
+                             action::long_idle;
             const auto clip = input.upper_body ? ( bow ? action::bow_aim : action::long_aim ) : low;
             if( available( clip ) ) {
                 input.upper_body = clip;
@@ -439,12 +464,18 @@ struct camera_bounds {
     }
 };
 
-enum class grip_pose : unsigned { free, slim, handle, thick, drill, pistol, rifle, bow, count };
+enum class grip_pose : unsigned { free, slim, handle, thick, drill, pistol, rifle, bow, paired, count };
 constexpr unsigned grip_count = static_cast<unsigned>( grip_pose::count );
 
 grip_pose select_grip( const held_prop &prop )
 {
     using family = fp3d_held_tools::family;
+    if( prop.support_span > 0.f ) {
+        return grip_pose::paired;
+    }
+    if( prop.melee ) {
+        return prop.melee->mm < 420 ? grip_pose::slim : grip_pose::handle;
+    }
     if( prop.tool == family::drill || prop.id == "welder" || prop.id == "welder_crude" ) {
         return grip_pose::drill;
     }
@@ -1440,6 +1471,8 @@ struct prop_frame {
     float pitch = 0.f;
     float palm = .052f;
     float support_weight = 0.f;
+    bool paired_melee = false;
+    bool free_offhand = false;
     vec3 support{};
     float separation = 0.f;
     float hand_weight = 0.f;
@@ -1464,7 +1497,7 @@ struct prop_frame {
     float raised = 0.f;
     vec3 wrist_offset( bool pmx ) const {
         const float x = palm + support[0];
-        const float y = std::clamp( support[1], -.07f, .13f );
+        const float y = paired_melee ? support[1] : std::clamp( support[1], -.07f, .13f );
         const float reach = x * std::cos( pitch ) - y * std::sin( pitch );
         // Wrist to palm centre in the retargeted low and raised poses.
         const float lateral = pmx ? .029f : .022f * ( 1.f - raised );
@@ -1634,8 +1667,11 @@ void prepare_hands( render_model &mesh, const model &resource, const std::vector
             const bool string = !left && type == grip_pose::bow;
             const bool gun = !left && ( type == grip_pose::rifle || type == grip_pose::pistol );
             const bool trigger = gun || ( !left && type == grip_pose::drill );
-            const bool relaxed = type == grip_pose::free || ( left && !support && !steady && type != grip_pose::bow );
+            const bool paired = type == grip_pose::paired;
+            const bool relaxed = type == grip_pose::free ||
+                                 ( left && !support && !steady && !paired && type != grip_pose::bow );
             const vec3 elbow_axis = left && type == grip_pose::bow ? vec3{ -.18f, .91f, -.36f } :
+                                    paired && left ? vec3{ .59f, .56f, -.58f } :
                                     support ? vec3{ .10f, .87f, -.48f } :
                                     vec3{ -.40f * sign, .71f, -.60f };
             const float radius = gun ? ( type == grip_pose::pistol ? .027f : .023f ) :
@@ -1652,7 +1688,11 @@ void prepare_hands( render_model &mesh, const model &resource, const std::vector
             // Turn the palm up under the fore-end. The sleeve still runs to
             // the elbow and the trigger hand remains on a vertical grip.
             vec4 rotation = identity_rotation;
-            if( support ) {
+            if( paired ) {
+                // Both palms enclose the same shaft, with opposing thumbs.
+                // The forearm retains its own elbow direction.
+                rotation = align_segment( { 0.f, 1.f, 0.f }, { -.575f, .4176f, -.703f } );
+            } else if( support ) {
                 rotation = compose_rotation( { 0.f, 0.f, std::sin( 1.055f ), std::cos( 1.055f ) },
                                               { -.70710678f, 0.f, 0.f, .70710678f } );
             } else if( string ) {
@@ -1929,7 +1969,8 @@ struct gpu_model {
         if( upper != roles.end() && lower != roles.end() ) {
             const auto shoulder = point( upper->second );
             auto desired = target;
-            desired[0] = std::clamp( shoulder[0], .105f, .16f );
+            desired[0] = prop.free_offhand ? shoulder[0] + .045f :
+                         std::clamp( shoulder[0], .105f, .16f );
             fit_arm( resource, right_arm, upper->second, lower->second, right->second,
                      shoulder, point( lower->second ), target, desired, false );
             add_scaled( target, right_arm.wrist_shift, 1.f );
@@ -1938,7 +1979,17 @@ struct gpu_model {
         const auto left_lower = roles.find( "leftLowerArm" );
         const auto left = roles.find( "leftHand" );
         if( left_upper != roles.end() && left_lower != roles.end() && left != roles.end() ) {
-            add_scaled( target, prop.wrist_offset( resource.pmx_rig != nullptr ), 1.f );
+            if( prop.free_offhand ) {
+                // Guard alongside the torso. Keep the free hand away from
+                // the blade and scale the relaxed reach with the avatar.
+                target = point( left_upper->second );
+                const vec3 elbow = point( left_lower->second );
+                const float length = radius_of( difference( target, elbow ) ) +
+                                     radius_of( difference( elbow, point( left->second ) ) );
+                add_scaled( target, { .035f, -.57f, -.45f }, length );
+            } else {
+                add_scaled( target, prop.wrist_offset( resource.pmx_rig != nullptr ), 1.f );
+            }
             fit_arm( resource, left_arm, left_upper->second, left_lower->second, left->second,
                      point( left_upper->second ), point( left_lower->second ), point( left->second ), target, true );
         }
@@ -1968,7 +2019,9 @@ struct gpu_model {
         }
         const float reach = std::clamp( distance, std::abs( u - v ) + .001f, u + v - .001f );
         const float along = ( u * u - v * v + reach * reach ) / ( 2.f * reach );
-        auto pole = ab;
+        // Lower the free elbow instead of copying the long weapon's
+        // outstretched support arm into a one-handed stance.
+        auto pole = left && prop.free_offhand ? vec3{ -.28f, -1.f, .08f } : ab;
         const auto project = [&]( vec3 &p ) {
             add_scaled( p, axis, -( p[0] * axis[0] + p[1] * axis[1] + p[2] * axis[2] ) );
         };
@@ -3162,12 +3215,23 @@ bool player_renderer::update( const std::string &selection, const locomotion_inp
         lowered += ( static_cast<float>( sample.action == activity_action::bow_low ) - lowered ) *
                    sample.weight;
     }
-    if( !s.held.mesh.vertices.empty() && s.held.selected.type == held_prop::kind::long_arm ) {
+    if( s.held.support_span > 0.f && !motion.death && !motion.activities.full_body ) {
+        prop.paired_melee = true;
+        prop.support = { 0.f, s.held.support_span, 0.f };
+        prop.support_weight = 1.f;
+        prop.yaw = -.72f;
+        prop.pitch = -1.08f;
+    } else if( !s.held.mesh.vertices.empty() && s.held.selected.type == held_prop::kind::long_arm ) {
         prop.support = s.held.selected.support;
         prop.support_weight = support;
         prop.raised = raised;
         prop.yaw = -.20f * ( 1.f - raised );
         prop.pitch -= .38f * ( 1.f - raised ) * support;
+    } else if( s.held.melee ) {
+        prop.free_offhand = true;
+        prop.support_weight = support;
+        prop.pitch -= s.held.tool_height > .98f ? 1.04f : .78f;
+        prop.yaw = -.48f;
     } else if( s.held.tool != fp3d_held_tools::family::none ) {
         prop.pitch -= s.held.tool_height > .30f ? .38f : .16f;
     } else if( s.held.selected.type == held_prop::kind::bow ) {
@@ -3468,11 +3532,12 @@ std::optional<matrix4> player_renderer::hand_attachment( avatar_hand hand ) cons
     return hand_pose;
 }
 
-void player_renderer::select_held_item( const std::string &id )
+void player_renderer::select_held_item( const std::string &id, std::optional<bool> two_handed )
 {
     try {
-        if( state_->held.id != id ) {
+        if( state_->held.id != id || state_->held.two_handed != two_handed ) {
             state_->activity_animation.change_held_item();
+            state_->held.two_handed = two_handed;
             state_->held.select( id );
             state_->last_grip_frame = 0;
         }
@@ -3515,7 +3580,8 @@ constexpr float arrow_rest = .036f;
 fp3d_gpu_camera_math::matrix4 hand_view::arm_projection( avatar_hand side ) const
 {
     auto camera = projection;
-    if( side == avatar_hand::right && swing_pitch != 0.f ) {
+    if( ( side == avatar_hand::right || paired_melee ) && swing_pitch != 0.f ) {
+        const auto &pivot = side == avatar_hand::left ? left : right;
         // The palm turns with a raised handle about its side axis. Keep the
         // view-space grip stationary on the same point through the swing.
         const float half = .5f * swing_pitch;
@@ -3525,7 +3591,7 @@ fp3d_gpu_camera_math::matrix4 hand_view::arm_projection( avatar_hand side ) cons
         for( unsigned row = 0; row < 16; row += 4 ) {
             const auto v = rotate_vector( inverse, { m[row], m[row+1], m[row+2] } );
             for( unsigned j = 0; j < 3; ++j ) {
-                m[row+3] += ( m[row+j] - v[j] ) * right[j];
+                m[row+3] += ( m[row+j] - v[j] ) * pivot[j];
                 m[row+j] = v[j];
             }
         }
@@ -3561,9 +3627,9 @@ std::optional<hand_view> player_renderer::first_person_hands( float aspect, floa
     using family = fp3d_held_tools::family;
     const bool empty = held.id.empty();
     const bool long_arm = held.selected.type == held_prop::kind::long_arm;
-    const bool pistol = held.selected.type == held_prop::kind::sidearm &&
+    const bool pistol = !held.melee && held.selected.type == held_prop::kind::sidearm &&
                         held.tool == family::none && !held.mesh.vertices.empty();
-    const bool upright = held.tool == family::bar || held.tool == family::wrench ||
+    const bool upright = held.melee || held.tool == family::bar || held.tool == family::wrench ||
                          held.tool == family::hammer;
     const float reach = std::clamp( strike, 0.f, 1.f );
     const float target = aiming && !empty ? 1.f : 0.f;
@@ -3585,7 +3651,8 @@ std::optional<hand_view> player_renderer::first_person_hands( float aspect, floa
     frame.projection = *camera;
     frame.left_grip = held.selected.type == held_prop::kind::bow;
     frame.prop = !held.mesh.vertices.empty();
-    const float tilt = .42f + std::clamp( ( held.tool_height - .36f ) * 1.45f, 0.f, .48f );
+    const float tilt = .42f + std::clamp( ( held.tool_height - .36f ) * 1.45f, 0.f, .48f ) +
+                       ( held.melee ? std::clamp( ( held.tool_height - .44f ) * .33f, 0.f, .22f ) : 0.f );
     frame.pitch = upright ? -tilt - ( ( thrust ? .74f : 1.16f ) - tilt ) * reach : .08f - .05f * reach;
     frame.swing_pitch = upright ? frame.pitch + .42f : 0.f;
     frame.yaw = -.53f * ( 1.f - .80f * raise ) + .16f * reach;
@@ -3593,7 +3660,18 @@ std::optional<hand_view> player_renderer::first_person_hands( float aspect, floa
                     -.114f + .026f * raise + .066f * reach,
                     -.36f - ( thrust || empty ? .14f : .085f ) * reach };
     frame.left = { -.16f, -.134f, -.37f };
-    if( frame.left_grip ) {
+    if( held.support_span > 0.f ) {
+        frame.paired_melee = true;
+        const bool pole = held.support_span > .22f;
+        frame.yaw = -.686f;
+        const float low = pole ? 1.20f : 1.08f;
+        frame.pitch = -low - ( ( thrust ? 1.46f : 1.68f ) - low ) * reach;
+        frame.swing_pitch = frame.pitch + 1.14f;
+        frame.right = { ( pole ? .176f : .132f ) - .068f * reach,
+                        -.185f + .059f * reach, -.38f - .135f * reach };
+        frame.left = frame.right;
+        add_scaled( frame.left, grip_axes( frame.yaw, frame.pitch, 0.f ).up, held.support_span );
+    } else if( frame.left_grip ) {
         frame.left = { -.162f + .104f * raise, -.143f + .093f * raise, -.56f - .22f * raise };
         frame.yaw = -.51f + .40f * raise;
         frame.pitch = .17f - .034f * raise;

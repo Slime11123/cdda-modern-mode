@@ -1,6 +1,7 @@
 #include "weapon_mode.h"
 #include "creature.h"
 #include "realtime_pull.h"
+#include "realtime_cabin_sight.h"
 #include "realtime_player_status_clock.h"
 #include "realtime_regions.h"
 
@@ -533,6 +534,11 @@ static bool continuous_sight( const Creature &viewer, const map &here,
     const bool guest = player && player != &get_avatar();
     const bool low = guest && ( player->is_crouching() || player->is_prone() ||
                                 ( player->is_running() && player->has_effect( effect_quadruped_full ) ) );
+    const auto *cabin = realtime::cabin_sight::at( here, player );
+    if( cabin && !cabin->clear( to.x() - from.x() + target_x - eye[0],
+                               to.y() - from.y() + target_y - eye[1] ) ) {
+        return false;
+    }
     const double depth = planar_visibility::optical_depth( from.x() + eye[0], from.y() + eye[1],
                          to.x() + target_x, to.y() + target_y, distance, LIGHT_TRANSPARENCY_OPEN_AIR,
     [&]( int x, int y ) {
@@ -545,11 +551,12 @@ static bool continuous_sight( const Creature &viewer, const map &here,
                 ( low && square_dist( from, tile ) == 1 && here.coverage( tile ) >= 30 ) ) {
                 return LIGHT_TRANSPARENCY_SOLID;
             }
-            return cache.transparency_cache[x][y];
+            const float physical = cache.transparency_cache[x][y];
+            return cabin ? cabin->transmission( x, y, physical ) : physical;
         }
         const float vision = cache.vision_transparency_cache[x][y];
         if( player ) {
-            return vision;
+            return cabin ? cabin->transmission( x, y, vision ) : vision;
         }
         // A crouching player's adjacent cover must not blind two other observers.
         const float light = cache.transparency_cache[x][y];

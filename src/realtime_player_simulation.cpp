@@ -3183,14 +3183,17 @@ bool native_player_simulation::guest_approach_tile( avatar &body, map &area,
         ( check_vehicle ? ( !start && !pickup_sequence ) || !check_vehicle( body, area, tile ) :
           !!area.veh_at( tile ) ) ||
         area.dangerous_field_at( tile ) || !sees_tile( body, area, tile ) ||
-        ( pickup_sequence && ( start || ( !check_vehicle && !same_ground_item( body, area, tile, top ) ) ) ) ||
+        ( pickup_sequence && start ) ||
+        ( ( pickup_sequence || corpse_menu ) && !check_vehicle && !same_ground_item( body, area, tile, top ) ) ||
         ( !pickup_sequence && !start && !( area.ter( tile )->open || area.furn( tile )->open ||
                                           area.ter( tile )->close || area.furn( tile )->close ) ) ) {
         return false;
     }
     std::vector<safe_reference<item>> corpses;
     if( corpse_menu ) {
-        if( !pickup_sequence || check_vehicle || body.is_hauling() || body.get_grab_type() != object_type::NONE ) {
+        if( ( !pickup_sequence && !start ) || check_vehicle || body.is_hauling() ||
+            body.get_grab_type() != object_type::NONE ||
+            ( start && ( body.activity || body.in_vehicle || body.is_mounted() ) ) ) {
             return false;
         }
         for( item &entry : area.i_at( tile ) ) {
@@ -3208,10 +3211,12 @@ bool native_player_simulation::guest_approach_tile( avatar &body, map &area,
         }
         remote.stop_travel();
         if( corpse_menu && square_dist( body.pos_abs(), target ) <= 1 ) {
-            // A corpse picker can start at our feet, where a route would be empty.
-            // Publish through take_guest_pickup so it still rechecks the exact stack.
+            // No route is needed at our feet. Direct work must not open the picker.
             if( !can_reach_door( body, area, target ) ) {
                 return false;
+            }
+            if( start ) {
+                return start( body, area, tile );
             }
             remote.pickup_arrival = guest_actor::tile_trip{ target, area.ter( tile ), area.furn( tile ),
                                     0, storage_revision( area, tile ), pickup_sequence, top, {}, {}, std::move( corpses ) };
@@ -4495,7 +4500,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                 ( trip.check_vehicle ? !trip.check_vehicle( body, area, p ) : !!area.veh_at( p ) ) ||
                 area.dangerous_field_at( p ) ||
                 ( !trip.stairs && storage_revision( area, p ) != trip.revision ) ||
-                ( trip.pickup_sequence && !trip.check_vehicle &&
+                ( ( trip.pickup_sequence || !trip.corpses.empty() ) && !trip.check_vehicle &&
                   !same_ground_item( body, area, p, trip.top, trip.corpses ) ) ) {
                 remote.stop_travel();
             }

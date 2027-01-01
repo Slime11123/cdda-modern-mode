@@ -654,6 +654,9 @@ class panel : public cataimgui::window
         size_t pickup_source_index = 0;
         bool pickup_source_changed = false;
         bool reveal_pickup_source = false;
+        std::optional<size_t> reveal_pickup_row;
+        bool collect_pickup_rows = false;
+        std::vector<size_t> pickup_rows;
         std::shared_ptr<fp3d_inventory::placement_receipt> pickup_focus;
         std::map<std::string, SDL_Texture_Ptr> pickup_icons;
         std::optional<ImVec2> marquee_origin;
@@ -1648,6 +1651,12 @@ class panel : public cataimgui::window
                 }
                 clicked = false;
             }
+            if( collect_pickup_rows && !entry.corpse_busy ) {
+                pickup_rows.push_back( index );
+            }
+            if( entry.nearby && reveal_pickup_row == index && !ImGui::IsItemVisible() ) {
+                ImGui::SetScrollHereY();
+            }
             const bool open_corpse = remote && remote->id && peer->corpse_menu_item == remote->id &&
                                      entry.nearby && remote->sprite == "corpse";
             if( open_corpse ) {
@@ -1907,7 +1916,10 @@ class panel : public cataimgui::window
                     }
                 }
                 if( remote ? remote->removable_cell : fp3d_inventory::removable_cell( loc, you, here ) ) {
-                    if( ImGui::MenuItem( wand ? fp3d_ui::text( "Remove mana crystal", "取出魔力结晶" ) :
+                    const bool gas = device.is_valid() && device->tool &&
+                         device->tool->ammo_id.count( ammotype( "weldgas" ) );
+        if( ImGui::MenuItem( gas ? fp3d_ui::text( "Remove gas cylinder", "取出气罐" ) :
+                             wand ? fp3d_ui::text( "Remove mana crystal", "取出魔力结晶" ) :
                                         fp3d_ui::text( "Remove battery", "取出电池" ), nullptr, false, !activity_pending ) ) {
                         if( remote ) {
                             peer->request( index, "eject_cell" );
@@ -3744,7 +3756,25 @@ class panel : public cataimgui::window
                 }
             }
             const bool pickup = nearby;
+            // A guest uses this same list even with classic UI. Leave text
+            // editors, context menus and mouse selection in control of their keys.
+            const bool keyboard_pickup = pickup && live_world &&
+                                         ( pickup_mode || ( peer && ( peer->nearby_pickup || peer->focused ) ) ) &&
+                                         fp3d_compositor::controls() == fp3d_input::mode::original_2d &&
+                                         !activity_pending && !native_prompt_open && !( peer && !peer->pending.empty() ) &&
+                                         !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() &&
+                                         !ImGui::IsMouseDown( ImGuiMouseButton_Left ) && !ImGui::IsDragDropActive() &&
+                                         !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopup );
+            const auto pressed = [&]( const char *action ) {
+                return keyboard_pickup && fp3d_input::peer_shortcut_pressed( "INVENTORY", action ).has_value();
+            };
+            const int step = pressed( "DOWN" ) - pressed( "UP" );
             if( pickup ) {
+                const int source_step = pressed( "RIGHT" ) - pressed( "LEFT" );
+                if( source_step && pickup_sources.size() > 1 ) {
+                    const size_t count = pickup_sources.size();
+                    select_pickup_source( ( pickup_source_index + ( source_step > 0 ? 1 : count - 1 ) ) % count, true );
+                }
                 update_pickup_highlight();
                 pickup_source_buttons();
             }
@@ -3765,6 +3795,8 @@ class panel : public cataimgui::window
                     ImGui::SetNextWindowScroll( ImVec2( 0, 0 ) );
                     pickup_source_changed = false;
                 }
+                pickup_rows.clear();
+                collect_pickup_rows = step && search.empty() && category == 0;
                 ImGui::BeginChild( "##拾取列表", ImVec2( 0, 0 ) );
                 set_inventory_font_scale();
             }
@@ -3888,6 +3920,12 @@ class panel : public cataimgui::window
                     !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopup ) ) {
                     ImGuiListClipper clipper;
                     clipper.Begin( static_cast<int>( indices.size() ) );
+                    if( reveal_pickup_row ) {
+                        const auto row = std::find( indices.begin(), indices.end(), *reveal_pickup_row );
+                        if( row != indices.end() ) {
+                            clipper.IncludeItemByIndex( static_cast<int>( row - indices.begin() ) );
+                        }
+                    }
                     while( clipper.Step() ) {
                         for( int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i ) {
                             item_card( indices[i] );
@@ -3907,6 +3945,10 @@ class panel : public cataimgui::window
                 indices.erase( std::remove_if( indices.begin(), indices.end(), [&]( size_t i ) {
                     return view.entries[i].corpse_busy;
                 } ), indices.end() );
+                if( step && filtering ) {
+                    // Include filtered rows outside the clipper's visible range.
+                    pickup_rows.insert( pickup_rows.end(), indices.begin(), indices.end() );
+                }
                 if( nearby && !indices.empty() && yellow_small_button( fp3d_ui::text( "Pick up all items in this group", "拿取本组全部物品" ) ) ) {
                     if( peer ) {
                         peer->pickup_many( indices );
@@ -3943,6 +3985,20 @@ class panel : public cataimgui::window
                 }
             }
             if( pickup ) {
+                collect_pickup_rows = false;
+                reveal_pickup_row.reset();
+                if( step && !pickup_rows.empty() ) {
+                    const auto current = std::find_if( pickup_rows.begin(), pickup_rows.end(), [&]( size_t id ) {
+                        return selected.count( id );
+                    } );
+                    const auto end = pickup_rows.end();
+                    const auto begin = pickup_rows.begin();
+                    const auto next = step > 0 ?
+                                      ( current == end || std::next( current ) == end ? begin : std::next( current ) ) :
+                                      ( current == begin ? std::prev( end ) : std::prev( current ) );
+                    selected = { *next };
+                    reveal_pickup_row = *next;
+                }
                 const auto chosen = std::find_if( selected.begin(), selected.end(), [&]( size_t index ) {
                     return view.entries[index].nearby && !view.entries[index].corpse_busy;
                 } );
@@ -3954,7 +4010,9 @@ class panel : public cataimgui::window
                         }
                     }
                 }
-                if( chosen != selected.end() && yellow_small_button( fp3d_ui::text( "Pick up selected items", "拿取选中的物品" ) ) ) {
+                if( chosen != selected.end() &&
+                    ( yellow_small_button( fp3d_ui::text( "Pick up selected items", "拿取选中的物品" ) ) ||
+                      pressed( "CONFIRM" ) ) ) {
                     if( peer ) {
                         peer->pickup_selection( view, *chosen, selected );
                     } else {
@@ -4755,8 +4813,8 @@ class panel : public cataimgui::window
             ImGui::Text( fp3d_ui::text( "Stamina %s", "耐力 %s" ), peer ? peer->stamina.c_str() : fp3d_hud::stamina_text( you ).c_str() );
         }
         std::uint64_t live_driver_id() const {
-            if( fp3d_compositor::view_3d() || !tilecontext || !tilecontext->is_valid() ||
-                tilecontext->is_isometric() ) {
+            if( !fp3d_compositor::view_3d() && ( !tilecontext || !tilecontext->is_valid() ||
+                                                  tilecontext->is_isometric() ) ) {
                 return 0;
             }
             if( peer ) {
@@ -4769,6 +4827,36 @@ class panel : public cataimgui::window
             return driven ? driven->realtime_entity_id : 0;
         }
 
+        void map_driving_speed( std::uint64_t chassis ) {
+            const int current = peer ? peer->autodrive_kmh : realtime::autodrive_kmh( you );
+            ImGui::TextWrapped( "%s", fp3d_ui::text( "Autodrive speed limit", "自动驾驶限速" ) );
+            const auto label = []( int kmh ) {
+                return std::to_string( kmh ) + fp3d_ui::text( " km/h", " 公里/小时" );
+            };
+            ImGui::SetNextItemWidth( -1 );
+            if( ImGui::BeginCombo( "##autodrive_kmh", label( current ).c_str() ) ) {
+                for( int kmh = realtime::autodrive_min_kmh; kmh <= realtime::autodrive_max_kmh;
+                     kmh += realtime::autodrive_step_kmh ) {
+                    if( ImGui::Selectable( label( kmh ).c_str(), kmh == current ) && kmh != current ) {
+                        if( peer ) {
+                            peer->autodrive_kmh = kmh;
+                            peer->pending_speed_vehicle = chassis;
+                        } else {
+                            realtime::set_autodrive_kmh( here, you, chassis, kmh );
+                        }
+                    }
+                    if( kmh == current ) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if( ImGui::IsItemHovered() ) {
+                ImGui::SetTooltip( "%s", fp3d_ui::text(
+                    "Saved per driver. You can change it en route. The vehicle slows for turns and obstacles.",
+                    "按角色保存，途中可调。转弯和遇到障碍时会自动减速。" ) );
+            }
+        }
         void map_details() {
             ImGui::TextUnformatted( fp3d_ui::text( "Selected Location", "选中位置" ) );
             const auto selected = std::find_if( map_view.cells.begin(), map_view.cells.end(),
@@ -4947,6 +5035,9 @@ class panel : public cataimgui::window
                     map_radius = fp3d_map::radii[zoom];
                 }
                 map_loaded = false;
+            }
+            if( const auto chassis = live_driver_id() ) {
+                map_driving_speed( chassis );
             }
             if( yellow_button( fp3d_ui::text( "Center on Player", "回到玩家" ) ) ) {
                 map_center = peer ? peer->player : you.pos_abs_omt();

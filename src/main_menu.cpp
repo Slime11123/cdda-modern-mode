@@ -44,6 +44,7 @@
 #include "fp3d_main_menu_buttons.h"
 #include "fp3d_save_preview.h"
 #include "fp3d_multiplayer.h"
+#include "fp3d_eos_directory_ui.h"
 #include "fp3d_admission.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_peer_scene.h"
@@ -161,6 +162,15 @@ extern std::unique_ptr<cataimgui::client> imclient;
 static cata_path multiplayer_name_path()
 {
     return PATH_INFO::config_dir_path() / "multiplayer_player_name.txt";
+}
+
+static std::string saved_multiplayer_name()
+{
+    std::string saved_name;
+    read_from_file_optional( multiplayer_name_path(), [&]( std::istream & stream ) {
+        std::getline( stream, saved_name );
+    } );
+    return fp3d_multiplayer::normalize_name( saved_name );
 }
 
 struct host_selection {
@@ -310,6 +320,7 @@ class multiplayer_preview : public cataimgui::window
                 if( ImGui::RadioButton( fp3d_ui::text( "EOS Room Code", "EOS 房间码" ),
                                        selection == method::eos ) ) {
                     fp3d_multiplayer::select_method( method::eos );
+                    fp3d_multiplayer::start();
                 }
                 ImGui::SameLine();
                 if( ImGui::RadioButton( fp3d_ui::text( "LAN", "局域网" ), selection == method::lan ) ) {
@@ -371,6 +382,7 @@ class multiplayer_preview : public cataimgui::window
                     draw_player_name( false );
                     ImGui::Spacing();
                 }
+                draw_directory( true );
             } else {
                 ImGui::BeginGroup();
             }
@@ -579,6 +591,7 @@ class multiplayer_preview : public cataimgui::window
                     } else {
                         draw_player_name( true );
                     }
+                    draw_directory( false );
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -851,6 +864,64 @@ class multiplayer_preview : public cataimgui::window
             }
         }
 
+        void draw_directory( bool compact ) {
+            if( !fp3d_eos::directory_requested() ) {
+                return;
+            }
+            const auto &list = fp3d_eos::directory();
+            const auto *title = fp3d_ui::text( "EOS Lobby", "EOS 大厅" );
+            ImGui::Separator();
+            if( compact ) {
+                if( !ImGui::CollapsingHeader( title, ImGuiTreeNodeFlags_DefaultOpen ) ) {
+                    return;
+                }
+            } else {
+                ImGui::TextColored( color( world_panel_style::accent ), "%s  %zu%s", title, list.players.size(),
+                                    fp3d_ui::text( "", " 人" ) );
+            }
+            if( saved_name.empty() ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text( "Save a name to replace your temporary nickname.",
+                                    "保存名称可替换大厅临时昵称。" ) );
+            }
+            if( list.retrying || list.players.empty() ) {
+                ImGui::TextWrapped( "%s", fp3d_eos::directory_message() );
+            }
+            if( list.players.empty() ) {
+                return;
+            }
+            ImGui::Checkbox( fp3d_ui::text( "Show in game", "游戏中显示列表" ), &fp3d_eos::show_during_play );
+            const float line = ImGui::GetTextLineHeightWithSpacing();
+            const float height = compact ? std::min( line * 3, line * list.players.size() + 2.f ) :
+                                 std::max( line * 2, ImGui::GetContentRegionAvail().y );
+            if( ImGui::BeginChild( "##eos-directory", ImVec2( 0.f, height ) ) ) {
+                const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                for( const auto &player : list.players ) {
+                    const char *label = fp3d_eos::activity_text( player.playing );
+                    const float x = right - ImGui::CalcTextSize( label ).x;
+                    const auto pos = ImGui::GetCursorScreenPos();
+                    const auto ink = player.self ? color( world_panel_style::accent ) :
+                                     ImGui::GetStyleColorVec4( ImGuiCol_Text );
+                    // Untrusted nicknames are text, never format strings or widget labels.
+                    const float width = x - pos.x - ImGui::GetStyle().ItemSpacing.x;
+                    if( width < ImGui::GetFontSize() * 2.f ) {
+                        ImGui::TextColored( ink, "%s", player.name.c_str() );
+                    } else {
+                        ImGui::PushClipRect( pos, ImVec2( pos.x + width, pos.y + line ), true );
+                        ImGui::TextColored( ink, "%s", player.name.c_str() );
+                        ImGui::PopClipRect();
+                        if( ImGui::IsItemHovered() && ImGui::CalcTextSize( player.name.c_str() ).x > width ) {
+                            ImGui::SetTooltip( "%s", player.name.c_str() );
+                        }
+                        ImGui::SameLine();
+                        ImGui::SetCursorScreenPos( ImVec2( x, pos.y ) );
+                    }
+                    ImGui::TextColored( player.playing == fp3d_eos::activity::online ?
+                                        ImVec4( .52f, .9f, .63f, 1.f ) : ImVec4( .74f, .82f, .92f, 1.f ), "%s", label );
+                }
+            }
+            ImGui::EndChild();
+        }
+
         void draw_members() {
             using namespace world_panel_style;
             const auto &members = fp3d_multiplayer::view().members;
@@ -937,6 +1008,9 @@ class multiplayer_preview : public cataimgui::window
                     stream << name << '\n';
                 }, fp3d_ui::text( "Failed to save player name.", "无法保存玩家名称。" ) ) ) {
                 saved_name = name;
+                if( fp3d_eos::directory_requested() ) {
+                    fp3d_eos::set_directory_name( saved_name );
+                }
             }
             ImGui::EndDisabled();
             if( description && !name.empty() && name == saved_name ) {
@@ -1034,12 +1108,11 @@ static void show_guest_system_menu( multiplayer_preview &panel, action_id reques
 static std::optional<host_selection> show_multiplayer_preview(
     const std::optional<host_selection> &previous )
 {
-    std::string saved_name;
-    read_from_file_optional( multiplayer_name_path(), [&]( std::istream & stream ) {
-        std::getline( stream, saved_name );
-    } );
-    multiplayer_preview panel( saved_name, previous );
+    multiplayer_preview panel( saved_multiplayer_name(), previous );
+    fp3d_eos::browsing_rooms = true;
     const on_out_of_scope clear_chat( [] {
+        fp3d_eos::browsing_rooms = false;
+        fp3d_eos::set_activity( fp3d_eos::activity::online );
         fp3d_compositor::set_peer_session( false, false );
         fp3d_multiplayer::chat::clear();
         if( !is_main_menu_demo_active() ) {
@@ -1057,6 +1130,9 @@ static std::optional<host_selection> show_multiplayer_preview(
         fp3d_multiplayer::tick();
         const bool was_playing = !panel.join_flow.admitted.id.empty();
         panel.join_flow.service();
+        const bool admitted = !panel.join_flow.admitted.id.empty();
+        fp3d_eos::browsing_rooms = !admitted;
+        fp3d_eos::set_activity( admitted ? fp3d_eos::activity::multiplayer : fp3d_eos::activity::online );
         if( !was_playing && !panel.join_flow.admitted.id.empty() ) {
             fp3d_compositor::apply_world_entry_preferences();
         }
@@ -1644,7 +1720,9 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
 #if defined(TILES) && defined(ENABLE_FP3D)
         const auto lobby = fp3d_multiplayer::eos_view().status;
         using fp3d_multiplayer::connection;
-        const char *lobby_status = lobby == connection::connected ?
+        const bool in_directory = !fp3d_eos::directory().players.empty();
+        const char *lobby_status = in_directory ? fp3d_ui::text( "EOS Lobby connected", "已连接 EOS 大厅" ) :
+                                   lobby == connection::connected ?
                                    fp3d_ui::text( "Lobby connected ✔", "已连接大厅 ✔" ) :
                                    lobby == connection::connecting ?
                                    fp3d_ui::text( "Connecting to lobby…", "正在连接大厅…" ) :
@@ -1654,7 +1732,7 @@ void main_menu::print_menu( const catacurses::window &w_open, int iSel, const po
         const int status_x = getmaxx( w_open ) - utf8_width( lobby_status ) - 2;
         if( status_x > width && ( lobby != connection::unavailable ||
                                   fp3d_multiplayer::eos_view().error != fp3d_multiplayer::issue::none ) ) {
-            mvwprintz( w_open, point( status_x, 1 ), lobby == connection::connected ? c_light_green :
+            mvwprintz( w_open, point( status_x, 1 ), in_directory || lobby == connection::connected ? c_light_green :
                        lobby != connection::unavailable ? c_yellow : c_light_red, "%s", lobby_status );
         }
 #endif
@@ -1984,6 +2062,8 @@ bool main_menu::opening_screen()
     world_generator->set_active_world( nullptr );
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_compositor::set_input_context( "MAIN_MENU" );
+    // Only the real game reaches this entry. The backdrop worker exits in main().
+    fp3d_eos::open_directory( saved_multiplayer_name() );
     // A queued world skips the title entirely. Do not spin up a second game
     // while preparing a direct load or a replacement character.
     const bool show_title = queued_world_to_load.empty() && queued_world_for_new_character.empty();

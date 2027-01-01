@@ -226,10 +226,15 @@ TEST_CASE( "fp3d_map_uses_native_travel_confirmation_and_activity_routes", "[fp3
         using namespace std::chrono_literals;
         restore_on_out_of_scope restore_calendar( calendar::turn );
         const std::string outcome = GENERATE( "arrive", "brake", "steer", "cancel", "control",
-                                             "wall", "view", "turn", "blind" );
+                                             "wall", "view", "turn", "blind", "slow", "fast_turn", "fast_wall", "lower" );
+        CAPTURE( outcome );
+        const bool fast = outcome == "fast_turn" || outcome == "fast_wall" || outcome == "lower";
+        const bool turn = outcome == "turn" || outcome == "fast_turn";
+        const bool wall = outcome == "wall" || outcome == "fast_wall";
+        const int wall_x = fast ? 27 : 10;
         const auto origin = here.get_bub( midpoint( project_bounds<coords::ms>( source ) ) );
-        for( int x = -6; x <= 32; ++x ) {
-            for( int y = -6; y <= ( outcome == "turn" ? 32 : 6 ); ++y ) {
+        for( int x = -6; x <= ( fast ? 54 : 32 ); ++x ) {
+            for( int y = -6; y <= ( turn ? 32 : 6 ); ++y ) {
                 here.ter_set( origin + tripoint_rel_ms( x, y, 0 ), ter_id( "t_pavement" ) );
             }
         }
@@ -237,6 +242,7 @@ TEST_CASE( "fp3d_map_uses_native_travel_confirmation_and_activity_routes", "[fp3
         auto *car = here.add_vehicle( vproto_id( "car" ), origin, 0_degrees, 100, 0, false );
         REQUIRE( car );
         on_out_of_scope cleanup( [&] {
+            you.remove_value( "fp3d_autodrive_kmh" );
             you.remove_effect( efftype_id( "blind" ) );
             if( you.in_vehicle ) {
                 here.unboard_vehicle( you.pos_bub( here ) );
@@ -265,11 +271,24 @@ TEST_CASE( "fp3d_map_uses_native_travel_confirmation_and_activity_routes", "[fp3
         auto route = driving_path( here, you, destination );
         REQUIRE( route.size() == 2 );
         REQUIRE( route.back() == source );
-        const auto finish = outcome == "turn" ? destination + tripoint_rel_omt( 0, 1, 0 ) : destination;
-        if( outcome == "turn" ) {
-            route.insert( route.begin(), finish );
+        if( fast ) {
+            route.insert( route.begin(), destination + tripoint_rel_omt::east );
+        }
+        if( turn ) {
+            const auto bend = route.front();
+            route.insert( route.begin(), bend + tripoint_rel_omt::south );
+        }
+        const auto finish = route.front();
+        const auto id = car->realtime_entity_id;
+        REQUIRE( autodrive_kmh( you ) == 40 );
+        CHECK_FALSE( set_autodrive_kmh( here, you, id + 1, 80 ) );
+        CHECK_FALSE( set_autodrive_kmh( here, you, id, 101 ) );
+        if( fast || outcome == "slow" ) {
+            REQUIRE( set_autodrive_kmh( here, you, id, fast ? 100 : 10 ) );
         }
         const auto start = ground_vehicle_pose( *car );
+        // The driver's active map can shift both before departure and while braking.
+        const auto barrier = car->pos_abs() + tripoint_rel_ms( wall_x, 0, 0 );
         you.omt_path = route;
         authority.step( 50ms, {} );
         CHECK( ground_vehicle_pose( *car ).x == start.x );
@@ -277,15 +296,31 @@ TEST_CASE( "fp3d_map_uses_native_travel_confirmation_and_activity_routes", "[fp3
         REQUIRE( begin_autodrive( here, you, route ) );
         REQUIRE( you.activity.id() == activity_id( "ACT_AUTODRIVE" ) );
         REQUIRE_FALSE( car->is_autodriving );
-        if( outcome == "wall" ) {
+        const auto dashboard = fp3d_hud::vehicle_status( you, here, *car );
+        REQUIRE_FALSE( dashboard.status.empty() );
+        CHECK( dashboard.status.front().find( std::to_string( autodrive_kmh( you ) ) ) != std::string::npos );
+        if( fast ) {
+            // Start at 98 km/h, well beyond the old six-tile stopping preview.
+            car->realtime_pose = start;
+            car->realtime_pose->speed = car->velocity = 6100;
+        }
+        if( wall ) {
             for( int y = -6; y <= 6; ++y ) {
-                here.ter_set( origin + tripoint_rel_ms( 10, y, 0 ), ter_id( "t_wall" ) );
+                here.ter_set( here.get_bub( barrier ) + tripoint_rel_ms( 0, y, 0 ), ter_id( "t_wall" ) );
             }
+            REQUIRE( here.ter( here.get_bub( barrier ) ) == ter_id( "t_wall" ) );
         }
         authority.step( 50ms, {} );
         const auto moved = ground_vehicle_pose( *car );
         REQUIRE( moved.x > start.x );
-        CHECK( moved.x - start.x <= 0.25 );
+        if( fast ) {
+            CHECK( moved.speed >= 6100 );
+        }
+        if( outcome == "lower" ) {
+            REQUIRE( set_autodrive_kmh( here, you, id, 10 ) );
+            REQUIRE( you.activity );
+        }
+        CHECK( moved.x - start.x <= ( fast ? 1.39 : 0.25 ) );
         CHECK( moved.y == Approx( start.y ) );
         REQUIRE( you.activity );
         CHECK_FALSE( authority.checkpoint().walking_overmap );
@@ -319,20 +354,39 @@ TEST_CASE( "fp3d_map_uses_native_travel_confirmation_and_activity_routes", "[fp3
             if( outcome == "blind" ) {
                 you.add_effect( efftype_id( "blind" ), 1_hours );
             }
+            double fastest = 0;
             for( int tick = 0; tick < 650 && you.activity; ++tick ) {
                 const auto before = ground_vehicle_pose( *car );
                 authority.step( 50ms, {} );
-                CHECK( ground_vehicle_pose( *car ).x - before.x <= 0.25 );
+                const auto after = ground_vehicle_pose( *car );
+                const double kmh = after.speed * 0.01609344;
+                fastest = std::max( kmh, fastest );
+                // Lowering a limit takes effect at the physical braking rate.
+                if( outcome == "lower" && tick < 23 ) {
+                    CHECK( after.speed <= before.speed );
+                    CHECK( after.speed >= before.speed - 250.001 );
+                } else {
+                    CHECK( kmh <= autodrive_kmh( you ) + 0.001 );
+                    CHECK( after.x - before.x <= autodrive_kmh( you ) / 72.0 + 0.001 );
+                }
+                if( turn && after.heading > 1.0 && after.heading < 75.0 ) {
+                    CHECK( kmh < 12.0 );
+                }
+            }
+            if( outcome == "arrive" ) {
+                CHECK( fastest > 18.0 );
+            } else if( outcome == "slow" ) {
+                CHECK( fastest > 9.0 );
             }
             CHECK( car->velocity == 0 );
-            if( outcome == "wall" ) {
-                CHECK( ground_vehicle_pose( *car ).x < start.x + 9.0 );
-                CHECK( here.ter( origin + tripoint_rel_ms( 10, 0, 0 ) ) == ter_id( "t_wall" ) );
+            if( wall ) {
+                CHECK( ground_vehicle_pose( *car ).x < start.x + wall_x - 1.0 );
+                CHECK( here.ter( here.get_bub( barrier ) ) == ter_id( "t_wall" ) );
             } else if( outcome == "blind" ) {
                 CHECK( car->pos_abs_omt() == source );
             } else {
                 CHECK( car->pos_abs_omt() == finish );
-                if( outcome == "turn" ) {
+                if( turn ) {
                     CHECK( ground_vehicle_pose( *car ).heading == Approx( 90.0 ).margin( 6.0 ) );
                 }
             }

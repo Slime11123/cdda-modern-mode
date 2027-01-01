@@ -47,6 +47,7 @@ struct hand_view {
     float support_roll = 0.f;
     float swing_pitch = 0.f;
     bool left_grip = false;
+    bool paired_melee = false;
     bool prop = false;
 
     fp3d_gpu_camera_math::matrix4 arm_projection( avatar_hand side ) const;
@@ -103,7 +104,7 @@ class player_renderer
         model_features features() const;
         // Current hand in renderer axes relative to the avatar's feet, before placement and display scale.
         std::optional<matrix4> hand_attachment( avatar_hand hand ) const;
-        void select_held_item( const std::string &id );
+        void select_held_item( const std::string &id, std::optional<bool> two_handed = std::nullopt );
         void append_held_mesh( fp3d_geometry::mesh &out, const hand_view *view = nullptr ) const;
         std::optional<hand_view> first_person_hands( float aspect, float strike, bool thrust,
                 bool aiming, bool moving, Uint64 now ) const;

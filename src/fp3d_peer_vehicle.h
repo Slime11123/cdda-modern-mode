@@ -40,6 +40,9 @@ struct vehicle_dashboard {
     std::uint64_t revision = 0;
     bool controls = false;
     std::vector<vehicle_device> devices;
+    // Zero if the server offers no map navigation at this station.
+    int autodrive_kmh = 0;
+    bool navigating = false;
 
     std::optional<int> flight_row( bool up ) const;
     std::vector<fp3d_quick_menu::entry> device_choices( bool wheel ) const;

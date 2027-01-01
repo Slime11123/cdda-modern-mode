@@ -980,7 +980,7 @@ TEST_CASE( "fp3d_hidden_npc_does_not_leak_through_terrain_interaction_hints",
     CHECK( calendar::turn == clock );
     CHECK( you.get_moves() == moves );
 }
-TEST_CASE( "fp3d_tile_dropdown_handles_corpses_in_item_stacks", "[fp3d][context_2d]" )
+TEST_CASE( "fp3d_tile_dropdown_handles_corpses_in_item_stacks", "[fp3d][context_2d][pulp_nearby]" )
 {
     clear_avatar();
     clear_map();
@@ -1005,6 +1005,21 @@ TEST_CASE( "fp3d_tile_dropdown_handles_corpses_in_item_stacks", "[fp3d][context_
         return choice.action == ACTION_SMASH && std::string( choice.label ) == fp3d_ui::text( "Pulp Corpse", "砸碎尸体" );
     } );
     REQUIRE( pulp != choices.end() );
+    const auto is_nearby = []( const auto &choice ) {
+        return choice.visible && choice.enabled && choice.command &&
+               std::string( choice.command ) == "FP3D_PULP_NEARBY";
+    };
+    const auto nearby = std::find_if( choices.begin(), choices.end(), is_nearby );
+    REQUIRE( nearby != choices.end() );
+    CHECK( nearby < butcher );
+    CHECK( std::string( nearby->label ) == fp3d_ui::text( "Pulp all nearby corpses", "砸碎附近全部尸体" ) );
+    const auto target = fp3d_interaction::tile_target( p, you, here );
+    REQUIRE( target );
+    const auto wheel = fp3d_interaction::context_entries( *target, you, here );
+    CHECK( std::any_of( wheel.begin(), wheel.end(), is_nearby ) );
+    CHECK_FALSE( fp3d_interaction::resolve_2d_choice( *nearby, p, you, here ) );
+    REQUIRE( you.activity.id().str() == "ACT_PULP" );
+    you.cancel_activity();
     const auto intent = fp3d_interaction::resolve_2d_choice( *butcher, p, you, here );
     REQUIRE( intent );
     CHECK( intent->action == ACTION_BUTCHER );
@@ -1017,6 +1032,8 @@ TEST_CASE( "fp3d_tile_dropdown_handles_corpses_in_item_stacks", "[fp3d][context_
     here.add_item_or_charges( p, corpse );
     const auto pulped = fp3d_interaction::context_2d_entries( p, you, here );
     CHECK_FALSE( fp3d_interaction::resolve_2d_choice( *pulp, p, you, here ) );
+    CHECK_FALSE( fp3d_interaction::resolve_2d_choice( *nearby, p, you, here ) );
+    CHECK_FALSE( you.activity );
     CHECK( std::any_of( pulped.begin(), pulped.end(), []( const auto &choice ) {
         return choice.action == ACTION_BUTCHER && choice.enabled;
     } ) );

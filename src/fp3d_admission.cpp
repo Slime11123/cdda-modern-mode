@@ -63,6 +63,7 @@
 #include "npc_speech.h"
 #include "realtime_hearing.h"
 #include "realtime_messages.h"
+#include "realtime_cabin_sight.h"
 #include "realtime_vehicle.h"
 #include "vehicle.h"
 #include "current_map.h"
@@ -550,6 +551,10 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             viewer.next_far_tick = tick + ( pressure ? 4 : 3 );
         }
         if( viewer.sent_creatures.z == pos.z() && !viewer.sent_creatures.positions.empty() ) {
+            std::optional<realtime::cabin_sight> cabin;
+            if( viewer.player->in_vehicle ) {
+                cabin.emplace( area, *viewer.player );
+            }
             for( const Creature &who : g->all_creatures() ) {
                 const auto id = who.realtime_entity_id();
                 if( !id || who.is_avatar() || who.is_dead_state() || who.is_hallucination() ||
@@ -787,6 +792,9 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
         out.end_array();
         out.member( "held", hud.held_item_icon.id );
+        if( hud.held_two_handed.has_value() ) {
+            out.member( "held_two_handed", *hud.held_two_handed );
+        }
         const auto sources = realtime::equipped_spell_sources( *viewer.player );
         if( !sources.empty() ) {
             out.member( "spell_sources", sources );

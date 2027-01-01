@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <climits>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -17,6 +18,7 @@
 #include "fp3d_material_worker.h"
 #include "fp3d_atlas_sampling.h"
 #include "fp3d_model_profile.h"
+#include "fp3d_udp_plants.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_view.h"
 #include "json.h"
@@ -749,6 +751,20 @@ TEST_CASE( "fp3d_material_request_groups_preserve_distinct_recipes", "[fp3d][mat
 }
 
 #if defined(_WIN32)
+TEST_CASE( "fp3d_peer_furniture_rotation_rejects_stale_or_hidden_tiles", "[fp3d][mp_map]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view guest;
+    const std::string packet = R"({"base":0,"version":1,"z":0,"cells":[],"storeys":[[4,5,1,"t_floor","f_oven",false,true]],)";
+    CHECK_FALSE( guest.apply_terrain( packet + R"("storey_turns":[[4,5,1,4]]})", true ) );
+    CHECK_FALSE( guest.apply_terrain( packet + R"("storey_turns":[[4,6,1,1]]})", true ) );
+    CHECK_FALSE( guest.apply_terrain( packet + R"("furniture_turns":[[4,5,2]]})", true ) );
+    CHECK_FALSE( guest.apply_terrain( R"({"base":0,"version":1,"z":0,"cells":[],"storeys":[[4,5,1,"t_floor","f_oven",true,true]],"storey_turns":[[4,5,1,2]]})", true ) );
+    REQUIRE( guest.apply_terrain( packet + R"("storey_turns":[[4,5,1,3]]})", true ) );
+    REQUIRE( guest.terrain.storeys.size() == 1 );
+    CHECK( guest.terrain.storeys.begin()->second.furniture_turns == 3 );
+}
+
 TEST_CASE( "fp3d_udp_furniture_keeps_local_profile_after_peer_map_delta",
            "[fp3d][furniture][mp_map]" )
 {
@@ -763,7 +779,9 @@ TEST_CASE( "fp3d_udp_furniture_keeps_local_profile_after_peer_map_delta",
     self.layers = { "player_male" };
     active.store( identify( "UNDEAD_PEOPLE_BASE" ) );
     for( const char *id : { "f_sink", "f_washer", "f_server", "f_fridge", "f_toilet",
-                            "f_mannequin" } ) {
+                            "f_mannequin", "f_planter", "f_planter_seed", "f_planter_mature",
+                            "f_planter_harvest", "f_indoor_plant", "f_indoor_plant_y",
+                            "f_oven", "f_oven", "f_oven", "f_oven" } ) {
         CAPTURE( id );
         const auto local = fp3d_furniture::describe( id );
         REQUIRE( local );
@@ -778,6 +796,8 @@ TEST_CASE( "fp3d_udp_furniture_keeps_local_profile_after_peer_map_delta",
         auto &tile = next[{ 0, 0 }];
         tile.first = "t_floor";
         tile.second = id;
+        const unsigned turns = ( server.version + 1 ) % 4;
+        tile.furniture_turns = turns;
         std::ostringstream data;
         JsonOut out( data );
         out.start_object();
@@ -792,6 +812,7 @@ TEST_CASE( "fp3d_udp_furniture_keeps_local_profile_after_peer_map_delta",
         const auto scene = capture_peer_scene( guest, { self }, false );
         REQUIRE( scene.cells.size() == 1 );
         const auto &remote = scene.cells.front().furniture;
+        CHECK( scene.cells.front().furniture_turns == turns );
         REQUIRE( remote );
         CHECK( remote->id == id );
         CHECK( remote->shape == local->shape );
@@ -853,7 +874,7 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                 const bool placeholder = id.compare( 0, 9, "f_region_" ) == 0 ||
                                          id == "f_null" || id == "f_absence" || id == "f_clear" ||
                                          id == "f_no_item";
-                if( fp3d_models::family() ) { CHECK( placeholder ); }
+                if( fp3d_models::family() || fp3d_models::undead() ) { CHECK( placeholder ); }
                 continue;
             }
             auto &cell = scene.cells.emplace_back();
@@ -883,6 +904,39 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
             prepare( scene );
             REQUIRE( ready() );
             REQUIRE( atlas_slot_count() < 1024 );
+            if( fp3d_models::undead() ) {
+                for( const char *id : { "f_planter", "f_planter_seed", "f_planter_seedling",
+                                        "f_planter_mature", "f_planter_harvest", "f_planter_unharvested_overgrown",
+                                        "f_indoor_plant", "f_indoor_plant_y" } ) {
+                    CAPTURE( id );
+                    const auto model = fp3d_furniture::describe( id );
+                    REQUIRE( model );
+                    const auto crop = fp3d_models::udp_planting( *model );
+                    const auto &parts = fp3d_models::object_parts( model->shape, id );
+                    const bool pot = model->shape == fp3d_furniture::kind::gap_pot;
+                    REQUIRE( parts.size() >= ( pot ? 5u : 20u ) );
+                    if( pot ) {
+                        for( unsigned collar : { 1u, 4u } ) {
+                            CHECK( parts[collar].horizontal );
+                            CHECK( parts[collar].hollow );
+                            CHECK( parts[collar].top > crop.soil );
+                        }
+                    }
+                    const auto dirt = lookup_furniture_gpu( id, pot ? 2 : 1 );
+                    const auto board = lookup_furniture_gpu( id, pot ? 0 : 3 );
+                    REQUIRE( dirt.top );
+                    REQUIRE( board.front );
+                    if( !pot ) { CHECK( dirt.top->bottom < board.front->top ); }
+                    if( model->id == "f_planter" ) {
+                        CHECK( crop.width == 0.f );
+                    } else {
+                        CHECK( crop.soil == parts[pot ? 2 : 1].top );
+                        CHECK( crop.width > 0.f );
+                        CHECK( ( crop.height == 0.f ) == ( model->id == "f_planter_seed" ) );
+                        REQUIRE( lookup_horizons_gpu( "$plant:" + model->id ) );
+                    }
+                }
+            }
             const auto open_box = fp3d_furniture::describe( "f_metal_crate_o" );
             REQUIRE( open_box );
             CHECK( open_box->shape == fp3d_furniture::kind::open_crate );
@@ -893,6 +947,14 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
             }
             // A loaded slot can still be the entire perspective drawing on
             // every face. Check each actual part, including terrain props.
+            std::ofstream audit;
+            if( fp3d_models::undead() && when == SPRING ) {
+                if( const char *dir = std::getenv( "CATA_UNDEAD_KIT_CAPTURE" ) ) {
+                    audit.open( std::string( dir ) + "/models.tsv" );
+                    REQUIRE( audit.is_open() );
+                    audit << "id\trender\tparts\tdistinct_top_front\n";
+                }
+            }
             const auto check_parts = [&]( const std::string &id, fp3d_furniture::kind shape ) {
                 CAPTURE( id );
                 const auto &parts = fp3d_models::object_parts( shape, id );
@@ -905,6 +967,7 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                 const auto entire_sprite = []( const uv_rect &r ) {
                     return ( r.right - r.left ) * 2048 == 59.f && ( r.bottom - r.top ) * 2048 == 59.f;
                 };
+                int distinct = 0;
                 for( unsigned i = 0; i < parts.size(); ++i ) {
                     CAPTURE( i );
                     const auto f = lookup_furniture_gpu( id, i );
@@ -914,6 +977,14 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                     const bool wrapped = entire_sprite( *f.top ) && entire_sprite( *f.front ) &&
                                          entire_sprite( *f.side );
                     CHECK_FALSE( wrapped );
+                    distinct += f.top->left != f.front->left || f.top->top != f.front->top ||
+                                f.top->right != f.front->right || f.top->bottom != f.front->bottom;
+                }
+                if( audit.is_open() ) {
+                    const auto *mode = shape == fp3d_furniture::kind::gap_pot ? "pot+X" :
+                                       shape == fp3d_furniture::kind::planter ? "planter" :
+                                       fp3d_furniture::world_prop( id ) ? "prop" : "furniture";
+                    audit << id << '\t' << mode << '\t' << parts.size() << '\t' << distinct << '\n';
                 }
             };
             for( const auto &c : scene.cells ) {
@@ -921,6 +992,10 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                     check_parts( c.furniture->id, c.furniture->shape );
                 } else if( const auto *prop = fp3d_furniture::world_prop( c.terrain ) ) {
                     check_parts( c.terrain, prop->shape );
+                }
+                if( audit.is_open() && !c.vegetation.empty() ) {
+                    const bool flat = c.vegetation == "f_lilypad" || c.vegetation == "f_plant_seed";
+                    audit << c.vegetation << ( flat ? "\tdecal\t1" : "\tX\t2" ) << "\t-\n";
                 }
             }
             if( fp3d_models::family() ) {
@@ -1122,6 +1197,9 @@ TEST_CASE( "fp3d_native_scene_atlas_across_packs_and_seasons", "[.][fp3d][native
                 split( "f_server", 0, 3 );
                 split( "f_fridge", 0, 2 );
                 split( "f_dishwasher", 0, 2 );
+                split( "t_gas_pump", 5, 4 );
+                split( "t_switchgear_s", 5, 2 );
+                split( "t_sai_box", 2, 1 );
                 CHECK( has_undead_panels( "f_mannequin" ) );
                 const auto head = lookup_furniture_gpu( "f_mannequin", 0 );
                 REQUIRE( head.top );

@@ -50,6 +50,8 @@
 #include "catacharset.h"
 #include "veh_type.h"
 #include "fp3d_input.h"
+#include "fp3d_hotbar.h"
+#include "input.h"
 #include "game.h"
 #include "kill_tracker.h"
 #include "imgui/imgui.h"
@@ -59,6 +61,9 @@
 #include "imgui/imgui_impl_sdlrenderer3.h"
 #include "map.h"
 #include "map_helpers.h"
+#include "creature_tracker.h"
+#include "realtime_vehicle.h"
+#include "vehicle.h"
 #include "panels.h"
 #include "player_helpers.h"
 #include "rng.h"
@@ -1024,6 +1029,76 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         SDL_RenderPresent( renderer.get() );
         return captured;
     };
+    SECTION( "classic pickup navigation selects a row before confirming, locally and as guest" ) {
+        restore_on_out_of_scope restore_manager( inp_mngr );
+        inp_mngr = input_manager();
+        inp_mngr.init();
+        clear_avatar();
+        clear_map();
+        set_time_to_day();
+        map &here = get_map();
+        avatar &you = get_avatar();
+        REQUIRE( fp3d_compositor::controls() == fp3d_input::mode::original_2d );
+        const auto feet = you.pos_bub( here );
+        here.build_map_cache( feet.z(), true );
+        here.update_visibility_cache( feet.z() );
+        const auto rock = here.add_item_or_charges_ret_loc( feet, item( itype_id( "rock" ) ) );
+        const auto needle = here.add_item_or_charges_ret_loc( feet, item( itype_id( "needle_bone" ) ) );
+        REQUIRE( rock );
+        REQUIRE( needle );
+        const auto press = [&]( ImGuiKey key ) {
+            io.AddKeyEvent( key, true );
+            draw();
+            io.AddKeyEvent( key, false );
+            draw();
+        };
+        SECTION( "local world and host panel" ) {
+            view.inventory.reset();
+            view.menu = fp3d_modern_ui::open_realtime( you, here, -1, std::nullopt, true );
+            draw();
+            draw();
+            press( ImGuiKey_DownArrow );
+            press( ImGuiKey_J );
+            press( ImGuiKey_K );
+            CHECK_FALSE( fp3d_modern_ui::take_realtime_operation( *view.menu ) );
+            press( ImGuiKey_Enter );
+            const auto result = fp3d_modern_ui::take_realtime_operation( *view.menu );
+            REQUIRE( result );
+            const auto &op = std::get<fp3d_inventory::operation>( *result );
+            CHECK( op.kind == fp3d_inventory::operation_kind::pickup );
+            REQUIRE( op.items.size() == 1 );
+            CHECK( op.items.front().first == needle );
+        }
+        SECTION( "guest G request and host-authorized pickup" ) {
+            avatar guest;
+            guest.set_body();
+            guest.normalize();
+            guest.setpos( here, feet );
+            REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+            fp3d_inventory::hotbar bar;
+            const fp3d_inventory::scoped_hotbar use( bar );
+            inventory_session server;
+            view.inventory.reset();
+            view.pickup_request = 12;
+            view.inventory_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 2 );
+            view.receive_inventory( server.handle( guest, here, "quick_pickup:12" ) );
+            REQUIRE( view.inventory );
+            REQUIRE( view.inventory->nearby_pickup );
+            REQUIRE( view.menu );
+            draw();
+            draw();
+            press( ImGuiKey_J );
+            press( ImGuiKey_DownArrow );
+            REQUIRE( view.inventory->pending.empty() );
+            press( ImGuiKey_Enter );
+            REQUIRE( view.inventory->pending.find( "pickup_many" ) != std::string::npos );
+            server.next_request = {};
+            server.handle( guest, here, view.inventory->pending );
+            CHECK_FALSE( rock );
+            CHECK( needle );
+            CHECK( guest.pos_bub( here ) == feet );
+        }
+    }
     SECTION( "cable paging retains its own invocation until the new page arrives" ) {
         view.inventory.reset();
         auto &offer = view.selection_offer;
@@ -1098,7 +1173,8 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         draw();
         const auto page = draw();
         CHECK( page.find( "Character Equipment" ) != std::string::npos );
-        CHECK( page.find( "Drop Items" ) != std::string::npos );
+        CHECK( page.find( "Drop Items" ) == std::string::npos );
+        CHECK( page.find( "Drag here to drop at your feet" ) != std::string::npos );
         CHECK( page.find( "Crafting" ) == std::string::npos );
         CHECK( page.find( "Missions" ) == std::string::npos );
     }
@@ -1171,6 +1247,46 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         const auto categories = draw();
         CHECK( categories.find( "1 selected" ) != std::string::npos );
         CHECK( categories.find( "Carried" ) == std::string::npos );
+    }
+    SECTION( "the guest map speed picker binds the chosen limit to the current driver" ) {
+        override_option view_mode( "FP3D_VIEW", "2d" );
+        GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+        tileset_cache cache;
+        restore_on_out_of_scope restore_tiles( tilecontext );
+        tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+        tilecontext->load_tileset( "retrodays", false, false, false );
+        REQUIRE( tilecontext->is_valid() );
+        snapshot->page = 4;
+        snapshot->revision = 1;
+        snapshot->aboard = true;
+        snapshot->player = tripoint_abs_omt( 21, 32, 0 );
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        const auto label = fp3d_ui::text( "Autodrive speed limit", "自动驾驶限速" );
+        CHECK( draw().find( label ) == std::string::npos );
+        snapshot->driver_vehicle = 419;
+        REQUIRE( draw().find( label ) != std::string::npos );
+        const auto active_window = []( std::string_view name ) -> ImGuiWindow * {
+            for( auto *candidate : GImGui->Windows ) {
+                if( candidate->Active && std::string_view( candidate->Name ).find( name ) != std::string_view::npos ) {
+                    return candidate;
+                }
+            }
+            return nullptr;
+        };
+        auto *sidebar = active_window( fp3d_ui::text( "/Map Markers", "/地图标记" ) );
+        REQUIRE( sidebar );
+        ImGui::ActivateItemByID( sidebar->GetID( "##autodrive_kmh" ) );
+        draw();
+        draw();
+        auto *picker = active_window( "##Combo_" );
+        REQUIRE( picker );
+        ImGui::ActivateItemByID( picker->GetID( fp3d_ui::text( "45 km/h", "45 公里/小时" ) ) );
+        draw();
+        CHECK( snapshot->autodrive_kmh == 45 );
+        CHECK( snapshot->pending_speed_vehicle == 419 );
+        CHECK_FALSE( snapshot->destination );
+        view.menu.reset();
     }
     SECTION( "guest map wheel updates the requested atlas without moving the selection" ) {
         snapshot->page = 4;
@@ -1569,13 +1685,16 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
             self.chassis = view.dashboard.vehicle_id = 876;
             view.dashboard.controls = true;
             view.dashboard.revision = 52;
+            view.hud.driving.emplace().controlling = true;
             activate( content, "Vehicle Controls" );
             view.service_menu( "" );
             REQUIRE( view.device_menu );
             CHECK_FALSE( view.target );
             CHECK_FALSE( view.inventory );
             REQUIRE( view.menu );
-            CHECK( draw().find( "Let go of controls" ) != std::string::npos );
+            const auto status = draw();
+            CHECK( status.find( "Stop driving" ) != std::string::npos );
+            CHECK( status.find( "Devices" ) != std::string::npos );
             ++view.dashboard.revision;
             view.service_menu( "" );
             CHECK_FALSE( view.device_menu );
@@ -1701,6 +1820,58 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         CHECK( popup_opacity( value ) > window_opacity( value ) );
     }
     CHECK( window_opacity( maximum + 1 ) == window_opacity( maximum ) );
+    SECTION( "3D navigation uses the live driver for local and guest maps" ) {
+        auto &tracker = get_creature_tracker();
+        const bool previous = tracker.continuous_projection();
+        tracker.set_continuous_projection( true );
+        on_out_of_scope reset( [&] {
+            if( you.in_vehicle ) {
+                here.unboard_passenger( you, you.pos_bub( here ) );
+            }
+            you.controlling_vehicle = false;
+            clear_vehicles();
+            tracker.set_continuous_projection( previous );
+        } );
+        vehicle *car = here.add_vehicle( vproto_id( "car" ), tripoint_bub_ms( 65, 65, 0 ),
+                                         0_degrees, 100, 0 );
+        REQUIRE( car );
+        const auto controls = car->get_avail_parts( "CONTROLS" );
+        REQUIRE( controls.begin() != controls.end() );
+        here.board_vehicle( ( *controls.begin() ).pos_bub( here ), &you );
+        you.controlling_vehicle = true;
+        car->engine_on = true;
+        REQUIRE( realtime::driven_vehicle( here, you ) == car );
+        car->realtime_entity_id = 419;
+        fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
+        for( const std::string mode : { "first_person", "third_person", "overhead" } ) {
+            CAPTURE( mode );
+            fp3d_compositor::restore_view_mode( mode );
+            fp3d_compositor::apply_modes( true, true );
+            fp3d_compositor::set_input_context( "REALTIME_PANEL" );
+            REQUIRE( fp3d_compositor::view_3d() );
+            REQUIRE( fp3d_input::vehicle_controls_at( you, here ) == car );
+            const auto check_map = [&]( cataimgui::window &panel ) {
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui_ImplSDL3_NewFrame();
+                ImGui::NewFrame();
+                ImGui::LogToBuffer();
+                panel.draw();
+                const std::string text = GImGui->LogBuffer.c_str();
+                ImGui::LogFinish();
+                ImGui::Render();
+                CHECK( text.find( fp3d_ui::text( "Autodrive speed limit", "自动驾驶限速" ) ) != std::string::npos );
+            };
+            check_map( *fp3d_modern_ui::open_realtime( you, here, 4 ) );
+            auto snapshot = std::make_shared<fp3d_multiplayer::inventory_snapshot>();
+            snapshot->page = 4;
+            snapshot->revision = 1;
+            snapshot->aboard = true;
+            snapshot->driver_vehicle = car->realtime_entity_id;
+            snapshot->player = car->pos_abs_omt();
+            check_map( *fp3d_modern_ui::open_peer_inventory( snapshot, &renderer ) );
+        }
+        return;
+    }
     SECTION( "survival map wheel reaches the canvas in every camera mode" ) {
         fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
         for( const std::string mode : { "2d", "first_person", "third_person", "overhead" } ) {

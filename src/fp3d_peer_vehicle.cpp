@@ -1101,15 +1101,20 @@ void vehicle_session::publish( avatar &viewer, map &area, JsonOut &out, const fp
     }
     const auto &status = *hud.driving;
     auto devices = devices_for( *car, area, viewer );
+    const int kmh = status.controlling && !car->is_flying_in_air() ? realtime::autodrive_kmh( viewer ) : 0;
+    const bool navigating = kmh && fp3d_interaction::navigating( viewer );
     if( !station || station->resolve( viewer, area ) != car ||
         current.vehicle_id != car->realtime_entity_id ||
-        current.controls != status.controlling || devices != current.devices ) {
+        current.controls != status.controlling || devices != current.devices ||
+        current.navigating != navigating || ( current.autodrive_kmh == 0 ) != ( kmh == 0 ) ) {
         ++current.revision;
         current.vehicle_id = car->realtime_entity_id;
         current.controls = status.controlling;
         current.devices = std::move( devices );
         station = target;
     }
+    current.autodrive_kmh = kmh;
+    current.navigating = navigating;
     out.member( "dashboard" );
     out.start_object();
     out.member( "id", current.vehicle_id );
@@ -1119,6 +1124,10 @@ void vehicle_session::publish( avatar &viewer, map &area, JsonOut &out, const fp
     out.member( "cruise", status.cruise );
     out.member( "fraction", status.speed_fraction );
     out.member( "controlling", status.controlling );
+    if( kmh ) {
+        out.member( "autodrive_kmh", kmh );
+        out.member( "navigating", navigating );
+    }
     out.member( "status", status.status );
     // Leave the device rows backward compatible. Bind flight controls to the
     // same revision-checked rows as the device menu, never to translated text.
@@ -1239,6 +1248,12 @@ bool vehicle_dashboard::read( const JsonObject &hud, fp3d_hud::data &data )
     status.speed_fraction = obj.get_float( "fraction" );
     status.controlling = obj.get_bool( "controlling" );
     next.controls = status.controlling;
+    next.autodrive_kmh = obj.get_int( "autodrive_kmh", 0 );
+    next.navigating = obj.get_bool( "navigating", false );
+    if( ( next.autodrive_kmh && ( !next.controls || !realtime::valid_autodrive_kmh( next.autodrive_kmh ) ) ) ||
+        ( next.navigating && !next.autodrive_kmh ) ) {
+        return false;
+    }
     if( !next.vehicle_id || !next.revision || !std::isfinite( status.speed_fraction ) ||
         status.speed_fraction < 0.f || status.speed_fraction > 1.f || status.name.size() > 512 ||
         status.speed.size() > 128 || status.cruise.size() > 128 ) {
