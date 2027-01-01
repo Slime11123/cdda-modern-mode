@@ -57,7 +57,6 @@
 #include "fp3d_identity.h"
 #include "json.h"
 #include <sstream>
-#include <SDL3_image/SDL_image.h>
 #include "cata_imgui.h"
 #include "imgui/imgui.h"
 #include "world_panel_style.h"
@@ -192,14 +191,13 @@ class multiplayer_preview : public cataimgui::window
                 }
                 if( world->world_saves.empty() ) {
                     saves.push_back( { name, name + fp3d_ui::text( " / New character", " / 新建角色" ),
-                                       {}, std::nullopt } );
+                                       std::nullopt } );
                 }
                 for( const save_t &save : world->world_saves ) {
                     if( MAP_SHARING::isSharing() && save.decoded_name() != MAP_SHARING::getUsername() ) {
                         continue;
                     }
-                    saves.push_back( { name, name + " / " + save.decoded_name(),
-                                       world->folder_path() / ( save.base_path() + ".preview.png" ), save } );
+                    saves.push_back( { name, name + " / " + save.decoded_name(), save } );
                 }
             }
             // A cancelled creation/load recreates the panel. Restore by identity, never by list row.
@@ -257,9 +255,7 @@ class multiplayer_preview : public cataimgui::window
                 return false;
             }
             if( fp3d_multiplayer::view().pending ) {
-                if( fp3d_multiplayer::is_direct() ) {
-                    fp3d_multiplayer::leave();
-                }
+                fp3d_multiplayer::leave();
                 return false;
             }
             if( fp3d_multiplayer::view().code.empty() ) {
@@ -354,6 +350,8 @@ class multiplayer_preview : public cataimgui::window
             if( !in_room ) {
                 save_picker_open = false;
                 chosen_save = -1;
+                received_preview.reset();
+                preview.reset();
                 thumbnail.reset();
             }
             const bool ready = !lobby.pending &&
@@ -382,7 +380,6 @@ class multiplayer_preview : public cataimgui::window
                     draw_player_name( false );
                     ImGui::Spacing();
                 }
-                draw_directory( true );
             } else {
                 ImGui::BeginGroup();
             }
@@ -403,7 +400,7 @@ class multiplayer_preview : public cataimgui::window
 
             ImGui::TextColored( color( accent ), "%s", in_room ?
                                 fp3d_ui::text( "Room", "房间" ) : fp3d_ui::text( "Rooms", "房间列表" ) );
-            const float footer = rows * ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y;
+            const float footer = ( in_room ? 1 : rows ) * ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y;
             const float list_height = std::max( ImGui::GetTextLineHeightWithSpacing() * 4.f,
                                                ImGui::GetContentRegionAvail().y - footer );
             ImGui::PushStyleColor( ImGuiCol_ChildBg, color( inset ) );
@@ -411,6 +408,10 @@ class multiplayer_preview : public cataimgui::window
                 ImGui::Spacing();
                 if( in_room ) {
                     draw_room();
+                    draw_room_preview();
+                    if( lobby.host && direct && !lan ) {
+                        draw_local_addresses();
+                    }
                     if( !side_by_side ) {
                         ImGui::Separator();
                         draw_members();
@@ -591,7 +592,6 @@ class multiplayer_preview : public cataimgui::window
                     } else {
                         draw_player_name( true );
                     }
-                    draw_directory( false );
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -603,7 +603,6 @@ class multiplayer_preview : public cataimgui::window
         struct save_entry {
             std::string world;
             std::string label;
-            cata_path image;
             std::optional<save_t> character;
         };
         std::vector<save_entry> saves;
@@ -623,6 +622,8 @@ class multiplayer_preview : public cataimgui::window
         int chosen_save = -1;
         bool show_characters = false;
         bool save_picker_open = false;
+        std::shared_ptr<const std::string> received_preview;
+        std::optional<fp3d_save_preview::room_preview> preview;
         SDL_Texture_Ptr thumbnail;
 
         static const char *lobby_error( fp3d_multiplayer::issue error ) {
@@ -656,15 +657,69 @@ class multiplayer_preview : public cataimgui::window
         void select_save( std::size_t index ) {
             chosen_save = static_cast<int>( index );
             save_picker_open = false;
-            thumbnail.reset();
-            if( saves[index].character && imclient ) {
-                SDL_Surface_Ptr image( IMG_Load( saves[index].image.generic_u8string().c_str() ) );
-                SDL_Surface_Ptr rgb( image ? SDL_ConvertSurface( image.get(),
-                                     SDL_PIXELFORMAT_RGB24 ) : nullptr );
-                if( rgb ) {
-                    thumbnail.reset( SDL_CreateTextureFromSurface( imclient->sdl_renderer.get(), rgb.get() ) );
+            const auto &entry = saves[index];
+            const WORLD *world = world_generator->get_world( entry.world );
+            if( !world ) {
+                chosen_save = -1;
+                preview.reset();
+                thumbnail.reset();
+                fp3d_multiplayer::choose_save( {} );
+                return;
+            }
+            preview = fp3d_save_preview::for_room( *world, entry.character );
+            thumbnail = preview->texture();
+            fp3d_multiplayer::choose_save( entry.world, preview->encode() );
+        }
+
+        void draw_local_addresses() {
+            const std::string local = fp3d_lan::addresses();
+            if( !local.empty() ) {
+                ImGui::TextWrapped( "%s", fp3d_ui::text( "Local addresses (share the one on your LAN):",
+                                    "本机地址（分享和朋友在同一局域网的那条）：" ) );
+                ImGui::TextUnformatted( local.c_str() );
+                if( ImGui::Button( fp3d_ui::text( "Copy local addresses", "复制本机地址" ) ) ) {
+                    ImGui::SetClipboardText( local.c_str() );
                 }
             }
+        }
+
+        void draw_room_preview() {
+            const auto &room = fp3d_multiplayer::view();
+            if( !room.host && received_preview != join_flow.save_preview ) {
+                received_preview = join_flow.save_preview;
+                preview = received_preview ? fp3d_save_preview::room_preview::decode( *received_preview ) :
+                          std::nullopt;
+                thumbnail = preview ? preview->texture() : SDL_Texture_Ptr{};
+            }
+            if( !preview || ( !room.host && room.save_label != preview->world ) ) {
+                return;
+            }
+            ImGui::Separator();
+            const bool wide = ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * 28.f;
+            ImGui::PushStyleVar( ImGuiStyleVar_CellPadding, ImVec2( ImGui::GetFontSize() * .4f, 4.f ) );
+            const bool visible = ImGui::BeginTable( "##room-preview", wide ? 2 : 1,
+                                                   ImGuiTableFlags_SizingStretchSame );
+            ImGui::PopStyleVar();
+            if( !visible ) {
+                return;
+            }
+            ImGui::TableNextColumn();
+            if( thumbnail ) {
+                const auto &info = *preview;
+                const float width = ImGui::GetContentRegionAvail().x;
+                const float scale = std::min( width / info.width, 240.f / info.height );
+                ImGui::SetCursorPosX( ImGui::GetCursorPosX() + ( width - info.width * scale ) * .5f );
+                ImGui::Image( reinterpret_cast<ImTextureID>( thumbnail.get() ),
+                              ImVec2( info.width * scale, info.height * scale ) );
+            } else {
+                ImGui::TextDisabled( "%s", fp3d_ui::text( "No save screenshot.", "暂无存档截图。" ) );
+            }
+            if( !preview->character.empty() ) {
+                ImGui::TextWrapped( fp3d_ui::text( "Character: %s", "角色：%s" ), preview->character.c_str() );
+            }
+            ImGui::TableNextColumn();
+            preview->draw_details();
+            ImGui::EndTable();
         }
 
         void draw_room() {
@@ -770,17 +825,6 @@ class multiplayer_preview : public cataimgui::window
                 }
                 return;
             }
-            if( lobby.host && thumbnail ) {
-                float w = 0.f;
-                float h = 0.f;
-                if( SDL_GetTextureSize( thumbnail.get(), &w, &h ) && w > 0.f && h > 0.f ) {
-                    const float scale = std::min( ImGui::GetContentRegionAvail().x / w, 220.f / h );
-                    ImGui::Image( reinterpret_cast<ImTextureID>( thumbnail.get() ), ImVec2( w * scale, h * scale ) );
-                }
-            } else {
-                ImGui::TextDisabled( "%s", lobby.host ? fp3d_ui::text( "No save screenshot.", "暂无存档截图。" ) :
-                                     fp3d_ui::text( "Save screenshot is local to the host.", "存档截图只在房主端显示。" ) );
-            }
             if( lobby.host ) {
                 const char *label = chosen_save >= 0 ? saves[chosen_save].label.c_str() :
                                     fp3d_ui::text( "Select a Modern Real-Time save", "选择现代实时存档" );
@@ -801,7 +845,6 @@ class multiplayer_preview : public cataimgui::window
                             if( ImGui::Selectable( saves[index].label.c_str(),
                                                    chosen_save == static_cast<int>( index ) ) ) {
                                 select_save( index );
-                                fp3d_multiplayer::choose_save( saves[index].world );
                             }
                             ImGui::PopID();
                         }
@@ -813,11 +856,19 @@ class multiplayer_preview : public cataimgui::window
                     ImGui::TextDisabled( "%s", fp3d_ui::text( "No Modern Real-Time saves.", "没有现代实时存档。" ) );
                 }
             } else {
-                ImGui::TextWrapped( "%s", lobby.save_label.empty() ?
-                                    fp3d_ui::text( "Waiting for the host to select a save.", "等待房主选择存档。" ) :
-                                    lobby.save_label.c_str() );
-                ImGui::BeginDisabled( !join_flow.ready() || lobby.save_label.empty() ||
-                                      lobby.pending || join_flow.waiting );
+                if( !lobby.members.empty() &&
+                    lobby.members.front().connection_id.empty() ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Syncing host details. If this persists, check that both PCs use the same updated build.",
+                                        "正在同步房主信息。若一直未完成，请确认双方使用同一修复版。" ) );
+                } else if( join_flow.selected_save().empty() ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Waiting for the host to select a save.", "等待房主选择存档。" ) );
+                } else {
+                    ImGui::TextWrapped( "%s", join_flow.selected_save().c_str() );
+                    if( !join_flow.ready() ) {
+                        ImGui::TextDisabled( "%s", fp3d_ui::text( "Waiting for the host to enter the game.", "等待房主进入游戏。" ) );
+                    }
+                }
+                ImGui::BeginDisabled( !join_flow.can_join() );
                 if( ImGui::Button( fp3d_ui::text( "Join game", "加入游戏" ), ImVec2( -1.f, 0.f ) ) ) {
                     show_characters = false;
                     join_flow.request();
@@ -845,17 +896,6 @@ class multiplayer_preview : public cataimgui::window
             if( fp3d_multiplayer::is_direct() ) {
                 ImGui::Text( "%s: %s", lobby.host ? fp3d_ui::text( "TCP port", "TCP 端口" ) :
                              fp3d_ui::text( "Host address", "房主地址" ), lobby.code.c_str() );
-                if( lobby.host ) {
-                    const std::string local = fp3d_lan::addresses();
-                    if( !local.empty() ) {
-                        ImGui::TextWrapped( "%s", fp3d_ui::text( "Local addresses (share the one on your LAN):",
-                                            "本机地址（分享和朋友在同一局域网的那条）：" ) );
-                        ImGui::TextUnformatted( local.c_str() );
-                        if( ImGui::Button( fp3d_ui::text( "Copy local addresses", "复制本机地址" ) ) ) {
-                            ImGui::SetClipboardText( local.c_str() );
-                        }
-                    }
-                }
                 return;
             }
             ImGui::Text( "%s: %s", fp3d_ui::text( "Room code", "房间码" ), lobby.code.c_str() );
@@ -864,71 +904,13 @@ class multiplayer_preview : public cataimgui::window
             }
         }
 
-        void draw_directory( bool compact ) {
-            if( !fp3d_eos::directory_requested() ) {
-                return;
-            }
-            const auto &list = fp3d_eos::directory();
-            const auto *title = fp3d_ui::text( "EOS Lobby", "EOS 大厅" );
-            ImGui::Separator();
-            if( compact ) {
-                if( !ImGui::CollapsingHeader( title, ImGuiTreeNodeFlags_DefaultOpen ) ) {
-                    return;
-                }
-            } else {
-                ImGui::TextColored( color( world_panel_style::accent ), "%s  %zu%s", title, list.players.size(),
-                                    fp3d_ui::text( "", " 人" ) );
-            }
-            if( saved_name.empty() ) {
-                ImGui::TextWrapped( "%s", fp3d_ui::text( "Save a name to replace your temporary nickname.",
-                                    "保存名称可替换大厅临时昵称。" ) );
-            }
-            if( list.retrying || list.players.empty() ) {
-                ImGui::TextWrapped( "%s", fp3d_eos::directory_message() );
-            }
-            if( list.players.empty() ) {
-                return;
-            }
-            ImGui::Checkbox( fp3d_ui::text( "Show in game", "游戏中显示列表" ), &fp3d_eos::show_during_play );
-            const float line = ImGui::GetTextLineHeightWithSpacing();
-            const float height = compact ? std::min( line * 3, line * list.players.size() + 2.f ) :
-                                 std::max( line * 2, ImGui::GetContentRegionAvail().y );
-            if( ImGui::BeginChild( "##eos-directory", ImVec2( 0.f, height ) ) ) {
-                const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-                for( const auto &player : list.players ) {
-                    const char *label = fp3d_eos::activity_text( player.playing );
-                    const float x = right - ImGui::CalcTextSize( label ).x;
-                    const auto pos = ImGui::GetCursorScreenPos();
-                    const auto ink = player.self ? color( world_panel_style::accent ) :
-                                     ImGui::GetStyleColorVec4( ImGuiCol_Text );
-                    // Untrusted nicknames are text, never format strings or widget labels.
-                    const float width = x - pos.x - ImGui::GetStyle().ItemSpacing.x;
-                    if( width < ImGui::GetFontSize() * 2.f ) {
-                        ImGui::TextColored( ink, "%s", player.name.c_str() );
-                    } else {
-                        ImGui::PushClipRect( pos, ImVec2( pos.x + width, pos.y + line ), true );
-                        ImGui::TextColored( ink, "%s", player.name.c_str() );
-                        ImGui::PopClipRect();
-                        if( ImGui::IsItemHovered() && ImGui::CalcTextSize( player.name.c_str() ).x > width ) {
-                            ImGui::SetTooltip( "%s", player.name.c_str() );
-                        }
-                        ImGui::SameLine();
-                        ImGui::SetCursorScreenPos( ImVec2( x, pos.y ) );
-                    }
-                    ImGui::TextColored( player.playing == fp3d_eos::activity::online ?
-                                        ImVec4( .52f, .9f, .63f, 1.f ) : ImVec4( .74f, .82f, .92f, 1.f ), "%s", label );
-                }
-            }
-            ImGui::EndChild();
-        }
-
         void draw_members() {
             using namespace world_panel_style;
             const auto &members = fp3d_multiplayer::view().members;
             ImGui::TextColored( color( accent ), "%s  %u/%u", fp3d_ui::text( "Players", "玩家列表" ),
                                 static_cast<unsigned>( members.size() ), fp3d_net::max_members );
             for( const auto &member : members ) {
-                ImGui::TextWrapped( "%s%s%s  ·  %s", member.name.empty() ? fp3d_ui::text( "Connecting…", "正在加入…" ) :
+                ImGui::TextWrapped( "%s%s%s  ·  %s", member.name.empty() ? fp3d_ui::text( "Syncing…", "同步中…" ) :
                                     member.name.c_str(),
                                     member.host ? fp3d_ui::text( " (Host)", "（房主）" ) : "",
                                     member.self ? fp3d_ui::text( " (You)", "（我）" ) : "",
@@ -1109,9 +1091,7 @@ static std::optional<host_selection> show_multiplayer_preview(
     const std::optional<host_selection> &previous )
 {
     multiplayer_preview panel( saved_multiplayer_name(), previous );
-    fp3d_eos::browsing_rooms = true;
     const on_out_of_scope clear_chat( [] {
-        fp3d_eos::browsing_rooms = false;
         fp3d_eos::set_activity( fp3d_eos::activity::online );
         fp3d_compositor::set_peer_session( false, false );
         fp3d_multiplayer::chat::clear();
@@ -1131,7 +1111,6 @@ static std::optional<host_selection> show_multiplayer_preview(
         const bool was_playing = !panel.join_flow.admitted.id.empty();
         panel.join_flow.service();
         const bool admitted = !panel.join_flow.admitted.id.empty();
-        fp3d_eos::browsing_rooms = !admitted;
         fp3d_eos::set_activity( admitted ? fp3d_eos::activity::multiplayer : fp3d_eos::activity::online );
         if( !was_playing && !panel.join_flow.admitted.id.empty() ) {
             fp3d_compositor::apply_world_entry_preferences();
@@ -2071,6 +2050,7 @@ bool main_menu::opening_screen()
         start_native_menu_demo();
     }
     on_out_of_scope restore_menu_demo( []() {
+        fp3d_menu::set_title_link_input( false );
         set_main_menu_demo_active( false );
     } );
 #endif
@@ -2200,6 +2180,7 @@ bool main_menu::opening_screen()
         if( !is_main_menu_demo_active() ) {
             set_main_menu_demo_active( true );
         }
+        fp3d_menu::set_title_link_input( true );
         ui.invalidate_ui();
 #endif
         ui_manager::redraw();
@@ -2209,7 +2190,6 @@ bool main_menu::opening_screen()
             first_menu_presentation = false;
         }
         // Keep receiving live frames while the menu remains interactive.
-        fp3d_menu::set_title_link_input( true );
         const int last_button = std::max( 0, static_cast<int>( vMenuItems.size() ) - 2 );
         const auto slide_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                   std::chrono::steady_clock::now() - title_slide_start ).count();
@@ -2971,6 +2951,7 @@ static void edit_realtime_world( WORLD &world )
     } panel( world.simulation_settings() );
     input_context input( "SAVE_BROWSER", keyboard_mode::keychar );
     input.register_action( "QUIT" );
+    input.register_action( "COORDINATE" );
     input.register_action( "ANY_INPUT" );
     input.register_action( "MOUSE_MOVE" );
     input.register_action( "SELECT" );

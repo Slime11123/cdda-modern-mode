@@ -6,10 +6,6 @@
 
 namespace fp3d_eos
 {
-// Local presentation only. Guests never inherit the host's panel preference.
-inline bool browsing_rooms = false;
-inline bool show_during_play = true;
-
 inline const char *directory_message()
 {
     if( view().status == connection::unavailable ) {
@@ -24,6 +20,8 @@ inline const char *directory_message()
 inline const char *activity_text( activity mode )
 {
     switch( mode ) {
+        case activity::syncing:
+            return fp3d_ui::text( "Syncing…", "待同步" );
         case activity::solo:
             return fp3d_ui::text( "Single-player", "单人游戏中" );
         case activity::multiplayer:

@@ -811,15 +811,40 @@ TEST_CASE( "realtime_sleep_accelerates_calendar_only_after_all_players_fall_asle
     CHECK( sim.all_players_asleep() );
     CHECK( sim.sleep_rate() == local_simulation::sleep_calendar_multiplier );
     sim.step( 50ms, {} );
-    CHECK( sim.time().calendar_elapsed == 21600ms );
+    CHECK( sim.time().calendar_elapsed == 88800ms );
     CHECK( sim.time().action_time == 100ms );
 
     REQUIRE( sim.set_player_asleep( first, false ) );
     CHECK_FALSE( sim.all_players_asleep() );
     CHECK( sim.sleep_rate() == 1 );
     sim.step( 50ms, {} );
-    CHECK( sim.time().calendar_elapsed == 24s );
+    CHECK( sim.time().calendar_elapsed == 91200ms );
     CHECK( sim.time().action_time == 150ms );
+}
+
+TEST_CASE( "realtime_sleep_resumes_old_and_mixed_speed_saves", "[realtime_calendar][nogame]" )
+{
+    using namespace realtime;
+    // 51 ms at the original 8x speed in a 50-minute world.
+    simulation_checkpoint old;
+    old.clock.action_time = 51ms;
+    old.clock.calendar_elapsed = 11750ms;
+    old.calendar_remainder = 20;
+    REQUIRE( old.valid_clock( 50 ) );
+    local_simulation sim( 50, old );
+    constexpr player_id player{ 1 };
+    REQUIRE( sim.bind_player( player, sim.create_entity( entity_kind::player, { .5, .5, 0 } ) ) );
+    REQUIRE( sim.set_player_asleep( player, true ) );
+    sim.step( 1s, {} );
+    CHECK( sim.time().calendar_elapsed == old.clock.calendar_elapsed + 1036800ms );
+    auto mixed = sim.checkpoint();
+    REQUIRE( mixed.valid_clock( 50 ) );
+    CHECK( local_simulation( 50, mixed ).time().calendar_elapsed == sim.time().calendar_elapsed );
+    // Four old bonus units cannot have accrued during just one millisecond.
+    simulation_checkpoint impossible;
+    impossible.clock.action_time = 1ms;
+    impossible.clock.calendar_elapsed = 29ms;
+    CHECK_FALSE( impossible.valid_clock( 1440 ) );
 }
 
 TEST_CASE( "realtime_sleep_checkpoint_preserves_calendar_phase_after_waking",

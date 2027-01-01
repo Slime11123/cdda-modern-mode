@@ -961,7 +961,8 @@ class mode_settings : public cataimgui::window
         std::vector<std::string> iris_screen_path;
         fp3d_iris::shader_configuration iris_settings_draft;
         bool iris_settings_write_failed = false;
-        bool performance_settings_write_failed = false;
+        bool options_write_failed = false;
+        bool slider_save_pending = false;
         std::string player_model_message;
         std::optional<std::string> player_model_failed_folder;
         std::optional<bool> player_model_copy_result;
@@ -975,7 +976,16 @@ class mode_settings : public cataimgui::window
             return { -1, -1, .85f, .85f };
         }
 
+        void save_slider_changes() {
+            if( slider_save_pending ) {
+                options_write_failed = !get_options().save();
+                slider_save_pending = false;
+            }
+        }
+
         void finish( result_code value ) {
+            // Esc can close the dialog while a slider is still active.
+            save_slider_changes();
             result = value;
             is_open = false;
         }
@@ -2092,9 +2102,7 @@ class mode_settings : public cataimgui::window
             if( ImGui::SliderInt( "##survival_menu_transparency", &transparency, minimum, maximum,
                                   "%d%%", ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp ) ) {
                 get_options().get_option( option ).setValue( std::to_string( transparency ) );
-            }
-            if( ImGui::IsItemDeactivatedAfterEdit() ) {
-                get_options().save();
+                slider_save_pending = true;
             }
             ImGui::TextWrapped( "%s", fp3d_ui::text( "Tab Survival Menu and Quick Pickup share this setting. 0% is opaque. Changes save automatically.", "Tab 生存菜单和简易拾取共用此设置。0% 为不透明，拖动后自动保存。" ) );
             if( draw_option_checkbox( fp3d_ui::text( "Expand containers by default when picking up items", "拾取时默认展开容器" ),
@@ -2144,7 +2152,7 @@ class mode_settings : public cataimgui::window
                         fp3d_hud_layout::save( draft );
                     } else {
                         get_options().get_option( panel.option ).setValue( std::to_string( step * 25 ) );
-                        get_options().save();
+                        slider_save_pending = true;
                     }
                 }
                 ImGui::PopID();
@@ -2367,7 +2375,7 @@ class mode_settings : public cataimgui::window
                     if( ImGui::SliderInt( "##actor_scale", &percent, 50, 130, "%d%%",
                                           ImGuiSliderFlags_AlwaysClamp ) ) {
                         get_options().get_option( setting.option ).setValue( std::to_string( percent ) );
-                        get_options().save();
+                        slider_save_pending = true;
                     }
                     ImGui::PopID();
                 }
@@ -2479,7 +2487,7 @@ class mode_settings : public cataimgui::window
             if( ImGui::SliderInt( fp3d_ui::text( "Realtime Sound Marker Duration",
                                   "实时声音标记时长" ), &sound_marker_seconds, 1, 15, "%d s" ) ) {
                 get_options().get_option( "REALTIME_SOUND_MARKER_SECONDS" ).setValue( sound_marker_seconds );
-                changed = true;
+                slider_save_pending = true;
             }
             ImGui::SeparatorText( fp3d_ui::text( "Frame Presentation", "帧率与显示" ) );
             auto &limit = get_options().get_option( "FP3D_FPS_LIMIT" );
@@ -2550,12 +2558,8 @@ class mode_settings : public cataimgui::window
             changed |= draw_option_checkbox( fp3d_ui::text( "Player Model Disk Cache", "人物模型磁盘缓存" ),
                                              "FP3D_PLAYER_DISK_CACHE" );
             if( changed ) {
-                performance_settings_write_failed = !get_options().save();
+                options_write_failed = !get_options().save();
                 ui_manager::invalidate_all_ui_adaptors();
-            }
-            if( performance_settings_write_failed ) {
-                ImGui::TextWrapped( "%s", fp3d_ui::text( "Could not save performance settings.",
-                                    "无法保存性能设置。" ) );
             }
             ImGui::Spacing();
             if( ImGui::Button( fp3d_ui::text( "Open Classic Settings", "打开原版设置" ) ) ) {
@@ -2661,6 +2665,8 @@ class mode_settings : public cataimgui::window
             ImGui::Separator();
             ImGui::TextWrapped( "%s", iris_settings_write_failed ?
                                 fp3d_ui::text( "Could not save shader settings.", "无法保存光影设置。" ) :
+                                options_write_failed ?
+                                fp3d_ui::text( "Could not save settings.", "无法保存设置。" ) :
 #if defined(_WIN32)
                                 fp3d_ui::text( "Apply base modes, camera view, shader pack and API settings. Other settings save automatically.", "基础模式、视角、光影包与 API 设置需应用，其余设置自动保存。" ) );
 #else
@@ -2719,6 +2725,10 @@ class mode_settings : public cataimgui::window
                     focus_window = false;
                 }
                 cataimgui::window::draw();
+                // Preview changes every frame, but serialize the options only once per drag.
+                if( !ImGui::IsAnyItemActive() ) {
+                    save_slider_changes();
+                }
             }
         }
 
@@ -2740,6 +2750,10 @@ class mode_settings : public cataimgui::window
             input_context input( "FP3D_MODE_SETTINGS", keyboard_mode::keycode );
             input.register_action( "QUIT" );
             input.register_action( "CONFIRM" );
+            // ImGui needs a new frame even for unbound motion, wheel and button events.
+            // Otherwise handle_input restarts the timeout until the pointer stops.
+            input.register_action( "COORDINATE" );
+            input.register_action( "ANY_INPUT" );
             // Preserve a fast click's press and release across separate frames in settings popups.
             auto &trickle_events = ImGui::GetIO().ConfigInputTrickleEventQueue;
             restore_on_out_of_scope restore_trickle( trickle_events );

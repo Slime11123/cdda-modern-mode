@@ -17562,7 +17562,7 @@ TEST_CASE( "guest_autodoc_checks_the_offer_and_keeps_the_patient_clock", "[mp_jo
         sim.set_guest_active( remote, true );
         const auto fast = sim.guest_activity_time( remote );
         REQUIRE( fast );
-        CHECK( *fast == 4700ms );
+        CHECK( *fast == 1050ms );
         for( int i = 0; i < 10; ++i ) {
             sim.step( 50ms, {} );
         }
@@ -17766,15 +17766,15 @@ TEST_CASE( "multiplayer_remote_sleep_uses_world_clock", "[direct_lobby][mp_regio
     }
     SECTION( "a remote sleeper wakes without waking the host" ) {
         guest.set_sleepiness( 400 );
-        guest.fall_asleep( 30_turns );
+        guest.fall_asleep( 100_turns );
         sim.step( 50ms, {} );
         CHECK( sim.sleep_rate() == 1 );
-        CHECK( guest.get_effect_dur( sleep ) == 28_turns );
+        CHECK( guest.get_effect_dur( sleep ) == 98_turns );
         host.set_sleepiness( 400 );
         host.fall_asleep( 1_hours );
         sim.step( 50ms, {} );
         CHECK( sim.sleep_rate() == local_simulation::sleep_calendar_multiplier );
-        CHECK( guest.get_effect_dur( sleep ) == 9_turns );
+        CHECK( guest.get_effect_dur( sleep ) == 12_turns );
         sim.step( 50ms, {} );
         CHECK_FALSE( guest.has_effect( sleep ) );
         CHECK( host.has_effect( sleep ) );

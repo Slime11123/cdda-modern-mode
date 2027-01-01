@@ -245,7 +245,7 @@ class local_simulation : public simulation
 {
         friend class room_item_index;
     public:
-        static constexpr int sleep_calendar_multiplier = 8;
+        static constexpr int sleep_calendar_multiplier = 36;
         explicit local_simulation( int day_minutes = world_simulation_settings::default_day_minutes,
                                    const simulation_checkpoint &checkpoint = {} );
         local_simulation( const local_simulation & ) = delete;

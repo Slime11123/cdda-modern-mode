@@ -7,7 +7,7 @@
 namespace fp3d_eos
 {
 // The public directory is unrelated to room membership and game transport.
-enum class activity { online, solo, multiplayer };
+enum class activity { online, solo, multiplayer, syncing };
 struct player_status {
     std::string name;
     activity playing = activity::online;

@@ -211,14 +211,18 @@ bool simulation_checkpoint::valid_clock( int day_minutes ) const
         calendar_remainder < 0 || calendar_remainder >= day_minutes ) {
         return false;
     }
-    // Version 1 stores the exact calendar numerator, including the fraction.
-    // Recover how many whole action milliseconds ran at the all-asleep rate.
-    // This also validates old saves made after the players woke up.
+    // V1 saves can include both old 8x sleep and new 36x sleep. One millisecond
+    // at 36x adds exactly five old units of bonus time. Use as many new units
+    // as possible to find the minimum action time that could produce this clock.
     constexpr auto scale = world_simulation_settings::minutes_per_game_day;
-    constexpr auto extra_per_ms = ( local_simulation::sleep_calendar_multiplier - 1 ) * scale;
-    static_assert( extra_per_ms > 0 );
+    constexpr int legacy_bonus = 8 - 1;
+    constexpr int bonus = local_simulation::sleep_calendar_multiplier - 1;
+    static_assert( bonus > 0 && bonus % legacy_bonus == 0 );
+    constexpr int ratio = bonus / legacy_bonus;
+    constexpr auto unit = legacy_bonus * scale;
     const auto extra = calendar_ms * day_minutes + calendar_remainder - action_ms * scale;
-    return extra >= 0 && extra % extra_per_ms == 0 && extra / extra_per_ms <= action_ms;
+    const auto units = extra / unit;
+    return extra >= 0 && extra % unit == 0 && units / ratio + units % ratio <= action_ms;
 }
 
 local_simulation::local_simulation( int day_minutes, const simulation_checkpoint &checkpoint ) :

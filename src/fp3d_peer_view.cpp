@@ -5893,7 +5893,7 @@ bool peer_view::flush_motion( const std::string &connection )
     using namespace std::chrono_literals;
     const auto now = std::chrono::steady_clock::now();
     if( !sampled || now - sampled_at > 120ms || death_tick || input_ack < reliable_barrier ||
-        !fp3d_lan::hybrid( connection ) ) {
+        !fp3d_multiplayer::hybrid( connection ) ) {
         return false;
     }
     auto held = *sampled;
@@ -5909,12 +5909,12 @@ bool peer_view::flush_motion( const std::string &connection )
     }
     held.sequence = sequence + 1;
     held.version = version;
-    if( !fp3d_lan::send_fast( connection, fp3d_net::fast_kind::input, std::max( tick, spatial_tick ),
+    if( !fp3d_multiplayer::send_fast( connection, fp3d_net::fast_kind::input, std::max( tick, spatial_tick ),
                              fp3d_net::encode_input( held ) ) ) {
         return false;
     }
     ++sequence;
-    const auto interval = fp3d_lan::traffic_stats( connection ).loss > 5 ? 32ms : 25ms;
+    const auto interval = fp3d_multiplayer::traffic_stats( connection ).loss > 5 ? 32ms : 25ms;
     next_input = changed ? now + interval : std::max( next_input + interval, now + 1ms );
     last_held = held;
     last_input_sent = now;

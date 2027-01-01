@@ -291,7 +291,7 @@ TEST_CASE( "realtime_frostbite_does_not_skip_ahead_during_a_short_sleep",
     who.set_part_temp_cur( hand, BODYTEMP_VERY_COLD );
     who.set_part_frostbite_timer( hand, 1799 );
     who.set_sleepiness( 400 );
-    who.fall_asleep( 70_seconds );
+    who.fall_asleep( 5_minutes );
     sim.step( 50ms, {} );
     REQUIRE( sim.sleep_rate() > 1 );
     for( int i = 1; i < 19; ++i ) {
@@ -299,7 +299,7 @@ TEST_CASE( "realtime_frostbite_does_not_skip_ahead_during_a_short_sleep",
     }
     REQUIRE_FALSE( who.in_sleep_state() );
     REQUIRE( sim.sleep_rate() == 1 );
-    REQUIRE( sim.time().calendar_elapsed >= 70s );
+    REQUIRE( sim.time().calendar_elapsed >= 300s );
     REQUIRE( sim.time().action_time == 950ms );
     CHECK( who.get_part_frostbite_timer( hand ) == 1799 );
     CHECK_FALSE( who.has_effect( frostbite, hand ) );

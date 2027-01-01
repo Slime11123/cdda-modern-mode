@@ -2253,7 +2253,7 @@ TEST_CASE( "realtime_dialogue_delays_do_not_replay_their_effects", "[realtime_na
         CHECK( authority.can_start_interaction() );
     }
     SECTION( "surgery and its paired effects expire on the same calendar tick" ) {
-        const int duration = GENERATE( 30, 384, 400 );
+        const int duration = GENERATE( 30, 1728, 1800 );
         const auto length = time_duration::from_turns( duration );
         const efftype_id sleep( "sleep" );
         const efftype_id anaesthesia( "narcosis" );
@@ -2267,8 +2267,9 @@ TEST_CASE( "realtime_dialogue_delays_do_not_replay_their_effects", "[realtime_na
         cancel.sequence = 1;
         cancel.combat.cancel_pressed = true;
         authority.step( 50ms, { { player, cancel } } );
-        for( int step = 1; step * 19200 < duration * 1000; ++step ) {
-            const auto remaining = time_duration::from_turns( duration - step * 19200 / 1000 );
+        constexpr int step_ms = 50 * 48 * local_simulation::sleep_calendar_multiplier;
+        for( int step = 1; step * step_ms < duration * 1000; ++step ) {
+            const auto remaining = time_duration::from_turns( duration - step * step_ms / 1000 );
             REQUIRE( you.activity.moves_left == to_moves<int>( remaining ) );
             REQUIRE( you.get_effect_dur( anaesthesia ) == remaining );
             REQUIRE( you.get_effect_dur( sleep ) == remaining );
@@ -13404,12 +13405,12 @@ TEST_CASE( "realtime_short_sleep_ends_between_body_updates", "[simulation_mode][
     // A fully rested character immediately rerolls the duration or wakes
     // from sunlight. Exercise the fixed deadline with a tired sleeper.
     you.set_sleepiness( 400 );
-    you.fall_asleep( 30_turns );
-    REQUIRE( you.get_effect_dur( efftype_id( "sleep" ) ) == 30_turns );
+    you.fall_asleep( 100_turns );
+    REQUIRE( you.get_effect_dur( efftype_id( "sleep" ) ) == 100_turns );
     authority.step( 50ms, {} );
     CAPTURE( authority.time().calendar_elapsed.count() );
-    CHECK( authority.time().calendar_elapsed == 21600ms );
-    CHECK( you.get_effect_dur( efftype_id( "sleep" ) ) == 11_turns );
+    CHECK( authority.time().calendar_elapsed == 88800ms );
+    CHECK( you.get_effect_dur( efftype_id( "sleep" ) ) == 14_turns );
     CHECK( authority.sleep_rate() == local_simulation::sleep_calendar_multiplier );
     SECTION( "explicit wake publishes an awake snapshot in the same tick" ) {
         you.get_effect( efftype_id( "sleep" ) ).set_duration( 1_hours );

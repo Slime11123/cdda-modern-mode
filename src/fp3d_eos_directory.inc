@@ -1,6 +1,6 @@
 // Included by fp3d_eos_lobby.cpp after the SDK table and attribute reader.
 // Use a second, migratable lobby. It never supplies game peers, room codes,
-// player IDs for saves, or permissions. Only members can see the status.
+// player IDs for saves, or permissions.
 constexpr char status_key[] = "cdda_status_v1";
 
 void directory_retry( EOS_EResult result )
@@ -87,7 +87,8 @@ void publish_directory( const std::string &value )
         EOS_LobbyModification_AddMemberAttributeOptions add{};
         add.ApiVersion = EOS_LOBBYMODIFICATION_ADDMEMBERATTRIBUTE_API_LATEST;
         add.Attribute = &data;
-        add.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PRIVATE;
+        // EOS private attributes are only readable by the publishing user.
+        add.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC;
         result = state.api.EOS_LobbyModification_AddMemberAttribute( change, &add );
         if( result == EOS_EResult::EOS_Success ) {
             EOS_Lobby_UpdateLobbyOptions update{};
@@ -130,6 +131,9 @@ bool read_directory()
         present |= user == state.local;
         if( auto player = decode_status( attribute( details, status_key, user ), user == state.local ) ) {
             players.push_back( *player );
+        } else if( user != state.local ) {
+            // Membership can arrive before its attributes, or from an older build.
+            players.push_back( { fp3d_ui::text( "Player", "玩家" ), activity::syncing, false } );
         }
     }
     state.api.EOS_LobbyDetails_Release( details );

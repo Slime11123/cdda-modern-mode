@@ -116,6 +116,7 @@ struct rejoin_target {
 class admission_client
 {
     public:
+        std::shared_ptr<const std::string> save_preview;
         void service();
         bool reconnecting() const {
             return rejoining;
@@ -142,6 +143,12 @@ class admission_client
             world_view.request_inventory( connection, 7, action );
         }
         join_check configure( WORLD &world, const std::function<bool()> &confirm, std::string &missing );
+        const std::string &selected_save() const {
+            return confirmed_save.empty() ? view().save_label : confirmed_save;
+        }
+        bool can_join() const {
+            return ready() && !selected_save().empty() && !view().pending && !waiting;
+        }
         bool ready() const {
             return !world_id.empty();
         }
@@ -152,6 +159,7 @@ class admission_client
         std::string world_id;
         std::string draft;
     private:
+        std::string confirmed_save;
         std::optional<rejoin_target> resume;
         std::deque<std::string> resume_chat;
         bool rejoining = false;

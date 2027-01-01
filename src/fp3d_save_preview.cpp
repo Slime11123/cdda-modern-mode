@@ -143,6 +143,64 @@ std::string time_text( std::time_t stamp )
     return buffer;
 }
 
+constexpr int room_width = 480;
+constexpr int room_height = 270;
+constexpr size_t max_header = 64 * 1024;
+
+room_preview read_details( const WORLD &world, const std::optional<save_t> &save, std::time_t stamp )
+{
+    room_preview result;
+    result.world = world.world_name;
+    for( const auto &id : world.active_mod_order ) {
+        result.mods.push_back( id.str() );
+    }
+    const auto options = difficulty_options();
+    for( size_t i = 0; i < options.size(); ++i ) {
+        auto option = world.WORLD_OPTIONS.find( options[i].first );
+        if( option != world.WORLD_OPTIONS.end() ) {
+            result.difficulty[i] = option->second.getValueName();
+        }
+    }
+    if( !save ) {
+        return result;
+    }
+    result.character = save->decoded_name();
+    result.last_played = time_text( stamp );
+    const auto base = world.folder_path() / save->base_path();
+    try {
+        if( auto value = json_loader::from_path_opt( base + ".preview.json" ) ) {
+            JsonObject data = *value;
+            data.allow_omitted_members();
+            result.days = data.get_int( "days", -1 );
+            data.read( "mods", result.mods );
+            // Difficulty labels are resolved from world options in the current language.
+        } else {
+            // Inspect old saves without loading their world or changing the avatar.
+            std::string text;
+            if( file_exist( base + ".sav" ) ) {
+                std::ifstream stream( ( base + ".sav" ).get_unrelative_path() );
+                if( stream.peek() == '#' ) { std::getline( stream, text ); }
+                text.assign( std::istreambuf_iterator<char>( stream ), {} );
+            } else if( file_exist( base + ".sav.zzip" ) ) {
+                auto archive = zzip::load( ( base + ".sav.zzip" ).get_unrelative_path() );
+                if( archive ) {
+                    auto bytes = archive->get_file( std::filesystem::u8path( save->base_path() + ".sav" ) );
+                    text.assign( reinterpret_cast<const char *>( bytes.data() ), bytes.size() );
+                }
+            }
+            if( !text.empty() ) {
+                JsonObject data = json_loader::from_string( std::move( text ) );
+                data.allow_omitted_members();
+                result.days = std::max( 0, ( data.get_int( "turn", 0 ) -
+                                     data.get_int( "game_start", data.get_int( "calendar_start", 0 ) ) ) / 86400 ) + 1;
+            }
+        }
+    } catch( const std::exception &error ) {
+        DebugLog( D_WARNING, D_MAIN ) << "save preview unavailable: " << error.what();
+    }
+    return result;
+}
+
 struct entry {
     WORLD *world;
     std::optional<save_t> save;
@@ -269,9 +327,7 @@ class browser : public cataimgui::window
         std::string search;
         SDL_Texture_Ptr preview;
         int preview_width = 0, preview_height = 0;
-        int days = -1;
-        std::vector<std::string> mods;
-        std::vector<std::string> difficulty;
+        room_preview details;
         bool follow_selection = false;
 
         cataimgui::bounds get_bounds() override {
@@ -302,50 +358,11 @@ class browser : public cataimgui::window
         void select( int index ) {
             selected = index;
             preview.reset();
-            days = -1;
-            mods.clear();
-            difficulty.clear();
+            details = {};
             if( index < 0 || !entries[index].save ) { return; }
             const auto &e = entries[index];
             const auto base = e.world->folder_path() / e.save->base_path();
-            for( const auto &id : e.world->active_mod_order ) { mods.push_back( id.str() ); }
-            for( const auto &[key, label] : difficulty_options() ) {
-                auto option = e.world->WORLD_OPTIONS.find( key );
-                if( option != e.world->WORLD_OPTIONS.end() ) {
-                    difficulty.push_back( label + "：" + option->second.getValueName() );
-                }
-            }
-            try {
-                if( auto value = json_loader::from_path_opt( base + ".preview.json" ) ) {
-                    JsonObject data = *value;
-                    data.allow_omitted_members();
-                    days = data.get_int( "days", -1 );
-                    data.read( "mods", mods );
-                    // Difficulty labels are resolved from world options in the current language.
-                } else {
-                    // Inspect old saves without loading their world or changing the avatar.
-                    std::string text;
-                    if( file_exist( base + ".sav" ) ) {
-                        std::ifstream stream( ( base + ".sav" ).get_unrelative_path() );
-                        if( stream.peek() == '#' ) { std::getline( stream, text ); }
-                        text.assign( std::istreambuf_iterator<char>( stream ), {} );
-                    } else if( file_exist( base + ".sav.zzip" ) ) {
-                        auto archive = zzip::load( ( base + ".sav.zzip" ).get_unrelative_path() );
-                        if( archive ) {
-                            auto bytes = archive->get_file( std::filesystem::u8path( e.save->base_path() + ".sav" ) );
-                            text.assign( reinterpret_cast<const char *>( bytes.data() ), bytes.size() );
-                        }
-                    }
-                    if( !text.empty() ) {
-                        JsonObject data = json_loader::from_string( std::move( text ) );
-                        data.allow_omitted_members();
-                        days = std::max( 0, ( data.get_int( "turn", 0 ) -
-                                             data.get_int( "game_start", data.get_int( "calendar_start", 0 ) ) ) / 86400 ) + 1;
-                    }
-                }
-            } catch( const std::exception &error ) {
-                DebugLog( D_WARNING, D_MAIN ) << "save preview unavailable: " << error.what();
-            }
+            details = read_details( *e.world, e.save, e.last_played );
             const SDL_Surface_Ptr stored( IMG_Load( ( base + ".preview.png" ).generic_u8string().c_str() ) );
             const auto surface = opaque_preview( stored.get() );
             if( surface && imclient && has_visible_pixels( *surface ) ) {
@@ -501,19 +518,7 @@ class browser : public cataimgui::window
                 ImGui::Spacing();
                 ImGui::TextColored( panel_color( accent ), "%s", e.save->decoded_name().c_str() );
                 draw_world();
-                ImGui::TextWrapped( fp3d_ui::text( "Last played: %s", "最后游玩：%s" ), time_text( e.last_played ).c_str() );
-                if( days >= 0 ) { ImGui::Text( fp3d_ui::text( "Save age: day %d", "存档天数：第 %d 天" ), days ); }
-                else { ImGui::TextUnformatted( fp3d_ui::text( "Save age: unknown", "存档天数：未知" ) ); }
-                ImGui::Spacing();
-                cataimgui::draw_colored_text( fp3d_ui::text( "Difficulty (World Settings)", "存档难度（世界设置）" ), c_white );
-                for( const auto &line : difficulty ) { ImGui::TextWrapped( "%s", line.c_str() ); }
-                ImGui::Spacing();
-                cataimgui::draw_colored_text( string_format( fp3d_ui::text( "Loaded Mods (%d)", "加载的模组（%d）" ), mods.size() ), c_white );
-                for( const auto &id : mods ) {
-                    const mod_id mod( id );
-                    const auto label = mod.is_valid() ? mod->name() : id + fp3d_ui::text( " (Missing)", "（缺失）" );
-                    cataimgui::draw_colored_text( label, mod.is_valid() ? c_light_gray : c_light_red, width );
-                }
+                details.draw_details();
             }
             ImGui::EndChild();
             ImGui::Separator();
@@ -553,6 +558,125 @@ class browser : public cataimgui::window
             ImGui::EndDisabled();
         }
 };
+}
+
+void room_preview::draw_details() const
+{
+    if( !last_played.empty() ) {
+        ImGui::TextWrapped( fp3d_ui::text( "Last played: %s", "最后游玩：%s" ), last_played.c_str() );
+    }
+    if( days >= 0 ) { ImGui::Text( fp3d_ui::text( "Save age: day %d", "存档天数：第 %d 天" ), days ); }
+    else { ImGui::TextUnformatted( fp3d_ui::text( "Save age: unknown", "存档天数：未知" ) ); }
+    ImGui::Spacing();
+    cataimgui::draw_colored_text( fp3d_ui::text( "Difficulty (World Settings)", "存档难度（世界设置）" ), c_white );
+    const auto options = difficulty_options();
+    for( size_t i = 0; i < difficulty.size(); ++i ) {
+        if( !difficulty[i].empty() ) {
+            ImGui::TextWrapped( "%s：%s", options[i].second.c_str(), difficulty[i].c_str() );
+        }
+    }
+    ImGui::Spacing();
+    cataimgui::draw_colored_text( string_format( fp3d_ui::text( "Loaded Mods (%d)", "加载的模组（%d）" ), mods.size() ), c_white );
+    for( const auto &id : mods ) {
+        const mod_id mod( id );
+        const auto label = mod.is_valid() ? mod->name() : id + fp3d_ui::text( " (Missing)", "（缺失）" );
+        cataimgui::draw_colored_text( label, mod.is_valid() ? c_light_gray : c_light_red, ImGui::GetContentRegionAvail().x );
+    }
+}
+
+room_preview for_room( const WORLD &world, const std::optional<save_t> &save )
+{
+    if( !save ) {
+        return read_details( world, save, 0 );
+    }
+    const auto base = world.folder_path() / save->base_path();
+    auto stamp = modified( base + ".sav" );
+    auto result = read_details( world, save, stamp ? stamp : modified( base + ".sav.zzip" ) );
+    const SDL_Surface_Ptr image( IMG_Load( ( base + ".preview.png" ).generic_u8string().c_str() ) );
+    const auto source = opaque_preview( image.get() );
+    if( !source || !has_visible_pixels( *source ) ) {
+        return result;
+    }
+    const float scale = std::min( { 1.f, float( room_width ) / source->w, float( room_height ) / source->h } );
+    const int w = std::max( 1, static_cast<int>( source->w * scale ) );
+    const int h = std::max( 1, static_cast<int>( source->h * scale ) );
+    // Only send packed RGB, so no file decoder or filesystem access is needed on a guest.
+    std::string bytes( w * h * 3, '\0' );
+    SDL_Surface_Ptr resized( SDL_CreateSurfaceFrom( w, h, SDL_PIXELFORMAT_RGB24, bytes.data(), w * 3 ) );
+    if( resized && SDL_BlitSurfaceScaled( source.get(), nullptr, resized.get(), nullptr,
+                                        SDL_SCALEMODE_LINEAR ) ) {
+        result.width = w;
+        result.height = h;
+        result.pixels = std::move( bytes );
+    }
+    return result;
+}
+
+std::string room_preview::encode() const
+{
+    std::ostringstream buffer;
+    JsonOut out( buffer );
+    out.start_object();
+    out.member( "world", world );
+    out.member( "character", character );
+    out.member( "last", last_played );
+    out.member( "days", days );
+    out.member( "difficulty", difficulty );
+    out.member( "mods", mods );
+    out.member( "w", width );
+    out.member( "h", height );
+    out.end_object();
+    const auto header = buffer.str();
+    return header.size() <= max_header ? header + '\n' + pixels : std::string();
+}
+
+std::optional<room_preview> room_preview::decode( const std::string &data )
+{
+    const auto end = data.find( '\n' );
+    if( end > max_header ) {
+        return std::nullopt;
+    }
+    room_preview result;
+    try {
+        const JsonObject obj = json_loader::from_string( data.substr( 0, end ) ).get_object();
+        obj.allow_omitted_members();
+        const int w = obj.get_int( "w" );
+        const int h = obj.get_int( "h" );
+        if( w < 0 || w > room_width || h < 0 || h > room_height || ( w == 0 ) != ( h == 0 ) ||
+            data.size() - end - 1 != static_cast<size_t>( w * h * 3 ) ) {
+            return std::nullopt;
+        }
+        result.world = obj.get_string( "world" );
+        result.character = obj.get_string( "character" );
+        result.last_played = obj.get_string( "last" );
+        result.days = obj.get_int( "days" );
+        if( result.world.empty() || result.world.size() > 512 || result.character.size() > 512 ||
+            result.last_played.size() > 64 || result.days < -1 ||
+            !obj.read( "difficulty", result.difficulty ) || !obj.read( "mods", result.mods ) ||
+            result.mods.size() > 1024 ) {
+            return std::nullopt;
+        }
+        result.width = w;
+        result.height = h;
+        result.pixels = data.substr( end + 1 );
+    } catch( const std::exception & ) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+SDL_Texture_Ptr room_preview::texture() const
+{
+    if( !imclient || width <= 0 || width > room_width || height <= 0 || height > room_height ||
+        pixels.size() != static_cast<size_t>( width * height * 3 ) ) {
+        return {};
+    }
+    SDL_Texture_Ptr result( SDL_CreateTexture( imclient->sdl_renderer.get(), SDL_PIXELFORMAT_RGB24,
+                            SDL_TEXTUREACCESS_STATIC, width, height ) );
+    if( result && !SDL_UpdateTexture( result.get(), nullptr, pixels.data(), width * 3 ) ) {
+        result.reset();
+    }
+    return result;
 }
 
 void record()

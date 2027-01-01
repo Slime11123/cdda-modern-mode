@@ -881,10 +881,9 @@ static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y, i
 static void draw_eos_directory()
 {
     const auto &players = fp3d_eos::directory().players;
-    if( !fp3d_eos::directory_requested() || !font || fp3d_eos::browsing_rooms || loading_ui::active() ||
-        ( !main_menu_demo_active && ( !fp3d_eos::show_during_play ||
-                                      fp3d_compositor::panel_input_active() ||
-                                      fp3d_compositor::native_modal_hud_active() ) ) ) {
+    // The animated title background can remain active behind other screens.
+    if( !main_menu_demo_active || !title_link_input || !fp3d_eos::directory_requested() ||
+        !font || loading_ui::active() ) {
         return;
     }
     int width = 0;
@@ -901,7 +900,7 @@ static void draw_eos_directory()
         return;
     }
     const int count = static_cast<int>( players.size() );
-    const int capacity = std::clamp( height / ( row * 3 ) - 1, 1, main_menu_demo_active ? 10 : 5 );
+    const int capacity = std::clamp( height / ( row * 3 ) - 1, 1, 10 );
     // Reserve one line while the first real membership snapshot is pending.
     const int pages = std::max( 1, ( count + capacity - 1 ) / capacity );
     const int page = static_cast<int>( SDL_GetTicks() / 6000 % pages );
@@ -911,8 +910,7 @@ static void draw_eos_directory()
     const int h = row * ( 1 + std::max( 1, end - first ) ) + pad * 2;
     const int x = width - pad - w;
     // Keep the title art above the roster and the footer links below it.
-    const int y = main_menu_demo_active ? std::clamp( height - h - 3 * row, pad, height / 2 ) :
-                  ( height - h ) / 2;
+    const int y = std::clamp( height - h - 3 * row, pad, height / 2 );
     const SDL_Rect box{ x, y, w, h };
     SDL_BlendMode blend{};
     SDL_GetRenderDrawBlendMode( renderer.get(), &blend );

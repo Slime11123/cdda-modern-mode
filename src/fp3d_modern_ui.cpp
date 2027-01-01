@@ -8673,28 +8673,29 @@ class panel : public cataimgui::window
                 ImGui::TextWrapped( fp3d_ui::text( "%s  Up %.1f KiB/s  Down %.1f KiB/s",
                                     "%s  上传 %.1f KiB/s  下载 %.1f KiB/s" ), peer.name.c_str(),
                                     data.up_bps / 1024.0, data.down_bps / 1024.0 );
-                if( fp3d_multiplayer::is_direct() ) {
-                    const int ms = fp3d_multiplayer::latency_ms( peer.connection_id );
-                    ImGui::TextWrapped( "%s   Ping %s   %d Hz", data.hybrid ? "TCP+UDP" : "TCP",
-                                        ms < 0 ? "—" : ( std::to_string( ms ) + " ms" ).c_str(), data.sync_hz );
-                    ImGui::TextWrapped( fp3d_ui::text( "TCP queue %.1f KiB", "TCP 发送队列 %.1f KiB" ),
-                                        data.tcp_pending / 1024.0 );
-                    if( data.hybrid ) {
-                        ImGui::TextWrapped( fp3d_ui::text( "UDP loss %.1f%%   Jitter %.1f ms",
-                                            "UDP 丢包 %.1f%%   抖动 %.1f ms" ), data.loss, data.jitter );
-                    } else {
-                        using fallback = fp3d_net::traffic::fallback;
-                        const char *reason = data.reason == fallback::disabled ?
-                                             fp3d_ui::text( "UDP disabled", "已关闭 UDP" ) :
-                                             data.reason == fallback::unavailable ?
-                                             fp3d_ui::text( "UDP socket unavailable", "UDP 端口不可用" ) :
-                                             data.reason == fallback::dns ?
-                                             fp3d_ui::text( "UDP DNS failed", "UDP 地址解析失败" ) :
-                                             data.reason == fallback::probing ?
-                                             fp3d_ui::text( "Testing UDP…", "正在检测 UDP…" ) :
-                                             fp3d_ui::text( "No UDP response, retrying", "UDP 未收到回应，正在重试" );
-                        ImGui::TextWrapped( "%s", reason );
-                    }
+                const bool direct = fp3d_multiplayer::is_direct();
+                const int ms = fp3d_multiplayer::latency_ms( peer.connection_id );
+                const char *mode = direct ? ( data.hybrid ? "TCP+UDP" : "TCP" ) :
+                                   ( data.hybrid ? "EOS P2P+" : "EOS P2P" );
+                ImGui::TextWrapped( "%s   Ping %s   %d Hz", mode,
+                                    ms < 0 ? "—" : ( std::to_string( ms ) + " ms" ).c_str(), data.sync_hz );
+                ImGui::TextWrapped( fp3d_ui::text( "Reliable queue %.1f KiB", "可靠发送队列 %.1f KiB" ),
+                                    data.tcp_pending / 1024.0 );
+                if( data.hybrid ) {
+                    ImGui::TextWrapped( fp3d_ui::text( "Motion loss %.1f%%   Jitter %.1f ms",
+                                        "实时丢包 %.1f%%   抖动 %.1f ms" ), data.loss, data.jitter );
+                } else {
+                    using fallback = fp3d_net::traffic::fallback;
+                    const char *reason = data.reason == fallback::disabled ?
+                                         fp3d_ui::text( "UDP disabled", "已关闭 UDP" ) :
+                                         data.reason == fallback::unavailable ?
+                                         fp3d_ui::text( "UDP socket unavailable", "UDP 端口不可用" ) :
+                                         data.reason == fallback::dns ?
+                                         fp3d_ui::text( "UDP DNS failed", "UDP 地址解析失败" ) :
+                                         data.reason == fallback::probing ?
+                                         fp3d_ui::text( "Testing motion channel…", "正在检测实时通道…" ) :
+                                         fp3d_ui::text( "No motion response, retrying", "实时通道未收到回应，正在重试" );
+                    ImGui::TextWrapped( "%s", reason );
                 }
                 if( data.datagrams ) {
                     ImGui::TextWrapped( fp3d_ui::text( "Incoming probe loss %.1f%% (%d/%d)",

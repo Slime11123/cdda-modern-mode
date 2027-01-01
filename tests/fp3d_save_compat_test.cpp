@@ -1,6 +1,7 @@
 #include "fp3d_inventory.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
+#include <SDL3_image/SDL_image.h>
 #include <cstdlib>
 #include <chrono>
 #include <cmath>
@@ -52,6 +53,59 @@
 TEST_CASE( "modern_realtime_worlds_are_playable_by_default", "[simulation_mode]" )
 {
     CHECK( modern_realtime_preview_available() );
+}
+
+TEST_CASE( "room_preview_uses_save_browser_details_and_bounded_pixels", "[room_preview]" )
+{
+    using namespace fp3d_save_preview;
+    REQUIRE( world_generator->active_world );
+    WORLD &world = *world_generator->active_world;
+    const save_t save = save_t::from_save_id( "RoomPreview" + std::to_string( SDL_GetTicksNS() ) );
+    const auto base = world.folder_path() / save.base_path();
+    const auto image_path = ( base + ".preview.png" ).get_unrelative_path();
+    const auto info_path = ( base + ".preview.json" ).get_unrelative_path();
+    const on_out_of_scope cleanup( [&]() {
+        std::error_code ignored;
+        std::filesystem::remove( image_path, ignored );
+        std::filesystem::remove( info_path, ignored );
+    } );
+    {
+        std::ofstream info( info_path );
+        info << R"({"days":11,"mods":["dda","magiclysm"]})";
+        REQUIRE( info.good() );
+    }
+    const auto missing = for_room( world, save );
+    CHECK( missing.pixels.empty() );
+    CHECK( missing.days == 11 );
+    REQUIRE( missing.mods.size() == 2 );
+    CHECK( missing.mods.back() == "magiclysm" );
+    const SDL_Surface_Ptr image( SDL_CreateSurface( 640, 360, SDL_PIXELFORMAT_RGB24 ) );
+    REQUIRE( image );
+    REQUIRE( SDL_FillSurfaceRect( image.get(), nullptr, SDL_MapSurfaceRGB( image.get(), 0, 10, 255 ) ) );
+    REQUIRE( IMG_SavePNG( image.get(), image_path.generic_u8string().c_str() ) );
+    const auto host = for_room( world, save );
+    REQUIRE( host.width == 480 );
+    REQUIRE( host.height == 270 );
+    const auto wire = host.encode();
+    const auto guest = room_preview::decode( wire );
+    REQUIRE( guest );
+    CHECK( guest->world == world.world_name );
+    CHECK( guest->character == save.decoded_name() );
+    CHECK( guest->days == 11 );
+    CHECK( guest->mods == missing.mods );
+    CHECK( guest->difficulty == host.difficulty );
+    REQUIRE( guest->pixels.size() == 480 * 270 * 3 );
+    CHECK( ( guest->pixels == host.pixels ) );
+    CHECK( guest->pixels[0] == 0 );
+    CHECK( guest->pixels[1] == 10 );
+    CHECK( static_cast<unsigned char>( guest->pixels[2] ) == 255 );
+    CHECK_FALSE( room_preview::decode( wire.substr( 0, wire.size() - 1 ) ) );
+    CHECK_FALSE( room_preview::decode( wire + "x" ) );
+    CHECK_FALSE( room_preview::decode( "invalid" ) );
+    const auto empty = for_room( world, std::nullopt );
+    CHECK( empty.character.empty() );
+    CHECK( empty.pixels.empty() );
+    CHECK( empty.days == -1 );
 }
 
 TEST_CASE( "load_world_badge_and_filters_follow_world_mode_even_without_characters",

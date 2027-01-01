@@ -2,6 +2,7 @@
 
 #include "fp3d_eos_directory.h"
 #include "fp3d_eos_lobby.h"
+#include "fp3d_room_link.h"
 
 TEST_CASE( "eos_directory_status_is_separate_from_room_membership", "[eos_lobby]" )
 {
@@ -15,10 +16,56 @@ TEST_CASE( "eos_directory_status_is_separate_from_room_membership", "[eos_lobby]
         CHECK_FALSE( guest->self );
         CHECK( decode_status( value, true )->self );
     }
+    CHECK( encode_status( "QA", activity::syncing ).empty() );
     CHECK_FALSE( decode_status( "X:Unknown", false ) );
     CHECK_FALSE( decode_status( "M:", false ) );
     CHECK_FALSE( decode_status( "O:Name\nOther", false ) );
     CHECK_FALSE( decode_status( "S:" + std::string( 97, 'A' ), false ) );
+}
+
+TEST_CASE( "eos_and_direct_motion_use_the_same_delivery_rules", "[eos_lobby][mp_hybrid]" )
+{
+    using namespace fp3d_net;
+    using namespace std::chrono_literals;
+    namespace transport = fp3d_net::motion_link;
+    transport::link host, guest;
+    const auto exchange = []( transport::link &from, transport::link &to, bool to_host ) {
+        const auto now = transport::clock::now();
+        std::string packet;
+        transport::append( packet, from, fast_kind::pulse, 0, {}, now );
+        transport::sent( from, fast_kind::pulse, packet.size(), now );
+        REQUIRE( transport::valid( to, to_host, packet ) );
+        transport::accept( to, packet, packet.size(), now );
+        CHECK_FALSE( transport::valid( to, to_host, packet ) );
+    };
+    CHECK_FALSE( host.active() );
+    exchange( host, guest, false );
+    exchange( guest, host, true );
+    exchange( host, guest, false );
+    REQUIRE( host.active() );
+    REQUIRE( guest.active() );
+    const auto now = transport::clock::now();
+    std::string input;
+    const auto sample = encode_input( { 2, 1, -1, 0, 0, false, 0 } );
+    transport::append( input, guest, fast_kind::input, 10, sample, now );
+    transport::sent( guest, fast_kind::input, input.size(), now );
+    CHECK_FALSE( transport::valid( host, false, input ) );
+    REQUIRE( transport::valid( host, true, input ) );
+    transport::accept( host, input, input.size(), now );
+    CHECK_FALSE( transport::receive( host, true ) );
+    const auto move = transport::receive( host, false );
+    REQUIRE( move );
+    CHECK( move->bytes == sample );
+    CHECK( move->tick == 10 );
+    CHECK_FALSE( transport::valid( host, true, input ) );
+    std::string actors;
+    transport::append( actors, host, fast_kind::actors, 10, std::string( fast_limit, 'x' ), now );
+    CHECK( transport::valid( guest, false, actors ) );
+    CHECK_FALSE( transport::valid( guest, false, actors + "x" ) );
+    host.confirmed -= 2s;
+    CHECK_FALSE( host.active() );
+    CHECK( room_save_label( "地图\t世界\n" ) == "地图世界" );
+    CHECK( room_save_label( std::string( 383, 'a' ) + "中" ) == std::string( 383, 'a' ) );
 }
 
 #if defined(TILES) && defined(_WIN64)
@@ -101,6 +148,8 @@ TEST_CASE( "eos_live_create_publish_and_close", "[.eos_live]" )
     choose_save( "QA preview" );
     REQUIRE( wait_for( [] { return !view().pending; } ) );
     CHECK( view().save_label == "QA preview" );
+    choose_save( "QA\tpreview\n" );
+    CHECK( view().save_label == "QApreview" );
     set_activity( activity::multiplayer );
     REQUIRE( wait_for( [&] { return visible( activity::multiplayer ); } ) );
     CHECK( view().members.front().connection_id == self.connection_id );
@@ -110,6 +159,7 @@ TEST_CASE( "eos_live_create_publish_and_close", "[.eos_live]" )
     CHECK( view().code.empty() );
     CHECK( view().members.empty() );
     CHECK( view().session_id.empty() );
+    CHECK( view().save_label.empty() );
     set_activity( activity::online );
     REQUIRE( wait_for( [&] { return visible( activity::online ); } ) );
     set_directory_name( {} );

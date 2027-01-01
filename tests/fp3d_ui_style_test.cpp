@@ -12,6 +12,7 @@
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
+#include "filesystem.h"
 #include "worldfactory.h"
 #include "omdata.h"
 #include "overmap.h"
@@ -2703,6 +2704,39 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         body = active_body;
         CHECK( active_body->OuterRectClipped.Max.y < settings_window->InnerRect.Max.y );
         save_menu( settings_captures[page] );
+        if( page == 4 ) {
+            // The sound duration slider previews every mouse move. The options file
+            // should only change after the drag ends, even at high input rates.
+            constexpr const char *duration = "REALTIME_SOUND_MARKER_SECONDS";
+            const auto original = PATH_INFO::options().get_unrelative_path();
+            const auto file = original.parent_path() / ( "slider-" + std::to_string( SDL_GetTicksNS() ) + ".json" );
+            PATH_INFO::set_options( file.generic_u8string() );
+            on_out_of_scope restore_options( [&]() {
+                PATH_INFO::set_options( original.generic_u8string() );
+                std::error_code ignored;
+                std::filesystem::remove( file, ignored );
+            } );
+            override_option initial( duration, "1" );
+            REQUIRE( get_options().save() );
+            const auto before = read_entire_file( file );
+            REQUIRE_FALSE( before.empty() );
+            const auto move_slider = [&]( float fraction, bool down ) {
+                const auto origin = body->DC.CursorStartPos;
+                ImGui::GetIO().AddMousePosEvent( origin.x + body->ItemWidthDefault * fraction,
+                                                 origin.y + 44.f );
+                ImGui::GetIO().AddMouseButtonEvent( 0, down );
+                draw_menu( *settings );
+            };
+            move_slider( .25f, false );
+            move_slider( .25f, true );
+            const int first = get_option<int>( duration );
+            REQUIRE( first > 1 );
+            move_slider( .75f, true );
+            CHECK( get_option<int>( duration ) > first );
+            CHECK( ( read_entire_file( file ) == before ) );
+            move_slider( .75f, false );
+            CHECK( ( read_entire_file( file ) != before ) );
+        }
         if( page == 3 ) {
             for( float y : { 110.f, 198.f } ) {
                 auto *popup = open_combo( ImVec2( body->Pos.x + 100.f, body->Pos.y + y ) );

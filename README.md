@@ -49,7 +49,7 @@ Modern Mode is a personal project I work on for fun in my spare time. There’s 
 ## Play with friends
 
 1. Save a nickname in Multiplayer. Use the same game build and mod selection as the host.
-2. The host selects a modern real-time world and opens a LAN or direct-connect room. Guests can join from the LAN list or enter the host’s IP address or domain and port. On EOS-enabled builds, the lobby appears at startup. Other lobby members see your saved nickname or a temporary name and your play status. To play together, choose EOS Room Code on both PCs. Create a room and share its ten-character code with the guest. Keep `EOSSDK-Win64-Shipping.dll` next to the game.
+2. The host selects a modern real-time world and opens a LAN or direct-connect room. Guests can join from the LAN list or enter the host’s IP address or domain and port. On EOS-enabled builds, the lobby connects automatically and its public list appears only on the title screen. Other lobby members see your saved nickname or a temporary name and your play status. To play together, choose EOS Room Code on both PCs. Create a room and share its ten-character code with the guest. Keep `EOSSDK-Win64-Shipping.dll` next to the game.
 3. Create or resume a character. The host saves the world and characters. Guests should keep their local player identity files to resume their characters later.
 
 A room holds up to 10 players including the host. Direct connections are unencrypted, so play only with people you trust. [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)

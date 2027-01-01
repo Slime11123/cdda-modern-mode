@@ -47,6 +47,7 @@
 #include "fp3d_item_registry.h"
 #include "npc.h"
 #include "fp3d_multiplayer.h"
+#include "fp3d_room_link.h"
 #include "fp3d_room_chat.h"
 #include "json.h"
 #include "json_loader.h"
@@ -274,6 +275,8 @@ void admission_server::initialize( const realtime::world_snapshot &snapshot )
     JsonOut out( buffer );
     out.start_object();
     out.member( "world", world_id() );
+    // A late join or a coalesced lobby update must never strand a ready guest.
+    out.member( "save", view().save_label );
     out.member( "tick", snapshot.clock.tick.value );
     out.member( "version", snapshot.version );
     out.member( "host", entity->first.value );
@@ -446,7 +449,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
     };
     const auto tick = authority.time().tick.value;
-    const bool hybrid = fp3d_lan::hybrid( key );
+    const bool hybrid = fp3d_multiplayer::hybrid( key );
     // A wall-clock deadline can fall just after a simulation step. Don't
     // skip that tick or consume the next tick's slot on a redraw.
     const bool fresh_motion = hybrid && tick > viewer.fast_tick;
@@ -466,7 +469,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     auto cars = chassis_motion( *viewer.player, area, viewer.terrain );
     if( fresh_motion ) {
         using namespace fp3d_net;
-        const auto link = fp3d_lan::traffic_stats( key );
+        const auto link = fp3d_multiplayer::traffic_stats( key );
         const bool pressure = link.loss >= 5 || link.jitter > 35 || link.tcp_pending > 65536;
         const auto pos = viewer.player->pos_abs();
         motion_batch players;
@@ -515,7 +518,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         viewer.fast_tick = tick;
         if( !players.rows.empty() && ( moving || players.ack != viewer.last_motion_ack ||
                                        tick >= viewer.refresh_motion ) &&
-            fp3d_lan::send_fast( key, fast_kind::players, tick, encode_motion( fast_kind::players, players ) ) ) {
+            fp3d_multiplayer::send_fast( key, fast_kind::players, tick, encode_motion( fast_kind::players, players ) ) ) {
             viewer.last_motion_ack = players.ack;
             viewer.refresh_motion = tick + 4;
         }
@@ -539,12 +542,12 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             motion_batch batch;
             for( size_t offset = 0; offset < rows.size() && offset / width < packets; offset += width ) {
                 batch.rows.assign( rows.begin() + offset, rows.begin() + std::min( rows.size(), offset + width ) );
-                fp3d_lan::send_fast( key, type, tick, encode_motion( type, batch ) );
+                fp3d_multiplayer::send_fast( key, type, tick, encode_motion( type, batch ) );
             }
         };
         dispatch( fast_kind::vehicles, cars, 32, 2 );
         // This pass captures no JSON, outfits, health, effects or other reliable state.
-        // TCP must have established visibility before a transform can be sent.
+        // The reliable stream must have established visibility before a transform can be sent.
         std::vector<motion> actors;
         const bool distant = tick >= viewer.next_far_tick;
         if( distant ) {
@@ -1085,7 +1088,7 @@ void admission_server::run_host_commands()
         if( command->kind == action::kick ) {
             // The transport may immediately invalidate both roster iterators.
             if( !from->host || !from->self || to->host || to->self ||
-                !( is_direct() ? fp3d_lan::kick( key ) : fp3d_eos::kick( key ) ) ) {
+                !kick( key ) ) {
                 chat::notice( fp3d_ui::text( "Unable to kick ", "无法踢出 " ) + name );
                 continue;
             }
@@ -1818,7 +1821,7 @@ void admission_server::collect_motion()
                 continue;
             }
         }
-        const auto packet = fp3d_lan::receive_fast( key );
+        const auto packet = fp3d_multiplayer::receive_fast( key );
         if( !packet || packet->type != fp3d_net::fast_kind::input ||
             packet->tick > tick || tick - packet->tick > 16 ) {
             continue;
@@ -2313,24 +2316,29 @@ void admission_client::service()
         return;
     }
     const auto receive_motion = [&]() {
-        const double jitter = fp3d_lan::traffic_stats( connection ).jitter;
-        while( const auto packet = fp3d_lan::receive_fast( connection ) ) {
+        const double jitter = fp3d_multiplayer::traffic_stats( connection ).jitter;
+        while( const auto packet = fp3d_multiplayer::receive_fast( connection ) ) {
             world_view.apply_fast( *packet, jitter );
         }
     };
-    if( !admitted.id.empty() && fp3d_lan::hybrid( connection ) ) {
+    if( !admitted.id.empty() && fp3d_multiplayer::hybrid( connection ) ) {
         receive_motion();
         // Pump a recent held sample at network cadence, even between draw calls.
         world_view.flush_motion( connection );
     }
     // Drain bursts independently of display FPS, with a per-peer work limit.
     for( int count = 0; count < 16; ++count ) {
-        const auto msg = receive_message( connection );
+        auto msg = receive_message( connection );
         if( !msg ) {
             return;
         }
         try {
-            if( admitted.id.empty() && msg->type == kind::roster ) {
+            if( msg->type == kind::save_preview ) {
+                if( admitted.id.empty() ) {
+                    save_preview = msg->payload == "-" ? nullptr :
+                                   std::make_shared<const std::string>( std::move( msg->payload ) );
+                }
+            } else if( admitted.id.empty() && msg->type == kind::roster ) {
                 if( msg->payload == "loading" || msg->payload == "waiting" ) {
                     lobby_states.clear();
                     lobby_states[connection] = msg->payload;
@@ -2368,7 +2376,7 @@ void admission_client::service()
                     // A reliable map can take most of a frame to decode. Apply
                     // any newer motion that arrived during that work before
                     // drawing, through the same tick and identity checks.
-                    if( fp3d_lan::hybrid( connection ) ) {
+                    if( fp3d_multiplayer::hybrid( connection ) ) {
                         receive_motion();
                     }
                 }
@@ -2379,7 +2387,9 @@ void admission_client::service()
                 if( fp3d_identity::valid_uuid( id ) && obj.get_member( "tick" ).get_uint64() &&
                     obj.get_member( "host" ).get_uint64() && std::isfinite( obj.get_float( "x" ) ) &&
                     std::isfinite( obj.get_float( "y" ) ) ) {
+                    const auto save = fp3d_net::room_save_label( obj.get_string( "save", "" ) );
                     world_id = id;
+                    confirmed_save = save;
                     lobby_states.erase( connection );
                 }
             } else if( waiting && entering && ( msg->type == kind::create || msg->type == kind::resume ) ) {

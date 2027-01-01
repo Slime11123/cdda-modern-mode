@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include "fp3d_net_channel.h"
+#include "fp3d_fast.h"
 #include <vector>
 
 namespace fp3d_eos
@@ -27,6 +28,10 @@ struct lobby_view {
 
 const lobby_view &view();
 bool send_message( const std::string &key, fp3d_net::kind type, const std::string &data );
+bool hybrid( const std::string &key );
+bool send_fast( const std::string &key, fp3d_net::fast_kind type, std::uint64_t tick,
+                const std::string &data );
+std::optional<fp3d_net::fast_message> receive_fast( const std::string &key );
 bool update_ready( const std::string &key );
 std::optional<fp3d_net::message> receive_message( const std::string &key, bool command_only = false );
 int latency_ms( const std::string &key );

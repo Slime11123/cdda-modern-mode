@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -43,6 +44,7 @@
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
 #include "fp3d_quick_menu.h"
+#include "fp3d_save_preview.h"
 #include "fp3d_spell_mode.h"
 #include "fp3d_spell_fx.h"
 #include "fp3d_peer_scene.h"
@@ -612,6 +614,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         ])" ).get_array() );
         REQUIRE_FALSE( room_rules( world ).empty() );
         fp3d_lan::create( "Host", static_cast<std::uint16_t>( std::stoi( port ) ), false, true );
+        fp3d_multiplayer::choose_save( "双端存档" );
         REQUIRE( view().host );
         REQUIRE( begin_loading( world.folder_path().get_unrelative_path() ) );
         finish_loading( true );
@@ -947,7 +950,12 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         REQUIRE( arrived );
         REQUIRE( ready() );
     };
+    CHECK_FALSE( client.can_join() );
     receive( [&] { return client.ready(); } );
+    CHECK( client.selected_save() == "双端存档" );
+    REQUIRE( client.can_join() );
+    REQUIRE( view().members.front().name == "Host" );
+    REQUIRE( view().members.back().name == "Guest" );
     REQUIRE( view().members.size() == 2 );
     CHECK( std::string( client.lobby_status( view().members.front() ) ) ==
            fp3d_ui::text( "In game", "游戏中" ) );
@@ -1560,6 +1568,21 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
     if( role == "host" ) {
         create( "Host", static_cast<std::uint16_t>( std::stoi( port ) ) );
         REQUIRE( view().host );
+        fp3d_save_preview::room_preview preview;
+        preview.world = "First world";
+        preview.character = "Host A";
+        preview.days = 11;
+        preview.last_played = "2026-12-29 22:19";
+        preview.difficulty = { "100%", "100%", "0.00", "1.00" };
+        preview.mods = { "dda", "magiclysm" };
+        preview.width = 480;
+        preview.height = 270;
+        preview.pixels.resize( preview.width * preview.height * 3 );
+        for( size_t i = 0; i < preview.pixels.size(); ++i ) {
+            preview.pixels[i] = static_cast<char>( i % 251 );
+        }
+        // Both clients arrive after selection. The preview must outlive the room UI.
+        fp3d_multiplayer::choose_save( preview.world, preview.encode() );
         REQUIRE( begin_loading( folder ) );
         finish_loading( true );
         clear_map();
@@ -1578,6 +1601,24 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         REQUIRE( wait_for( [] { return view().members.size() == 3; } ) );
         check_title( 3 );
         REQUIRE_FALSE( fp3d_lan::kick( view().members.front().connection_id ) );
+        std::set<std::string> seen;
+        REQUIRE( wait_for( [&]() {
+            for( const auto &peer : view().members ) {
+                if( !peer.host ) {
+                    const auto packet = receive_message( peer.connection_id );
+                    if( packet && packet->type == fp3d_net::kind::chat && packet->payload == "preview" ) {
+                        seen.insert( peer.connection_id );
+                    }
+                }
+            }
+            return seen.size() == 2;
+        } ) );
+        // Pick another character in the same world, now without a screenshot.
+        preview.character = "Host B";
+        preview.days = 20;
+        preview.width = preview.height = 0;
+        preview.pixels.clear();
+        fp3d_multiplayer::choose_save( preview.world, preview.encode() );
         // Both guests must have observed the full roster before we remove one.
         // A slow observer could otherwise process both updates in a single tick.
         bool removed_ready = false;
@@ -1652,6 +1693,32 @@ TEST_CASE( "room_kick_loopback", "[.mp_command_loopback]" )
         const auto key = view().members.front().connection_id;
         check_title( 3 );
         CHECK_FALSE( fp3d_lan::kick( key ) );
+        admission_client client;
+        REQUIRE( wait_for( [&]() {
+            client.service();
+            return client.save_preview && view().save_label == "First world";
+        } ) );
+        const auto first = client.save_preview;
+        const auto preview = fp3d_save_preview::room_preview::decode( *first );
+        REQUIRE( preview );
+        CHECK( preview->world == view().save_label );
+        CHECK( preview->character == "Host A" );
+        CHECK( preview->days == 11 );
+        CHECK( preview->last_played == "2026-12-29 22:19" );
+        CHECK( preview->difficulty[2] == "0.00" );
+        CHECK( preview->mods.size() == 2 );
+        REQUIRE( preview->pixels.size() == 480 * 270 * 3 );
+        CHECK( static_cast<unsigned char>( preview->pixels.back() ) == ( preview->pixels.size() - 1 ) % 251 );
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "preview" ) );
+        REQUIRE( wait_for( [&]() {
+            client.service();
+            return client.save_preview && client.save_preview != first;
+        } ) );
+        const auto changed = fp3d_save_preview::room_preview::decode( *client.save_preview );
+        REQUIRE( changed );
+        CHECK( changed->character == "Host B" );
+        CHECK( changed->days == 20 );
+        CHECK( changed->pixels.empty() );
         REQUIRE( send_message( key, fp3d_net::kind::chat, "ready" ) );
         if( role == "removed" ) {
             REQUIRE( wait_for( [] { return view().error == issue::kicked; } ) );

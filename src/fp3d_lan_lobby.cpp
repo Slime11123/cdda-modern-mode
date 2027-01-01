@@ -9,6 +9,7 @@
 #endif
 #include "fp3d_lan_lobby.h"
 #include "fp3d_identity.h"
+#include "fp3d_room_link.h"
 
 #include <algorithm>
 #include <array>
@@ -162,35 +163,14 @@ using fp3d_net::fast_kind;
 using fallback = fp3d_net::traffic::fallback;
 udp_options options;
 SOCKET realtime_fd = INVALID_SOCKET;
-struct fast_link {
+namespace motion = fp3d_net::motion_link;
+struct fast_link : motion::link {
     // Populated once by the game thread before registration. The reader
     // never accesses lobby members, game objects or our signing credential.
     std::string connection, sender, incoming_prefix;
     bool hosting = false;
     std::mutex lock;
-    clock::time_point input_arrival{};
     sockaddr_in target{};
-    std::uint64_t sent = 0, received = 0, echoed = 0;
-    std::array<clock::time_point, 256> times{};
-    std::deque<fp3d_net::fast_message> inbox;
-    clock::time_point next{}, confirmed{}, arrival{}, sample = clock::now();
-    int rtt = -1, frames = 0, hz = 0;
-    std::uint64_t tcp_up = 0, tcp_down = 0;
-    std::uint64_t up = 0, down = 0, old_up = 0, old_down = 0;
-    int up_rate = 0, down_rate = 0;
-    double jitter = 0;
-    std::bitset<128> history;
-    bool active() const {
-        if( confirmed == clock::time_point{} ) {
-            return false;
-        }
-        // Several unanswered motion samples need a faster failover than idle
-        // probes, ideally before the simulation's 400 ms held-input timeout.
-        const auto timeout = sent - echoed >= 5 ?
-                             std::chrono::milliseconds( std::clamp( 2 * rtt + 4 * static_cast<int>( jitter ),
-                                                     275, 1000 ) ) : 1400ms;
-        return clock::now() - confirmed < timeout;
-    }
 };
 struct peer {
     std::shared_ptr<fast_link> fast = std::make_shared<fast_link>();
@@ -313,28 +293,6 @@ bool blocked()
 {
     return WSAGetLastError() == WSAEWOULDBLOCK;
 }
-std::string safe_field( const std::string &value )
-{
-    std::string result;
-    for( const char ch : value ) {
-        if( result.size() >= 384 ) {
-            break;
-        }
-        if( static_cast<unsigned char>( ch ) >= 32 && ch != 127 ) {
-            result += ch;
-        }
-    }
-    // Keep UTF-8 intact when applying the wire size limit.
-    if( result.size() == 384 && value.size() > result.size() ) {
-        while( !result.empty() && ( static_cast<unsigned char>( result.back() ) & 0xC0 ) == 0x80 ) {
-            result.pop_back();
-        }
-        if( !result.empty() && static_cast<unsigned char>( result.back() ) >= 0xC0 ) {
-            result.pop_back();
-        }
-    }
-    return result;
-}
 // Authenticate every fragment against the negotiated session, socket and direction.
 std::string transcript( const peer &p, const std::string &packet, bool from_host )
 {
@@ -389,7 +347,7 @@ bool flush_output( peer &p )
     if( !p.out.empty() ) {
         const int n = send( p.socket, p.out.data(), static_cast<int>( p.out.size() ), 0 );
         if( n > 0 ) {
-            p.fast->tcp_up += n;
+            p.fast->reliable_up += n;
             p.out.erase( 0, n );
         } else if( n == 0 || !blocked() ) {
             return false;
@@ -450,14 +408,7 @@ bool send_fragments( peer &p )
     const auto now = clock::now();
     if( now - f.sample >= 1s ) {
         std::lock_guard<std::mutex> guard( f.lock );
-        const double sec = std::chrono::duration<double>( now - f.sample ).count();
-        f.up_rate = static_cast<int>( ( f.up + f.tcp_up - f.old_up ) / sec );
-        f.down_rate = static_cast<int>( ( f.down + f.tcp_down - f.old_down ) / sec );
-        f.old_up = f.up + f.tcp_up;
-        f.old_down = f.down + f.tcp_down;
-        f.hz = static_cast<int>( std::round( f.frames / sec ) );
-        f.frames = 0;
-        f.sample = now;
+        motion::sample_rates( f, now );
     }
     if( !p.channel.heartbeat() ) {
         return false;
@@ -515,7 +466,7 @@ bool exchange( peer &p )
     }
     const int n = recv( p.socket, buf, static_cast<int>( limit - p.in.size() ), 0 );
     if( n > 0 ) {
-        p.fast->tcp_down += n;
+        p.fast->reliable_down += n;
         p.in.append( buf, n );
         return p.in.size() <= limit;
     }
@@ -816,7 +767,7 @@ bool read_room( const std::string &message )
     if( f.size() < 11 || f.size() > 5 + 3 * fp3d_net::max_members ||
         ( f.size() - 5 ) % 3 != 0 || f[0] != room_frame ||
         f[1] != state.session_id || f[2] != std::to_string( host.sequence + 1 ) ||
-        f[3] != safe_field( f[3] ) || f[4] != "lan:" + host.player ||
+        f[3] != fp3d_net::room_save_label( f[3] ) || f[4] != "lan:" + host.player ||
         !fp3d_identity::verify( host.player, host.nonce + "\n" + message.substr( 0, message.rfind( '\t' ) ),
                                 f.back() ) ) {
         return false;
@@ -848,25 +799,9 @@ bool read_room( const std::string &message )
 }
 // Authenticated capability probe and per-direction sequence space. The connection
 // UUID is only a lookup key. The signature also binds the room, nonce and direction.
-constexpr size_t prefix = 3 + 36 + 8 + 8 + 8 + 2 + 1;
+constexpr size_t prefix = 3 + 36 + motion::header_bytes;
 constexpr size_t proof_bytes = 64;
 static_assert( prefix + proof_bytes + fp3d_net::fast_limit <= fp3d_net::datagram_limit );
-
-void append_number( std::string &out, std::uint64_t n, int count = 8 )
-{
-    for( int i = 0; i < count; ++i, n >>= 8 ) {
-        out.push_back( static_cast<char>( n & 255 ) );
-    }
-}
-
-std::uint64_t read_number( std::string_view in, size_t at, int count = 8 )
-{
-    std::uint64_t v = 0;
-    for( int i = 0; i < count; ++i ) {
-        v |= std::uint64_t( static_cast<unsigned char>( in[at + i] ) ) << ( i * 8 );
-    }
-    return v;
-}
 
 bool transmit( peer &p, fast_kind type, std::uint64_t tick, const std::string &data )
 {
@@ -877,13 +812,7 @@ bool transmit( peer &p, fast_kind type, std::uint64_t tick, const std::string &d
     }
     const auto now = clock::now();
     std::string wire = "DU1" + p.connection;
-    append_number( wire, f.sent + 1 );
-    append_number( wire, tick );
-    append_number( wire, f.received );
-    append_number( wire, f.received ? std::min<std::int64_t>( 65535,
-                   std::chrono::duration_cast<std::chrono::milliseconds>( now - f.arrival ).count() ) : 0, 2 );
-    wire.push_back( static_cast<char>( type ) );
-    wire += data;
+    motion::append( wire, f, type, tick, data, now );
     const auto signature = local.sign( transcript( p, wire, state.host ) );
     if( signature.size() != proof_bytes * 2 ) {
         return false;
@@ -898,29 +827,16 @@ bool transmit( peer &p, fast_kind type, std::uint64_t tick, const std::string &d
         static_cast<int>( wire.size() ) ) {
         return false;
     }
-    f.times[++f.sent % f.times.size()] = now;
-    f.up += wire.size();
-    f.frames += type == fast_kind::players;
-    f.next = now + 220ms;
+    motion::sent( f, type, wire.size(), now );
     return true;
 }
 
 void ingest( fast_link &f, std::string_view wire, const sockaddr_in &from, clock::time_point arrival )
 {
     std::unique_lock<std::mutex> guard( f.lock );
-    const auto seq = read_number( wire, 39 );
-    const auto tick = read_number( wire, 47 );
-    const auto echo = read_number( wire, 55 );
-    const auto type = static_cast<fast_kind>( wire[prefix - 1] );
     const auto body = wire.substr( 0, wire.size() - proof_bytes );
-    const auto data = body.substr( prefix );
-    const bool delayed = seq <= f.received;
-    if( !seq || ( delayed && ( f.received - seq >= f.history.size() ||
-                               f.history.test( f.received - seq ) ) ) ||
-        echo > f.sent || data.size() > fp3d_net::fast_limit ||
-        ( type == fast_kind::pulse ? !data.empty() :
-          data.empty() || ( f.hosting ? type != fast_kind::input :
-                            type < fast_kind::players || type > fast_kind::vehicles ) ) ) {
+    const auto payload = body.substr( 3 + 36 );
+    if( !motion::valid( f, f.hosting, payload ) ) {
         return;
     }
     // Only this reader advances the receive window. Let the game send
@@ -937,15 +853,7 @@ void ingest( fast_link &f, std::string_view wire, const sockaddr_in &from, clock
         return;
     }
     guard.lock();
-    f.down += wire.size();
-    if( delayed ) {
-        // A verified late datagram fills a loss gap, but never moves the endpoint,
-        // refreshes liveness, acknowledges input or reaches the simulation.
-        f.history.set( f.received - seq );
-        return;
-    }
-    const auto now = arrival;
-    if( f.hosting ) {
+    if( f.hosting && motion::read_number( payload, 0 ) > f.received ) {
         // Never redirect to an unsigned sender. Permit fresh signed NAT rebinding.
         if( f.target.sin_port != from.sin_port || f.target.sin_addr.s_addr != from.sin_addr.s_addr ) {
             f.confirmed = {};
@@ -953,49 +861,7 @@ void ingest( fast_link &f, std::string_view wire, const sockaddr_in &from, clock
             f.target = from;
         }
     }
-    f.history <<= std::min<std::uint64_t>( seq - f.received, f.history.size() );
-    f.history.set( 0 );
-    f.received = seq;
-    f.arrival = now;
-    if( echo > f.echoed && f.sent - echo < f.times.size() ) {
-        f.echoed = echo;
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 now - f.times[echo % f.times.size()] ).count();
-        if( elapsed < 1400 ) {
-            const int sample = std::max( 0, static_cast<int>( elapsed ) -
-                                         static_cast<int>( read_number( wire, 63, 2 ) ) );
-            if( f.rtt >= 0 ) {
-                f.jitter += ( std::abs( sample - f.rtt ) - f.jitter ) * .125;
-            }
-            f.rtt = f.rtt < 0 ? sample : ( 7 * f.rtt + sample + 4 ) / 8;
-            f.confirmed = now;
-        }
-    }
-    if( type == fast_kind::pulse || !f.active() ) {
-        return;
-    }
-    f.frames += type == fast_kind::players;
-    if( ( type == fast_kind::input || type == fast_kind::players ) && !f.inbox.empty() ) {
-        f.inbox.erase( std::remove_if( f.inbox.begin(), f.inbox.end(), [type]( const auto &msg ) {
-            return msg.type == type;
-        } ), f.inbox.end() );
-    }
-    if( f.inbox.size() >= 32 ) {
-        // Preserve the latest player correction and input acknowledgement
-        // when a slow frame accumulates several batches of creature poses.
-        const auto discard = std::find_if( f.inbox.begin(), f.inbox.end(), []( const auto &msg ) {
-            return msg.type != fast_kind::players;
-        } );
-        if( discard != f.inbox.end() ) {
-            f.inbox.erase( discard );
-        } else {
-            return;
-        }
-    }
-    if( type == fast_kind::input ) {
-        f.input_arrival = arrival;
-    }
-    f.inbox.push_back( { type, tick, std::string( data ) } );
+    motion::accept( f, payload, wire.size(), arrival );
 }
 
 // One blocking socket wait per room, independent of rendering and map
@@ -1175,9 +1041,8 @@ bool send_fast( const std::string &connection, fast_kind type, std::uint64_t tic
         return false;
     }
     std::lock_guard<std::mutex> guard( p->fast->lock );
-    return p->fast->active() && !data.empty() &&
-           ( state.host ? type >= fast_kind::players && type <= fast_kind::vehicles :
-             type == fast_kind::input ) && transmit( *p, type, tick, data );
+    return p->fast->active() && !data.empty() && motion::allowed( state.host, type, data ) &&
+           transmit( *p, type, tick, data );
 }
 
 std::optional<fp3d_net::fast_message> receive_fast( const std::string &connection )
@@ -1186,21 +1051,9 @@ std::optional<fp3d_net::fast_message> receive_fast( const std::string &connectio
     if( !p ) {
         return {};
     }
-    // A higher UDP sequence must never overtake a queued reliable edge.
-    if( state.host && p->channel.has_received() ) {
-        return {};
-    }
     auto &f = *p->fast;
     std::lock_guard<std::mutex> guard( f.lock );
-    if( !f.active() || f.inbox.empty() ) {
-        return {};
-    }
-    auto next = std::move( f.inbox.front() );
-    f.inbox.pop_front();
-    if( next.type == fast_kind::input && clock::now() - f.input_arrival >= 400ms ) {
-        return {};
-    }
-    return next;
+    return motion::receive( f, state.host && p->channel.has_received() );
 }
 
 bool send_message( const std::string &connection, fp3d_net::kind type, const std::string &data )
@@ -1231,9 +1084,7 @@ bool update_ready( const std::string &key )
     std::lock_guard<std::mutex> guard( f.lock );
     // A crowd can generate many actor batches per step. Only player corrections
     // warrant interrupting a frame wait. Leave all packets for service().
-    return f.active() && std::any_of( f.inbox.begin(), f.inbox.end(), []( const auto &msg ) {
-        return msg.type == fast_kind::players;
-    } );
+    return motion::correction_ready( f );
 }
 
 std::optional<fp3d_net::message> receive_message( const std::string &connection, bool command_only )
@@ -1258,21 +1109,9 @@ fp3d_net::traffic traffic_stats( const std::string &connection )
     auto data = link->channel.statistics();
     std::lock_guard<std::mutex> guard( link->fast->lock );
     const auto &f = *link->fast;
-    data.hybrid = f.active();
+    motion::statistics( f, data );
     data.reason = data.hybrid ? fallback::none : unavailable != fallback::none ? unavailable :
                   ( f.sent < 6 && !state.host ) ? fallback::probing : fallback::timeout;
-    data.udp_rtt = f.rtt;
-    data.jitter = f.jitter;
-    data.udp_bytes = f.up + f.down;
-    data.wire_bytes = f.tcp_up + f.tcp_down + data.udp_bytes;
-    data.up_bps = f.up_rate;
-    data.down_bps = f.down_rate;
-    const auto count = std::min<std::uint64_t>( f.received, f.history.size() );
-    // Leave a short reorder grace window out of the loss estimate.
-    constexpr size_t grace = 4;
-    data.loss = count > grace ? 100. * ( count - grace - ( f.history >> grace ).count() ) /
-                ( count - grace ) : 0;
-    data.sync_hz = f.hz;
     data.tcp_pending = link->channel.queued_bytes() + link->out.size();
     data.tcp_retransmitted = link->retransmitted;
     data.tcp_timeouts = link->timeouts;
@@ -1586,7 +1425,7 @@ static void connect_resolved()
 void choose_save( const std::string &label )
 {
     if( state.host ) {
-        state.save_label = safe_field( label );
+        state.save_label = fp3d_net::room_save_label( label );
         announce();
     }
 }
