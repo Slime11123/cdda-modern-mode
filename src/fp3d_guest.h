@@ -17,7 +17,8 @@ namespace fp3d_multiplayer
 {
 std::vector<matype_id> choose_guest_starting_styles( const avatar &who );
 std::string guest_choices( const avatar &who, const std::vector<matype_id> &styles = {} );
-std::unique_ptr<avatar> create_guest_avatar( const JsonObject &choices, const tripoint_abs_ms &pos );
+std::unique_ptr<avatar> create_guest_avatar( const JsonObject &choices, const tripoint_abs_ms &pos,
+        std::string *rejection = nullptr );
 struct guest_starting_mission_notices {
     bool needs_world_start = false;
     std::vector<std::string> missing_sites;

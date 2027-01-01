@@ -7,6 +7,7 @@
 
 #include <array>
 #include "color.h"
+#include "messages.h"
 #include <map>
 #include <set>
 #include "fp3d_map.h"
@@ -619,7 +620,7 @@ struct inventory_snapshot {
                            const std::set<size_t> &selected );
     void pickup_many( const std::vector<size_t> &indices, bool haul = false );
     fp3d_hud::data sidebar;
-    std::vector<std::pair<std::string, std::string>> history;
+    std::vector<Messages::recent_message_info> history;
     void update_sidebar( const fp3d_hud::data &hud );
     struct unload_stack {
         int pocket;

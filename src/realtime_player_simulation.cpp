@@ -1442,7 +1442,11 @@ native_player_simulation::native_player_simulation( game &owner, map &here, avat
 // Non-owning, just like guest_actor::body. Remove bindings before the
 // admission server releases its avatars. Never look up an unassigned ID.
 static std::map<int, avatar *> remote_bodies;
-static std::map<const avatar *, std::deque<std::string>> guest_notices;
+struct queued_notice {
+    std::string text;
+    game_message_type type;
+};
+static std::map<const avatar *, std::deque<queued_notice>> guest_notices;
 static std::map<const avatar *, bool> guest_hits;
 
 void record_attack_contact( const Creature *source, const Creature &target )
@@ -1473,7 +1477,7 @@ void consume_guest_hit( const avatar &recipient )
     }
 }
 
-void queue_guest_notice( const avatar &recipient, const std::string &text )
+void queue_guest_notice( const avatar &recipient, const std::string &text, game_message_type type )
 {
     const auto owner = remote_bodies.find( recipient.getID().get_value() );
     if( text.empty() || owner == remote_bodies.end() || owner->second != &recipient ) {
@@ -1483,13 +1487,19 @@ void queue_guest_notice( const avatar &recipient, const std::string &text )
     if( queue.size() == 64 ) {
         queue.pop_front();
     }
-    queue.push_back( text );
+    queue.push_back( { text, type } );
 }
 
 const std::string *guest_notice( const avatar &recipient )
 {
     const auto it = guest_notices.find( &recipient );
-    return it == guest_notices.end() || it->second.empty() ? nullptr : &it->second.front();
+    return it == guest_notices.end() || it->second.empty() ? nullptr : &it->second.front().text;
+}
+
+game_message_type guest_notice_type( const avatar &recipient )
+{
+    const auto it = guest_notices.find( &recipient );
+    return it == guest_notices.end() || it->second.empty() ? m_neutral : it->second.front().type;
 }
 
 void consume_guest_notice( const avatar &recipient )
@@ -1516,7 +1526,7 @@ scoped_player_messages::~scoped_player_messages()
     current = previous;
 }
 
-bool scoped_player_messages::redirect( const std::string &text )
+bool scoped_player_messages::redirect( const std::string &text, game_message_type type )
 {
     if( !current ) {
         return false;
@@ -1529,7 +1539,7 @@ bool scoped_player_messages::redirect( const std::string &text )
         return false;
     }
     // A disconnected, unadmitted or replaced guest cannot fall back to the host's log.
-    queue_guest_notice( *recipient, text );
+    queue_guest_notice( *recipient, text, type );
     return true;
 }
 
@@ -1763,7 +1773,7 @@ bool guest_watches_spawn( const tripoint_abs_ms &pos )
         }
         const swap_map context( *view );
         const auto tile = view->get_bub( pos );
-        if( view->sees( view->get_bub( eye ), tile, viewer.sight_range( view->ambient_light_at( tile ) ) ) ) {
+        if( sees_tile( viewer, *view, tile ) ) {
             return true;
         }
     }

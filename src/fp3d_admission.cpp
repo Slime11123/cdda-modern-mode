@@ -1378,10 +1378,11 @@ bool write_guest_notice( JsonOut &out, const avatar &recipient, size_t packet_si
     JsonOut value( encoded );
     value.write( *notice );
     // Use the ordered poses stream's actual limit, not the generic control packet limit.
-    if( packet_size + static_cast<size_t>( encoded.tellp() ) + 32 > fp3d_net::channel::poses_payload_limit ) {
+    if( packet_size + static_cast<size_t>( encoded.tellp() ) + 48 > fp3d_net::channel::poses_payload_limit ) {
         return false;
     }
     out.member( "notice", *notice );
+    out.member( "notice_type", static_cast<int>( realtime::guest_notice_type( recipient ) ) );
     return true;
 }
 
@@ -1472,9 +1473,10 @@ std::string admission_server::admit( const std::string &key, const std::string &
                 return "space";
             }
             const auto draft = json_loader::from_string( obj.get_string( "draft" ) ).get_object();
-            guest->player = create_guest_avatar( draft, *pos );
+            std::string rejection;
+            guest->player = create_guest_avatar( draft, *pos, &rejection );
             if( !guest->player || guest->player->is_dead_state() ) {
-                return "invalid";
+                return rejection.empty() ? "invalid" : rejection;
             }
             guest->scenario = draft.get_string( "scenario" );
             r.world = world_id();
@@ -1578,12 +1580,12 @@ std::string admission_server::admit( const std::string &key, const std::string &
         if( starting_mission_notices.needs_world_start ) {
             realtime::queue_guest_notice( *entry->player, fp3d_ui::text(
                 "Some starting missions require generating a new world and were not assigned when joining this room.",
-                "部分开局任务需要生成新世界，加入此房间时未发放。" ) );
+                "部分开局任务需要生成新世界，加入此房间时未发放。" ), m_warning );
         }
         for( const std::string &name : starting_mission_notices.missing_sites ) {
             realtime::queue_guest_notice( *entry->player, fp3d_ui::text(
                 "Starting mission not assigned (no matching site in the loaded area): ",
-                "已加载范围无匹配地点，未分配开局任务：" ) + name );
+                "已加载范围无匹配地点，未分配开局任务：" ) + name, m_warning );
         }
     }
     const auto &r = guests.at( key )->record;
@@ -2016,7 +2018,7 @@ void admission_server::service()
                         if( guest.terrain.last_action != previous && !realtime::guest_notice( *guest.player ) ) {
                             realtime::queue_guest_notice( *guest.player, fp3d_ui::text(
                                 "Action unavailable. Check the target, distance and requirements.",
-                                "当前无法操作，请检查目标、距离和所需条件。" ) );
+                                "当前无法操作，请检查目标、距离和所需条件。" ), m_warning );
                         }
                         continue;
                     }
@@ -2208,6 +2210,8 @@ void admission_client::lost_transport()
     fp3d_spell_mode::overlay.reset();
     const auto &room = view();
     const bool transient = room.error == issue::room_timeout ||
+                           ( selected_method() == method::eos && room.error == issue::service &&
+                             room.status == fp3d_eos::connection::unavailable ) ||
                            ( !room.host && !room.code.empty() && room.error != issue::closed &&
                              room.error != issue::kicked );
     auto target = std::move( resume );
@@ -2251,7 +2255,13 @@ bool admission_client::retry_transport()
             lost_transport();
         } else if( now >= retry_at ) {
             retry_at = now + std::chrono::seconds( 3 );
-            join( resume->code, resume->nickname );
+            if( resume->provider == method::eos && room.status == fp3d_eos::connection::unavailable ) {
+                // The platform can lose its login independently of the P2P
+                // channel. Joining is only possible after Connect succeeds.
+                fp3d_eos::start();
+            } else {
+                join( resume->code, resume->nickname );
+            }
         }
         return false;
     }

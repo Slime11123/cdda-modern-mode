@@ -18,7 +18,6 @@
 #include "map.h"
 #include "mapdata.h"
 #include "trap.h"
-#include "vpart_position.h"
 
 namespace fp3d_multiplayer
 {
@@ -133,14 +132,15 @@ std::optional<tripoint_abs_ms> find_respawn( map &primary, const tripoint_abs_ms
     } );
 }
 
-bool safe_spawn( const tripoint_abs_ms &pos, const std::vector<tripoint_abs_ms> &reserved )
+static bool clear_spawn_tile( const tripoint_abs_ms &pos,
+                              const std::vector<tripoint_abs_ms> &reserved )
 {
     map &here = get_map();
     if( !here.inbounds( pos ) || std::find( reserved.begin(), reserved.end(), pos ) != reserved.end() ) {
         return false;
     }
     const auto p = here.get_bub( pos );
-    if( here.has_furn( p ) || here.veh_at( p ) || !here.passable( p ) || !here.has_floor( p ) ||
+    if( here.has_furn( p ) || !here.passable( p ) || !here.has_floor( p ) ||
         here.is_open_air( p ) || here.dangerous_field_at( p ) ||
         here.get_radiation( p ) > 0 || !( here.tr_at( p ).is_null() || here.tr_at( p ).is_benign() ) ) {
         return false;
@@ -159,5 +159,29 @@ bool safe_spawn( const tripoint_abs_ms &pos, const std::vector<tripoint_abs_ms> 
     }
     // The dead avatar still has a map coordinate but no live collision body.
     return realtime::native_collision_map( here ).can_place_actor( creatures, pos, 0.5, 0.5 );
+}
+
+bool safe_spawn( const tripoint_abs_ms &pos, const std::vector<tripoint_abs_ms> &reserved )
+{
+    const map &here = get_map();
+    if( !clear_spawn_tile( pos, reserved ) || realtime::vehicle_blocks_spawn( here, pos ) ) {
+        return false;
+    }
+    // A gap between mounts or against a wall may be empty but impossible
+    // to leave. Require a full step on foot without boarding or corner-cutting.
+    bool beside_vehicle = false;
+    for( const point &offset : four_adjacent_offsets ) {
+        const auto next = pos + offset;
+        if( !here.inbounds( next ) ) {
+            continue;
+        }
+        if( realtime::vehicle_blocks_spawn( here, next ) ) {
+            beside_vehicle = true;
+        } else if( clear_spawn_tile( next, reserved ) ) {
+            return true;
+        }
+    }
+    // Keep the original rules for enclosed birth tiles away from vehicles.
+    return !beside_vehicle;
 }
 }

@@ -321,10 +321,10 @@ CachedTTFFont::CachedTTFFont(
 SDL_Texture_Ptr CachedTTFFont::create_glyph( const SDL_Renderer_Ptr &renderer,
         const std::string &ch,
         int &ch_width,
-        const int color )
+        const SDL_Color color )
 {
     const auto function = fontblending ? TTF_RenderText_Blended : TTF_RenderText_Solid;
-    SDL_Surface_Ptr sglyph( function( font.get(), ch.c_str(), ch.size(), windowsPalette[color] ) );
+    SDL_Surface_Ptr sglyph( function( font.get(), ch.c_str(), ch.size(), color ) );
     if( !sglyph ) {
         dbg( D_ERROR ) << "Failed to create glyph for " << ch << ": " << SDL_GetError();
         return nullptr;
@@ -403,14 +403,17 @@ bool CachedTTFFont::isGlyphProvided( const std::string &ch ) const
 
 void CachedTTFFont::OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &,
                                 const std::string &ch, const point &p,
-                                unsigned char color, const float opacity )
+                                unsigned char color, const float opacity, const SDL_Color *ink )
 {
-    key_t    key {ch, static_cast<unsigned char>( color & 0xf )};
+    // Keep themed and terminal glyphs separate, even for the same character.
+    const SDL_Color fg = ink ? *ink : windowsPalette[color & 0xf];
+    key_t key{ ch, ( Uint32( fg.a ) << 24 ) | ( Uint32( fg.r ) << 16 ) |
+               ( Uint32( fg.g ) << 8 ) | fg.b };
 
     auto it = glyph_cache_map.find( key );
     if( it == std::end( glyph_cache_map ) ) {
         cached_t new_entry;
-        new_entry.texture = create_glyph( renderer, key.codepoints, new_entry.width, key.color );
+        new_entry.texture = create_glyph( renderer, key.codepoints, new_entry.width, fg );
         it = glyph_cache_map.insert( std::make_pair( std::move( key ), std::move( new_entry ) ) ).first;
     }
     const cached_t &value = it->second;
@@ -552,9 +555,16 @@ bool BitmapFont::isGlyphProvided( const std::string &ch ) const
 
 void BitmapFont::OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &geometry,
                              const std::string &ch, const point &p,
-                             unsigned char color, const float opacity )
+                             unsigned char color, const float opacity, const SDL_Color *ink )
 {
     const int t = UTF8_getch( ch );
+    if( ink ) {
+        // The final bitmap sheet contains the original white glyphs.
+        SDL_SetTextureColorMod( ascii.back().get(), ink->r, ink->g, ink->b );
+        BitmapFont::OutputChar( renderer, geometry, t, p, ascii.size() - 1, opacity );
+        SDL_SetTextureColorMod( ascii.back().get(), 255, 255, 255 );
+        return;
+    }
     BitmapFont::OutputChar( renderer, geometry, t, p, color, opacity );
 }
 
@@ -652,7 +662,7 @@ bool FontFallbackList::isGlyphProvided( const std::string & ) const
 void FontFallbackList::OutputChar( const SDL_Renderer_Ptr &renderer,
                                    const GeometryRenderer_Ptr &geometry,
                                    const std::string &ch, const point &p,
-                                   unsigned char color, const float opacity )
+                                   unsigned char color, const float opacity, const SDL_Color *ink )
 {
     auto cached = glyph_font.find( ch );
     if( cached == glyph_font.end() ) {
@@ -663,7 +673,7 @@ void FontFallbackList::OutputChar( const SDL_Renderer_Ptr &renderer,
             }
         }
     }
-    ( *cached->second )->OutputChar( renderer, geometry, ch, p, color, opacity );
+    ( *cached->second )->OutputChar( renderer, geometry, ch, p, color, opacity, ink );
 }
 
 #endif // TILES

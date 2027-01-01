@@ -2218,6 +2218,41 @@ static bool step_hits_square( world_position from, world_position to, const chas
            !separated( -r.s, r.c ) && ( ( dx == 0 && dy == 0 ) || !separated( -dy, dx ) );
 }
 
+bool vehicle_blocks_spawn( const map &here, const tripoint_abs_ms &pos )
+{
+    if( here.veh_at( pos ) ) {
+        return true;
+    }
+    const chassis_tile tile{ pos.x() + 0.5, pos.y() + 0.5, { 1.0, 0.0 } };
+    for( const vehicle *veh : here.get_cache_ref( pos.z() ).vehicle_list ) {
+        const auto pose = ground_vehicle_pose( *veh );
+        const auto r = axes( pose.heading );
+        // Allow half a second to take the first step. Sweep the player in
+        // the opposite direction so reversing vehicles are handled too.
+        const double travel = pose.speed * tiles_per_second_per_velocity * 0.5;
+        const world_position from{ tile.x, tile.y, pos.z() };
+        const world_position to{ tile.x - travel * r.c, tile.y - travel * r.s, pos.z() };
+        const auto bounds = vehicle_interest_offsets( *veh, pose );
+        if( std::max( from.x, to.x ) + 0.5 <= pose.x + bounds.min.x ||
+            std::min( from.x, to.x ) - 0.5 >= pose.x + bounds.max.x ||
+            std::max( from.y, to.y ) + 0.5 <= pose.y + bounds.min.y ||
+            std::min( from.y, to.y ) - 0.5 >= pose.y + bounds.max.y ) {
+            continue;
+        }
+        for( const vpart_reference &part : veh->get_all_parts() ) {
+            if( part.part().removed || part.part().is_fake || part.pos_abs().z() != pos.z() ) {
+                continue;
+            }
+            // Even an open door, aisle or free seat is not a spawn point.
+            const auto box = part_footprint( pose, part.part().mount - veh->pivot_anchor[0], r );
+            if( overlaps( tile, box, 1e-7 ) || ( travel != 0.0 && step_hits_square( from, to, box ) ) ) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // A doorway also contains a frame, and may contain a roof and aisle.
 // Resolve the entire mount before testing its rotated footprint.
 static bool open_passage( const vehicle &veh, const point_rel_ms &mount )

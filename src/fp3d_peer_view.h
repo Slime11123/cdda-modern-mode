@@ -39,6 +39,7 @@ namespace fp3d_targeting { struct target; }
 #include "safe_reference.h"
 #include "realtime_cooperation.h"
 #include "fp3d_hud.h"
+#include "messages.h"
 #include "weapon_mode.h"
 #include "fp3d_peer_vehicle.h"
 #include "fp3d_peer_impacts.h"
@@ -533,7 +534,7 @@ struct peer_view {
     void receive_preview( const std::string &payload );
     void inspect_tile( const std::optional<tripoint_abs_ms> &position, bool perspective,
                        std::uint64_t entity = 0, const fp3d_targeting::target *picked = nullptr );
-    std::vector<std::pair<std::string, std::string>> history;
+    std::vector<Messages::recent_message_info> history;
     void log_event( fp3d_hud::data &data, const std::string &text, nc_color color );
     std::optional<fp3d_hud::activity_view> work;
     std::string work_id;

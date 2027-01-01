@@ -380,7 +380,7 @@ struct personal_progress {
         awards( stats, [&who]( const achievement *a, bool enabled ) {
             if( enabled ) {
                 queue_guest_notice( who, string_format( _( "You completed the achievement \"%s\"." ),
-                                    a->name().translated() ) );
+                                    a->name().translated() ), m_good );
             }
         }, []( const achievement *, bool ) {}, true ) {
         const auto *saved = who.maybe_get_value( "fp3d_personal_progress" );

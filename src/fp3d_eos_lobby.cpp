@@ -1,5 +1,6 @@
 #include "fp3d_eos_lobby.h"
 #include "fp3d_eos_directory.h"
+#include "fp3d_eos_rooms.h"
 
 #include <algorithm>
 #include <cctype>
@@ -114,6 +115,14 @@ void start() { current.error = issue::setup; }
 void tick() {}
 void stop() {}
 void close_directory() {}
+const room_browser &browse_rooms( bool ) { static const room_browser empty; return empty; }
+const std::string &room_title() { static const std::string empty; return empty; }
+bool room_locked() { return false; }
+bool checking_password() { return false; }
+access_error room_error() { return access_error::none; }
+void forget_password() {}
+void host_room( const std::string &, const std::string &, bool, const std::string & ) {}
+void enter_room( const std::string &, const std::string &, const std::string & ) {}
 void create( const std::string & ) {}
 void join( const std::string &, const std::string & ) {}
 void choose_save( const std::string & ) {}
@@ -125,6 +134,7 @@ void leave() {}
 // Only compile this implementation against Epic's official SDK headers.
 #if defined(FP3D_EOS_SDK)
 #include "fp3d_eos_windows.h"
+#include "fp3d_eos_password.h"
 #include <SDL3/SDL.h>
 #include "fp3d_identity.h"
 #include "fp3d_room_link.h"
@@ -166,12 +176,13 @@ namespace
     X(EOS_Lobby_AddNotifyLobbyMemberStatusReceived) X(EOS_Lobby_RemoveNotifyLobbyMemberStatusReceived) \
     X(EOS_P2P_AddNotifyPeerConnectionRequest) X(EOS_P2P_RemoveNotifyPeerConnectionRequest) \
     X(EOS_Lobby_KickMember) X(EOS_Lobby_LeaveLobby) X(EOS_Lobby_CreateLobbySearch) X(EOS_LobbySearch_SetParameter) \
-    X(EOS_LobbySearch_Find) X(EOS_LobbySearch_GetSearchResultCount) \
+    X(EOS_LobbySearch_SetLobbyId) X(EOS_LobbySearch_Find) X(EOS_LobbySearch_GetSearchResultCount) \
     X(EOS_LobbySearch_CopySearchResultByIndex) X(EOS_LobbySearch_Release) X(EOS_Lobby_JoinLobby) \
     X(EOS_Lobby_CopyLobbyDetailsHandle) X(EOS_LobbyDetails_Release) \
+    X(EOS_LobbyDetails_CopyInfo) X(EOS_LobbyDetails_Info_Release) \
     X(EOS_LobbyDetails_GetLobbyOwner) X(EOS_LobbyDetails_GetMemberCount) \
     X(EOS_LobbyDetails_GetMemberByIndex) X(EOS_LobbyDetails_CopyMemberAttributeByKey) \
-    X(EOS_Lobby_Attribute_Release) \
+    X(EOS_LobbyDetails_CopyAttributeByKey) X(EOS_Lobby_Attribute_Release) \
     X(EOS_Lobby_UpdateLobbyModification) X(EOS_LobbyModification_AddAttribute) \
     X(EOS_LobbyModification_AddMemberAttribute) X(EOS_Lobby_UpdateLobby) \
     X(EOS_Platform_GetP2PInterface) X(EOS_P2P_SendPacket) X(EOS_P2P_ReceivePacket) \
@@ -192,7 +203,17 @@ struct sdk_api {
 
 using clock_type = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+constexpr const char *game_bucket = "cdda-modern-lobby-v1";
+constexpr const char *title_key = "cdda_title_v1";
+constexpr const char *access_key = "cdda_access_v1";
 constexpr const char *code_key = "cdda_room_code";
+// A stable lookup key survives both an SDK reconnect and a client restart.
+// Keep the public code attribute for older clients and verify it on lookup.
+std::string game_lobby_id( const std::string &code )
+{
+    return "cddamodernroomv1" + code;
+}
+
 constexpr std::string_view save_prefix = "eos-save:";
 namespace motion = fp3d_net::motion_link;
 constexpr uint8_t motion_channel = 49;
@@ -209,6 +230,10 @@ const EOS_P2P_SocketId game_socket{ EOS_P2P_SOCKETID_API_LATEST, "CDDAModernMP4"
 
 struct game_peer {
     std::string key;
+    std::string self_key;
+    bool authorized = false;
+    bool rejected = false;
+    clock_type::time_point next_proof{};
     std::string outgoing;
     std::string incoming;
     fp3d_net::channel channel;
@@ -274,9 +299,23 @@ struct environment {
     }
     EOS_ProductUserId local = nullptr;
     EOS_ProductUserId owner = nullptr;
+    EOS_HLobbySearch scan = nullptr;
+    room_browser list;
+    clock_type::time_point next_scan{};
+    std::string title;
+    room_key key;
+    bool locked = false;
+    bool checking = false;
+    bool publish_failed = false;
+    std::map<EOS_ProductUserId, clock_type::time_point> access_deadlines;
+    access_error access_issue = access_error::none;
     EOS_HLobbySearch search = nullptr;
     std::string id;
     std::string requested_code;
+    std::string requested_id;
+    std::string last_guest_code;
+    std::string last_guest_id;
+    bool searching_by_id = false;
     std::string name;
     std::vector<EOS_ProductUserId> order;
     clock_type::time_point next_refresh{};
@@ -292,6 +331,18 @@ struct environment {
     }
     void clear_room() {
         clear_peers();
+        if( current.host || checking || publish_failed ) {
+            key.clear();
+        }
+        current.pending = false;
+        publish_failed = false;
+        access_deadlines.clear();
+        checking = false;
+        locked = false;
+        title.clear();
+        next_scan = {};
+        list.rooms.clear();
+        list.scanned = false;
         id.clear();
         order.clear();
         owner = nullptr;
@@ -303,20 +354,17 @@ struct environment {
         close_requested = false;
         misses = 0;
     }
-    void release() {
+    void reset_platform() {
         unsubscribe();
         clear_peers();
         p2p = nullptr;
         clear_search();
+        if( scan ) {
+            api.EOS_LobbySearch_Release( std::exchange( scan, nullptr ) );
+        }
+        list = {};
         if( platform ) {
             api.EOS_Platform_Release( std::exchange( platform, nullptr ) );
-        }
-        if( initialized ) {
-            api.EOS_Shutdown();
-            initialized = false;
-        }
-        if( module ) {
-            SDL_UnloadObject( std::exchange( module, nullptr ) );
         }
         hall = {};
         roster = {};
@@ -325,6 +373,18 @@ struct environment {
         local = nullptr;
         clear_room();
         current.pending = false;
+    }
+    void release() {
+        reset_platform();
+        // EOS_Shutdown is terminal for the process. A lost login or timed
+        // out room request only needs a new platform, not a new SDK.
+        if( initialized ) {
+            api.EOS_Shutdown();
+            initialized = false;
+        }
+        if( module ) {
+            SDL_UnloadObject( std::exchange( module, nullptr ) );
+        }
     }
     ~environment() {
         release();
@@ -544,11 +604,19 @@ void EOS_CALL device_ready( const EOS_Connect_CreateDeviceIdCallbackInfo *data )
 std::string attribute( EOS_HLobbyDetails details, const char *key, EOS_ProductUserId member )
 {
     EOS_Lobby_Attribute *value = nullptr;
-    EOS_LobbyDetails_CopyMemberAttributeByKeyOptions options{};
-    options.ApiVersion = EOS_LOBBYDETAILS_COPYMEMBERATTRIBUTEBYKEY_API_LATEST;
-    options.TargetUserId = member;
-    options.AttrKey = key;
-    const auto result = state.api.EOS_LobbyDetails_CopyMemberAttributeByKey( details, &options, &value );
+    EOS_EResult result;
+    if( member ) {
+        EOS_LobbyDetails_CopyMemberAttributeByKeyOptions options{};
+        options.ApiVersion = EOS_LOBBYDETAILS_COPYMEMBERATTRIBUTEBYKEY_API_LATEST;
+        options.TargetUserId = member;
+        options.AttrKey = key;
+        result = state.api.EOS_LobbyDetails_CopyMemberAttributeByKey( details, &options, &value );
+    } else {
+        EOS_LobbyDetails_CopyAttributeByKeyOptions options{};
+        options.ApiVersion = EOS_LOBBYDETAILS_COPYATTRIBUTEBYKEY_API_LATEST;
+        options.AttrKey = key;
+        result = state.api.EOS_LobbyDetails_CopyAttributeByKey( details, &options, &value );
+    }
     std::string text;
     if( result == EOS_EResult::EOS_Success && value ) {
         // A private local echo would falsely report a successful publication.
@@ -562,6 +630,7 @@ std::string attribute( EOS_HLobbyDetails details, const char *key, EOS_ProductUs
 }
 
 #include "fp3d_eos_directory.inc"
+#include "fp3d_eos_rooms.inc"
 
 member read_member( EOS_HLobbyDetails details, EOS_ProductUserId user )
 {
@@ -621,6 +690,8 @@ void reconcile_peers()
         if( accept_peer( id ) ) {
             auto &peer = state.peers[id];
             peer.key = key;
+            peer.self_key = self->connection_id;
+            peer.authorized = !state.locked;
             peer.outgoing = outgoing;
             peer.incoming = prefix( key, self->connection_id );
         }
@@ -630,7 +701,7 @@ void reconcile_peers()
 game_peer *lookup_peer( const std::string &key, EOS_ProductUserId *remote = nullptr )
 {
     for( auto &entry : state.peers ) {
-        if( entry.second.key == key && !entry.second.failed ) {
+        if( entry.second.key == key && entry.second.authorized && !entry.second.failed ) {
             if( remote ) {
                 *remote = entry.first;
             }
@@ -726,6 +797,12 @@ void pump_peers()
             }
             auto &peer = found->second;
             const std::string_view bytes( data.data(), n );
+            if( !peer.authorized ) {
+                if( requested == game_channel && bytes.substr( 0, peer.incoming.size() ) == peer.incoming ) {
+                    check_access( sender, peer, bytes.substr( peer.incoming.size() ) );
+                }
+                continue;
+            }
             if( requested == motion_channel ) {
                 const std::string_view expected( peer.incoming );
                 if( bytes.substr( 0, nonce_pair ) == expected.substr( expected.size() - nonce_pair ) &&
@@ -749,6 +826,18 @@ void pump_peers()
     }
     for( auto &[id, peer] : state.peers ) {
         if( peer.failed ) {
+            continue;
+        }
+        if( !peer.authorized ) {
+            const auto now = clock_type::now();
+            if( state.checking && !current.host && now >= peer.next_proof ) {
+                const auto proof = state.key.proof( state.id, peer.key, peer.self_key );
+                if( !proof.empty() && access_packet( id, peer, "PWD1" + proof ) ) {
+                    peer.next_proof = clock_type::time_point::max();
+                } else {
+                    peer.next_proof = now + 500ms;
+                }
+            }
             continue;
         }
         if( !peer.channel.heartbeat() ) {
@@ -794,9 +883,21 @@ void pump_peers()
     }
 }
 
+void EOS_CALL kicked( const EOS_Lobby_KickMemberCallbackInfo *data );
+
+void remove_member( EOS_ProductUserId user )
+{
+    EOS_Lobby_KickMemberOptions options{};
+    options.ApiVersion = EOS_LOBBY_KICKMEMBER_API_LATEST;
+    options.LobbyId = state.id.c_str();
+    options.LocalUserId = state.local;
+    options.TargetUserId = user;
+    state.api.EOS_Lobby_KickMember( state.lobby, &options, nullptr, kicked );
+}
+
 void refresh_room()
 {
-    if( state.id.empty() || current.pending ) {
+    if( state.id.empty() || ( current.pending && !state.checking ) ) {
         return;
     }
     EOS_Lobby_CopyLobbyDetailsHandleOptions copy{};
@@ -843,7 +944,11 @@ void refresh_room()
         return;
     }
     state.order.erase( std::remove_if( state.order.begin(), state.order.end(), [&]( EOS_ProductUserId id ) {
-        return std::find( seen.begin(), seen.end(), id ) == seen.end();
+        if( std::find( seen.begin(), seen.end(), id ) == seen.end() ) {
+            state.access_deadlines.erase( id );
+            return true;
+        }
+        return false;
     } ), state.order.end() );
     for( auto id : seen ) {
         if( id != owner && std::find( state.order.begin(), state.order.end(), id ) == state.order.end() ) {
@@ -856,14 +961,63 @@ void refresh_room()
         current.members.push_back( read_member( details, id ) );
     }
     reconcile_peers();
+    if( current.host && state.locked ) {
+        // Start the timeout at membership, including clients that never send
+        // their connection attributes and therefore never create a game_peer.
+        const auto now = clock_type::now();
+        for( auto id : state.order ) {
+            const auto peer = state.peers.find( id );
+            if( peer != state.peers.end() && peer->second.authorized ) {
+                state.access_deadlines.erase( id );
+                continue;
+            }
+            auto &deadline = state.access_deadlines.try_emplace( id, now + 25s ).first->second;
+            if( now >= deadline ) {
+                deadline = now + 5s;
+                if( peer != state.peers.end() ) {
+                    peer->second.rejected = true;
+                }
+                remove_member( id );
+            }
+        }
+        // Do not let unverified peers reach the roster, save preview or admission server.
+        current.members.erase( std::remove_if( current.members.begin(), current.members.end(),
+        []( const member &m ) {
+            return !m.self && !transport_open( m.connection_id );
+        } ), current.members.end() );
+    }
     state.api.EOS_LobbyDetails_Release( details );
+}
+
+// Creation/join succeeded at the service, but no usable room exists until the
+// listing and membership have been published. Release the slot on failure.
+void abort_publication()
+{
+    state.publish_failed = true;
+    current.pending = false;
+    leave();
 }
 
 void EOS_CALL updated( const EOS_Lobby_UpdateLobbyCallbackInfo *data )
 {
+    if( state.id.empty() || ( data->LobbyId && state.id != data->LobbyId ) ) {
+        return;
+    }
     report( data->ResultCode );
-    if( data->ResultCode == EOS_EResult::EOS_Success && !state.id.empty() ) {
+    if( data->ResultCode == EOS_EResult::EOS_Success ) {
         current.status = connection::connected;
+        if( !current.host && state.locked ) {
+            state.checking = true;
+            current.code.clear();
+            begin_operation();
+            state.operation_until = clock_type::now() + 23s;
+        } else if( !current.host ) {
+            state.last_guest_id = state.id;
+            state.last_guest_code = current.code;
+        }
+    } else {
+        abort_publication();
+        return;
     }
     refresh_room();
 }
@@ -880,14 +1034,21 @@ void publish_membership( bool owner )
         if( owner ) {
             EOS_Lobby_AttributeData data{};
             data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
-            data.Key = code_key;
             data.ValueType = EOS_EAttributeType::EOS_AT_STRING;
-            data.Value.AsUtf8 = state.requested_code.c_str();
             EOS_LobbyModification_AddAttributeOptions add{};
             add.ApiVersion = EOS_LOBBYMODIFICATION_ADDATTRIBUTE_API_LATEST;
             add.Attribute = &data;
             add.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC;
-            result = state.api.EOS_LobbyModification_AddAttribute( modification, &add );
+            const auto publish = [&]( const char *key, const char *value ) {
+                if( result == EOS_EResult::EOS_Success ) {
+                    data.Key = key;
+                    data.Value.AsUtf8 = value;
+                    result = state.api.EOS_LobbyModification_AddAttribute( modification, &add );
+                }
+            };
+            publish( code_key, state.requested_code.c_str() );
+            publish( title_key, state.title.c_str() );
+            publish( access_key, state.locked ? "locked" : "open" );
         }
         if( result == EOS_EResult::EOS_Success ) {
             EOS_Lobby_AttributeData data{};
@@ -919,7 +1080,7 @@ void publish_membership( bool owner )
         state.api.EOS_LobbyModification_Release( modification );
     }
     if( result != EOS_EResult::EOS_Success ) {
-        report( result );
+        abort_publication();
     }
 }
 
@@ -942,10 +1103,71 @@ void EOS_CALL joined( const EOS_Lobby_JoinLobbyCallbackInfo *data )
     report( data->ResultCode );
     if( data->ResultCode == EOS_EResult::EOS_Success && data->LobbyId ) {
         state.id = data->LobbyId;
-        current.code = state.requested_code;
+        if( !state.locked ) {
+            current.code = state.requested_code;
+        }
         publish_membership( false );
     }
 }
+void find_room( bool by_id );
+
+bool valid_destination( EOS_HLobbyDetails details )
+{
+    EOS_LobbyDetails_GetLobbyOwnerOptions options{};
+    options.ApiVersion = EOS_LOBBYDETAILS_GETLOBBYOWNER_API_LATEST;
+    const auto owner = state.api.EOS_LobbyDetails_GetLobbyOwner( details, &options );
+    if( !owner || attribute( details, code_key, nullptr ) != state.requested_code ) {
+        report( EOS_EResult::EOS_NotFound );
+        return false;
+    }
+    // Device login may give two processes the same product user. Never
+    // replace a host's connection nonce, even on a cached membership.
+    if( owner == state.local ) {
+        current.pending = false;
+        state.close_requested = false;
+        current.error = issue::identity_in_use;
+        return false;
+    }
+    const auto access = attribute( details, access_key, nullptr );
+    if( !access.empty() && access != "open" && access != "locked" ) {
+        report( EOS_EResult::EOS_NotFound );
+        return false;
+    }
+    state.locked = access == "locked";
+    state.title = listing_title( details, owner );
+    if( state.locked && !state.key.matches( state.requested_id ) ) {
+        report( EOS_EResult::EOS_Success );
+        state.access_issue = access_error::password_required;
+        return false;
+    }
+    return true;
+}
+
+bool resume_membership()
+{
+    // Ask the SDK for a fresh local membership handle. A prior search
+    // result or a handle retained across a kick is not proof of membership.
+    EOS_Lobby_CopyLobbyDetailsHandleOptions copy{};
+    copy.ApiVersion = EOS_LOBBY_COPYLOBBYDETAILSHANDLE_API_LATEST;
+    copy.LocalUserId = state.local;
+    copy.LobbyId = state.requested_id.c_str();
+    EOS_HLobbyDetails details = nullptr;
+    if( state.api.EOS_Lobby_CopyLobbyDetailsHandle( state.lobby, &copy, &details ) !=
+        EOS_EResult::EOS_Success || !details ) {
+        return false;
+    }
+    const bool valid = valid_destination( details );
+    state.api.EOS_LobbyDetails_Release( details );
+    if( valid ) {
+        state.id = state.requested_id;
+        if( !state.locked ) {
+            current.code = state.requested_code;
+        }
+        publish_membership( false );
+    }
+    return true;
+}
+
 void EOS_CALL found( const EOS_LobbySearch_FindCallbackInfo *data )
 {
     EOS_LobbySearch_GetSearchResultCountOptions count{};
@@ -953,27 +1175,33 @@ void EOS_CALL found( const EOS_LobbySearch_FindCallbackInfo *data )
     EOS_HLobbyDetails details = nullptr;
     auto result = data->ResultCode;
     if( result == EOS_EResult::EOS_Success ) {
-        if( state.api.EOS_LobbySearch_GetSearchResultCount( state.search, &count ) == 1 ) {
+        const auto matches = state.api.EOS_LobbySearch_GetSearchResultCount( state.search, &count );
+        if( matches == 1 ) {
             EOS_LobbySearch_CopySearchResultByIndexOptions copy{};
             copy.ApiVersion = EOS_LOBBYSEARCH_COPYSEARCHRESULTBYINDEX_API_LATEST;
             result = state.api.EOS_LobbySearch_CopySearchResultByIndex( state.search, &copy, &details );
         } else {
-            result = EOS_EResult::EOS_NotFound;
+            result = matches == 0 ? EOS_EResult::EOS_NotFound : EOS_EResult::EOS_UnexpectedError;
         }
     }
     state.clear_search();
+    if( state.close_requested ) {
+        state.close_requested = false;
+        report( EOS_EResult::EOS_Success );
+        return;
+    }
+    if( result == EOS_EResult::EOS_NotFound && state.searching_by_id ) {
+        // Old hosts use a service-assigned ID. Search only their code
+        // attribute on a new handle, never mix both EOS search modes.
+        find_room( false );
+        return;
+    }
     if( result != EOS_EResult::EOS_Success || !details ) {
         report( result == EOS_EResult::EOS_Success ? EOS_EResult::EOS_NotFound : result );
         return;
     }
-    // Device ID sign-in can give two local game processes the same product
-    // user. Rejoining as the owner would replace the host's connection nonce.
-    EOS_LobbyDetails_GetLobbyOwnerOptions owner_options{};
-    owner_options.ApiVersion = EOS_LOBBYDETAILS_GETLOBBYOWNER_API_LATEST;
-    if( state.api.EOS_LobbyDetails_GetLobbyOwner( details, &owner_options ) == state.local ) {
+    if( !valid_destination( details ) ) {
         state.api.EOS_LobbyDetails_Release( details );
-        current.pending = false;
-        current.error = issue::identity_in_use;
         return;
     }
     EOS_Lobby_JoinLobbyOptions options{};
@@ -983,6 +1211,41 @@ void EOS_CALL found( const EOS_LobbySearch_FindCallbackInfo *data )
     begin_operation();
     state.api.EOS_Lobby_JoinLobby( state.lobby, &options, nullptr, joined );
     state.api.EOS_LobbyDetails_Release( details );
+}
+
+void find_room( bool by_id )
+{
+    state.searching_by_id = by_id;
+    EOS_Lobby_CreateLobbySearchOptions create{};
+    create.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
+    create.MaxResults = by_id ? 1 : 2;
+    auto result = state.api.EOS_Lobby_CreateLobbySearch( state.lobby, &create, &state.search );
+    if( result == EOS_EResult::EOS_Success && by_id ) {
+        EOS_LobbySearch_SetLobbyIdOptions filter{};
+        filter.ApiVersion = EOS_LOBBYSEARCH_SETLOBBYID_API_LATEST;
+        filter.LobbyId = state.requested_id.c_str();
+        result = state.api.EOS_LobbySearch_SetLobbyId( state.search, &filter );
+    } else if( result == EOS_EResult::EOS_Success ) {
+        EOS_Lobby_AttributeData data{};
+        data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+        data.Key = code_key;
+        data.ValueType = EOS_EAttributeType::EOS_AT_STRING;
+        data.Value.AsUtf8 = state.requested_code.c_str();
+        EOS_LobbySearch_SetParameterOptions filter{};
+        filter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
+        filter.Parameter = &data;
+        filter.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
+        result = state.api.EOS_LobbySearch_SetParameter( state.search, &filter );
+    }
+    if( result != EOS_EResult::EOS_Success ) {
+        state.clear_search();
+        report( result );
+        return;
+    }
+    EOS_LobbySearch_FindOptions find{};
+    find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
+    find.LocalUserId = state.local;
+    state.api.EOS_LobbySearch_Find( state.search, &find, nullptr, found );
 }
 void EOS_CALL kicked( const EOS_Lobby_KickMemberCallbackInfo *data )
 {
@@ -994,25 +1257,29 @@ void EOS_CALL kicked( const EOS_Lobby_KickMemberCallbackInfo *data )
     }
 }
 
+void finish_departure( EOS_EResult result )
+{
+    if( result == EOS_EResult::EOS_Success || result == EOS_EResult::EOS_NotFound ) {
+        const bool failed = state.publish_failed;
+        state.clear_room();
+        report( failed ? EOS_EResult::EOS_UnexpectedError : EOS_EResult::EOS_Success );
+    } else {
+        // A rejected guest has no room UI to leave from. A future password
+        // attempt will check the SDK membership again and publish a new nonce.
+        if( !current.host && ( current.code.empty() || state.publish_failed ) ) {
+            state.clear_room();
+        }
+        state.close_requested = false;
+        report( result );
+    }
+}
 void EOS_CALL destroyed( const EOS_Lobby_DestroyLobbyCallbackInfo *data )
 {
-    if( data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_NotFound ) {
-        state.clear_room();
-        report( EOS_EResult::EOS_Success );
-    } else {
-        state.close_requested = false;
-        report( data->ResultCode );
-    }
+    finish_departure( data->ResultCode );
 }
 void EOS_CALL left( const EOS_Lobby_LeaveLobbyCallbackInfo *data )
 {
-    if( data->ResultCode == EOS_EResult::EOS_Success || data->ResultCode == EOS_EResult::EOS_NotFound ) {
-        state.clear_room();
-        report( EOS_EResult::EOS_Success );
-    } else {
-        state.close_requested = false;
-        report( data->ResultCode );
-    }
+    finish_departure( data->ResultCode );
 }
 }
 
@@ -1108,12 +1375,7 @@ bool kick( const std::string &connection )
     }
     for( const auto &[user, peer] : state.peers ) {
         if( peer.key == connection && user != state.local ) {
-            EOS_Lobby_KickMemberOptions options{};
-            options.ApiVersion = EOS_LOBBY_KICKMEMBER_API_LATEST;
-            options.LobbyId = state.id.c_str();
-            options.LocalUserId = state.local;
-            options.TargetUserId = user;
-            state.api.EOS_Lobby_KickMember( state.lobby, &options, nullptr, kicked );
+            remove_member( user );
             return true;
         }
     }
@@ -1166,7 +1428,7 @@ void start()
         current.error = issue::setup;
         return;
     }
-    if( !state.platform ) {
+    if( !state.initialized ) {
         const char *base = SDL_GetBasePath();
         if( !base ) {
             current.error = issue::setup;
@@ -1202,6 +1464,8 @@ void start()
             set_log( trace_eos );
         }
 #endif
+    }
+    if( !state.platform ) {
         EOS_Platform_Options options{};
         options.ApiVersion = EOS_PLATFORM_OPTIONS_API_LATEST;
         options.ProductId = product;
@@ -1212,7 +1476,7 @@ void start()
         options.Flags = EOS_PF_DISABLE_OVERLAY | EOS_PF_DISABLE_SOCIAL_OVERLAY;
         state.platform = state.api.EOS_Platform_Create( &options );
         if( !state.platform ) {
-            state.release();
+            state.reset_platform();
             current.error = issue::setup;
             return;
         }
@@ -1220,7 +1484,7 @@ void start()
         state.lobby = state.api.EOS_Platform_GetLobbyInterface( state.platform );
         state.p2p = state.api.EOS_Platform_GetP2PInterface( state.platform );
         if( !state.connect || !state.lobby || !state.p2p ) {
-            state.release();
+            state.reset_platform();
             current.error = issue::setup;
             return;
         }
@@ -1241,12 +1505,15 @@ void tick()
     }
     state.api.EOS_Platform_Tick( state.platform );
     const auto now = clock_type::now();
+    if( state.checking && ( now >= state.operation_until || state.close_requested ) ) {
+        reject_join( state.close_requested ? access_error::none : access_error::timed_out );
+    }
     if( ( current.status == connection::connecting && now >= state.connect_until ) ||
         ( current.pending && now >= state.operation_until ) ||
         ( ( current.status == connection::authenticated || current.status == connection::connected ) &&
           state.api.EOS_Connect_GetLoginStatus( state.connect, state.local ) != EOS_ELoginStatus::EOS_LS_LoggedIn ) ) {
         const bool room_operation_timed_out = current.pending && now >= state.operation_until;
-        state.release();
+        state.reset_platform();
         current.status = connection::unavailable;
         current.error = room_operation_timed_out ? issue::room_timeout : issue::service;
         return;
@@ -1274,7 +1541,49 @@ void close_directory()
     roster = {};
 }
 
+const room_browser &browse_rooms( bool refresh )
+{
+    if( !state.scan && state.platform && !current.pending && state.local &&
+        ( current.status == connection::authenticated || current.status == connection::connected ) &&
+        ( refresh || clock_type::now() >= state.next_scan ) ) {
+        scan_rooms();
+    }
+    return state.list;
+}
+
+const std::string &room_title()
+{
+    return state.title;
+}
+
+bool room_locked()
+{
+    return state.locked;
+}
+
+bool checking_password()
+{
+    return state.checking;
+}
+
+access_error room_error()
+{
+    return state.access_issue;
+}
+
+void forget_password()
+{
+    state.key.clear();
+    state.access_issue = access_error::none;
+}
+
 void create( const std::string &name )
+{
+    host_room( name, {}, false, {} );
+}
+
+void host_room( const std::string &name, const std::string &title, bool locked,
+                const std::string &password )
 {
     if( ( current.status != connection::connected && current.status != connection::authenticated ) ||
         current.pending || !state.id.empty() ) {
@@ -1284,11 +1593,26 @@ void create( const std::string &name )
     if( state.name.empty() ) {
         return;
     }
+    forget_password();
+    state.title = normalize_name( title );
+    if( state.title.empty() ) {
+        if( title.find_first_not_of( " \t\r\n" ) != std::string::npos ) {
+            state.access_issue = access_error::invalid_settings;
+            return;
+        }
+        state.title = default_title( state.name );
+    }
+    state.locked = locked;
     std::random_device random;
     std::uniform_int_distribution<size_t> letter( 0, sizeof( alphabet ) - 2 );
     state.requested_code.clear();
     for( int i = 0; i < 10; ++i ) {
         state.requested_code.push_back( alphabet[letter( random )] );
+    }
+    state.requested_id = game_lobby_id( state.requested_code );
+    if( locked && ( !valid_password( password ) || !state.key.derive( state.requested_id, password ) ) ) {
+        state.access_issue = access_error::invalid_settings;
+        return;
     }
     begin_operation();
     EOS_Lobby_CreateLobbyOptions options{};
@@ -1297,8 +1621,24 @@ void create( const std::string &name )
     options.MaxLobbyMembers = fp3d_net::max_members;
     options.PermissionLevel = EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
     options.bDisableHostMigration = EOS_TRUE;
-    options.BucketId = "cdda-modern-lobby-v1";
+    options.BucketId = game_bucket;
+    options.LobbyId = state.requested_id.c_str();
     state.api.EOS_Lobby_CreateLobby( state.lobby, &options, nullptr, created );
+}
+
+void enter_room( const std::string &code, const std::string &name, const std::string &password )
+{
+    if( current.pending || !state.id.empty() ) {
+        return;
+    }
+    forget_password();
+    const auto clean = normalize_code( code );
+    if( !password.empty() && ( !valid_password( password ) || clean.empty() ||
+                               !state.key.derive( game_lobby_id( clean ), password ) ) ) {
+        state.access_issue = access_error::invalid_settings;
+        return;
+    }
+    join( clean, name );
 }
 
 void join( const std::string &code, const std::string &name )
@@ -1307,37 +1647,21 @@ void join( const std::string &code, const std::string &name )
         current.pending || !state.id.empty() ) {
         return;
     }
+    state.access_issue = access_error::none;
     state.requested_code = normalize_code( code );
     state.name = normalize_name( name );
     if( state.requested_code.empty() || state.name.empty() ) {
         return;
     }
-    EOS_Lobby_CreateLobbySearchOptions create{};
-    create.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
-    create.MaxResults = 2;
-    auto result = state.api.EOS_Lobby_CreateLobbySearch( state.lobby, &create, &state.search );
-    if( result == EOS_EResult::EOS_Success ) {
-        EOS_Lobby_AttributeData data{};
-        data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
-        data.Key = code_key;
-        data.ValueType = EOS_EAttributeType::EOS_AT_STRING;
-        data.Value.AsUtf8 = state.requested_code.c_str();
-        EOS_LobbySearch_SetParameterOptions filter{};
-        filter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
-        filter.Parameter = &data;
-        filter.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
-        result = state.api.EOS_LobbySearch_SetParameter( state.search, &filter );
-    }
-    if( result != EOS_EResult::EOS_Success ) {
-        state.clear_search();
-        report( result );
-        return;
+    state.requested_id = state.requested_code == state.last_guest_code ?
+                         state.last_guest_id : game_lobby_id( state.requested_code );
+    if( !state.key.matches( state.requested_id ) ) {
+        state.key.clear();
     }
     begin_operation();
-    EOS_LobbySearch_FindOptions find{};
-    find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
-    find.LocalUserId = state.local;
-    state.api.EOS_LobbySearch_Find( state.search, &find, nullptr, found );
+    if( !resume_membership() ) {
+        find_room( true );
+    }
 }
 
 void choose_save( const std::string &label )
@@ -1388,7 +1712,7 @@ void stop()
         return;
     }
     if( current.pending || !state.id.empty() || current.status == connection::connecting ) {
-        state.release();
+        state.reset_platform();
         current = {};
     }
 }

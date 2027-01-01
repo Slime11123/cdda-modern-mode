@@ -59,6 +59,7 @@
 #include "fp3d_realtime_scene_motion.h"
 #include "fp3d_status_icons.h"
 #include "weapon_mode_wheel_layout.h"
+#include "world_panel_style.h"
 #include "activity_actor_definitions.h"
 #include "player_activity.h"
 
@@ -2165,6 +2166,95 @@ TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_
         [id]( const auto &entry ) { return entry.id == id; } );
         return found == view.widgets.end() ? nullptr : &*found;
     };
+    const auto *mission = find_widget( initial, panel::mission );
+    const auto *target = find_widget( initial, panel::target );
+    REQUIRE( mission );
+    REQUIRE( target );
+    const auto &info = target->bounds;
+    const auto &task = mission->bounds;
+    CHECK( info.x == task.x );
+    CHECK( info.x + info.w == task.x + task.w );
+    CHECK( info.y > task.y + task.h );
+    CHECK( info.y - ( task.y + task.h ) == task.y - initial.area.y );
+    const auto capture = [&]( const preview &view ) {
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), view.texture ) );
+        SDL_Surface_Ptr frame( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+        REQUIRE( frame );
+        return frame;
+    };
+    auto image = capture( initial );
+    if( const char *file = std::getenv( "CDDA_FP3D_QA_HUD_DEFAULT_PNG" ) ) {
+        CHECK( IMG_SavePNG( image.get(), file ) );
+    }
+    // Sample the empty padding, away from text and the tileset icon.
+    const auto pixel = [&]( int x, int y ) {
+        Uint8 r, g, b;
+        REQUIRE( SDL_ReadSurfacePixel( image.get(), x, y, &r, &g, &b, nullptr ) );
+        return std::array<Uint8, 3>{ r, g, b };
+    };
+    const auto body = pixel( info.x + 3, info.y + info.h - 3 );
+    CHECK( pixel( info.x + 3, info.y + 3 ) == body );
+    CHECK( pixel( info.x, info.y + info.h / 2 ) == body );
+    CHECK( pixel( info.x + info.w / 2, info.y ) == body );
+    // Check the game renderer, including the font cache, against the title palette.
+    const world_panel_style::rgb on_white{ body[0], body[1], body[2] };
+    const auto matches = [&]( int x, int y, world_panel_style::rgb expected ) {
+        Uint8 r, g, b;
+        return SDL_ReadSurfacePixel( image.get(), x, y, &r, &g, &b, nullptr ) &&
+               std::abs( r - expected.r ) <= 1 && std::abs( g - expected.g ) <= 1 &&
+               std::abs( b - expected.b ) <= 1;
+    };
+    for( panel id : { panel::mission, panel::compass, panel::time, panel::vehicle, panel::activity } ) {
+        const auto *widget = find_widget( initial, id );
+        REQUIRE( widget );
+        const auto &box = widget->bounds;
+        CAPTURE( static_cast<int>( id ) );
+        CHECK( matches( box.x + 3, box.y, world_panel_style::divider ) );
+        CHECK( matches( box.x + 3, box.y + 3, on_white ) );
+    }
+    // Passive panels and both hotbar states should be 80% opaque over white.
+    const auto over_white = []( world_panel_style::rgb color ) {
+        const auto blend = []( int channel ) {
+            return static_cast<Uint8>( ( 4 * channel + 255 + 2 ) / 5 );
+        };
+        return world_panel_style::rgb{ blend( color.r ), blend( color.g ), blend( color.b ) };
+    };
+    for( panel id : { panel::status, panel::log, panel::chat, panel::held, panel::hotbar,
+                      panel::latency, panel::effects } ) {
+        const auto *widget = find_widget( initial, id );
+        REQUIRE( widget );
+        const auto &box = widget->bounds;
+        CAPTURE( fp3d_hud_layout::label( id ) );
+        CHECK( matches( box.x + box.w - 4, box.y + 3, over_white( world_panel_style::surface ) ) );
+        if( id == panel::hotbar ) {
+            CHECK( matches( box.x + 2, box.y + 3, over_white( world_panel_style::primary ) ) );
+            CHECK( matches( box.x + 2, box.y, world_panel_style::accent ) );
+        }
+    }
+    bool accent_found = false;
+    for( int y = task.y + 1; y < task.y + task.h / 2 && !accent_found; ++y ) {
+        for( int x = task.x + 1; x < task.x + task.w - 1; ++x ) {
+            if( matches( x, y, world_panel_style::accent ) ) {
+                accent_found = true;
+                break;
+            }
+        }
+    }
+    CHECK( accent_found );
+    layout taller;
+    taller.set_scale( panel::mission, 150 );
+    taller.set_scale( panel::time, 50 );
+    const auto altered = render_preview( taller );
+    const auto *tall_task = find_widget( altered, panel::mission );
+    const auto *below = find_widget( altered, panel::target );
+    REQUIRE( tall_task );
+    REQUIRE( below );
+    image = capture( altered );
+    // At 150% the left end overlaps the compass. Sample over plain white.
+    CHECK( matches( tall_task->bounds.x + tall_task->bounds.w - 5, tall_task->bounds.y + 5, on_white ) );
+    CHECK( below->bounds.y - info.y == tall_task->bounds.h - task.h );
+    CHECK( below->bounds.x == info.x );
     for( const auto &baseline : initial.widgets ) {
         layout scaled;
         const rect box = baseline.bounds;

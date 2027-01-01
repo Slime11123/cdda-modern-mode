@@ -2,6 +2,7 @@
 #include "fp3d_spawn.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -15,6 +16,7 @@
 #include "mission.h"
 #include "mission_player.h"
 #include "mutation.h"
+#include "mutation_prereqs.h"
 #include "omdata.h"
 #include "options.h"
 #include "overmapbuffer.h"
@@ -174,9 +176,7 @@ std::string guest_choices( const avatar &who, const std::vector<matype_id> &styl
     out.end_array();
     out.member( "traits" );
     out.start_array();
-    // toggle_trait_deps stores scenario mutations (e.g. Experiment's FANGS)
-    // outside the base traits. Send the selectable mutations too, leaving
-    // their automatic prerequisites for the host to regenerate.
+    std::vector<trait_id> prerequisites;
     for( const auto &entry : who.get_mutations_variants( true, true ) ) {
         if( who.has_base_trait( entry.trait ) ||
             ( !entry.trait->startingtrait && get_scenario()->traitquery( entry.trait ) ) ) {
@@ -184,9 +184,15 @@ std::string guest_choices( const avatar &who, const std::vector<matype_id> &styl
             out.member( "id", entry.trait );
             out.member( "variant", entry.variant );
             out.end_object();
+        } else {
+            // Not selectable: only a hint for an existing prerequisite slot.
+            prerequisites.push_back( entry.trait );
         }
     }
     out.end_array();
+    if( !prerequisites.empty() ) {
+        out.member( "prerequisites", prerequisites );
+    }
     out.member( "skills" );
     out.start_array();
     for( const Skill &sk : Skill::skills ) {
@@ -203,18 +209,30 @@ std::string guest_choices( const avatar &who, const std::vector<matype_id> &styl
     return buffer.str();
 }
 
-std::unique_ptr<avatar> create_guest_avatar( const JsonObject &obj, const tripoint_abs_ms &pos )
+std::unique_ptr<avatar> create_guest_avatar( const JsonObject &obj, const tripoint_abs_ms &pos,
+        std::string *rejection )
 {
+    if( rejection ) {
+        rejection->clear();
+    }
+    const auto reject = [&]( const char *reason ) -> std::unique_ptr<avatar> {
+        if( rejection ) {
+            *rejection = reason;
+        }
+        return nullptr;
+    };
     obj.allow_omitted_members();
     const string_id<scenario> sc( obj.get_string( "scenario" ) );
     const profession_id job( obj.get_string( "profession" ) );
-    if( !sc.is_valid() || sc->scen_is_blacklisted() || !sc->can_pick().success() ||
-        !job.is_valid() || job->is_hobby() || job->is_blacklisted() || !job->can_pick().success() ) {
-        return nullptr;
+    if( !sc.is_valid() || sc->scen_is_blacklisted() || !sc->can_pick().success() ) {
+        return reject( "scenario_unavailable" );
+    }
+    if( !job.is_valid() || job->is_hobby() || job->is_blacklisted() || !job->can_pick().success() ) {
+        return reject( "profession_unavailable" );
     }
     const auto jobs = sc->permitted_professions();
     if( std::find( jobs.begin(), jobs.end(), job ) == jobs.end() ) {
-        return nullptr;
+        return reject( "profession_unavailable" );
     }
     const scenario *previous = get_scenario();
     const on_out_of_scope restore( [previous] { set_scenario( previous ); } );
@@ -266,30 +284,80 @@ std::unique_ptr<avatar> create_guest_avatar( const JsonObject &obj, const tripoi
         }
     }
     std::set<trait_id> seen;
+    std::map<trait_id, std::string> requested;
     int good = 0;
     int bad = 0;
     for( const JsonObject entry : obj.get_array( "traits" ) ) {
         const trait_id t( entry.get_string( "id" ) );
         const auto variant = entry.get_string( "variant" );
         if( !t.is_valid() || !seen.insert( t ).second || ( !variant.empty() && !t->variant( variant ) ) ) {
-            return nullptr;
+            return reject( "trait_unavailable" );
         }
         if( who->has_trait( t ) ) {
             continue;
         }
         if( !sc->traitquery( t ) || mutation_branch::trait_is_blacklisted( t ) ||
-            job->is_forbidden_trait( t ) || who->has_conflicting_trait( t ) ||
+            job->is_forbidden_trait( t ) ||
             std::any_of( who->hobbies.begin(), who->hobbies.end(), [&]( const profession *h ) {
                 return h->is_forbidden_trait( t );
             } ) ) {
-            return nullptr;
+            return reject( "trait_unavailable" );
         }
         good += std::max( 0, t->points );
         bad -= std::min( 0, t->points );
         if( limited && std::max( good, bad ) > get_option<int>( "MAX_TRAIT_POINTS" ) ) {
-            return nullptr;
+            return reject( "trait_limit" );
         }
-        who->toggle_trait_deps( t, variant );
+        requested.emplace( t, variant );
+    }
+
+    // A draft describes the final traits, not a sequence of menu clicks.
+    // Start with the highest mutations so native generation supplies their
+    // prerequisites. Replaying those as separate picks would trigger the
+    // picker's lower-trait and same-type exclusions (e.g. CHITIN2 + CHITIN3).
+    std::set<trait_id> visited;
+    std::vector<trait_id> order;
+    const auto visit = [&]( const auto &self, const trait_id &t ) -> void {
+        if( !visited.insert( t ).second ) {
+            return;
+        }
+        for( const auto *group : { &t->prereqs, &t->prereqs2 } ) {
+            for( const trait_id &pre : *group ) {
+                self( self, pre );
+            }
+        }
+        if( requested.count( t ) ) {
+            order.push_back( t );
+        }
+    };
+    for( const auto &entry : requested ) {
+        visit( visit, entry.first );
+    }
+    {
+        std::set<trait_id> preferred = seen;
+        if( obj.has_array( "prerequisites" ) ) {
+            for( const std::string id : obj.get_array( "prerequisites" ) ) {
+                const trait_id pre( id );
+                if( visited.count( pre ) && !mutation_branch::trait_is_blacklisted( pre ) ) {
+                    preferred.insert( pre );
+                }
+            }
+        }
+        const scoped_mutation_prereqs branch( *who, preferred );
+        for( auto it = order.rbegin(); it != order.rend(); ++it ) {
+            if( who->has_permanent_trait( *it ) ) {
+                continue;
+            }
+            if( who->has_conflicting_trait( *it ) ) {
+                return reject( "trait_conflict" );
+            }
+            who->toggle_trait_deps( *it, requested.at( *it ) );
+        }
+    }
+    for( const trait_id &id : seen ) {
+        if( !who->has_permanent_trait( id ) ) {
+            return reject( "trait_conflict" );
+        }
     }
     std::set<skill_id> skills;
     for( const JsonObject entry : obj.get_array( "skills" ) ) {

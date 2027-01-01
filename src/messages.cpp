@@ -187,7 +187,7 @@ class messages_impl
             }
 
             if( ( type == m_debug && !debug_mode ) ||
-                realtime::scoped_player_messages::redirect( msg ) ) {
+                realtime::scoped_player_messages::redirect( msg, type ) ) {
                 return;
             }
 

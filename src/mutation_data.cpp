@@ -975,7 +975,22 @@ void mutation_branch::finalize()
 void mutation_branch::finalize_all()
 {
     trait_factory.finalize();
-    for( const mutation_branch &branch : get_all() ) {
+    // Some whole body parts (including legacy limb stubs) are defined after
+    // mutations. Resolve provisional sub-parts once all body parts are loaded.
+    const auto resolve_parts = []( auto &parts, auto &subparts ) {
+        for( auto it = subparts.begin(); it != subparts.end(); ) {
+            const bodypart_str_id part( it->str() );
+            if( part.is_valid() ) {
+                parts.insert( part );
+                it = subparts.erase( it );
+            } else {
+                ++it;
+            }
+        }
+    };
+    for( mutation_branch &branch : trait_factory.get_all_mod() ) {
+        resolve_parts( branch.restricts_gear, branch.restricts_gear_subparts );
+        resolve_parts( branch.remove_rigid, branch.remove_rigid_subparts );
         for( const mutation_category_id &cat : branch.category ) {
             mutations_category[cat].emplace_back( branch.id );
         }

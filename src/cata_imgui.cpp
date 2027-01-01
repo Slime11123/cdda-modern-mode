@@ -1279,7 +1279,19 @@ void cataimgui::window::draw()
         // we want to make sure is_resized is able to be handled for at least a full frame
         handled_resize = true;
     }
-    if( cached_bounds.x == -1 || cached_bounds.y == -1 ) {
+    // Movable windows use the requested position on open/resize. In between,
+    // ImGui owns the drag, including the offset at which the title bar was grabbed.
+    const bool movable = !( window_flags & ImGuiWindowFlags_NoMove );
+    if( movable && !handled_resize ) {
+        if( const ImGuiWindow *win = ImGui::FindWindowByName( id.c_str() ) ) {
+            const ImGuiViewport *viewport = ImGui::GetMainViewport();
+            const ImVec2 limit = viewport->WorkPos + ImMax( viewport->WorkSize - win->Size, ImVec2() );
+            const ImVec2 pos = ImClamp( win->Pos, viewport->WorkPos, limit );
+            if( pos != win->Pos ) {
+                ImGui::SetNextWindowPos( pos );
+            }
+        }
+    } else if( cached_bounds.x == -1 || cached_bounds.y == -1 ) {
         ImVec2 center = ImGui::GetMainViewport()->GetCenter();
         if( cached_bounds.x != -1.f ) {
             center.x = cached_bounds.x;
@@ -1313,11 +1325,15 @@ void cataimgui::window::draw()
             !ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopup ) ) {
             ImGui::BringWindowToDisplayFront( ImGui::GetCurrentWindow() );
         }
-        if( handled_resize ) {
+        ImVec2 impos = ImGui::GetWindowPos();
+        if( handled_resize || ( movable && ( impos.x != cached_bounds.x || impos.y != cached_bounds.y ) ) ) {
             point catapos;
             point catasize;
-            ImVec2 impos = ImGui::GetWindowPos();
             ImVec2 imsize = ImGui::GetWindowSize();
+            if( movable ) {
+                cached_bounds.x = impos.x;
+                cached_bounds.y = impos.y;
+            }
             imvec2_to_point( &impos, &catapos );
             imvec2_to_point( &imsize, &catasize );
             p_impl->window_adaptor->position_absolute( catapos, catasize );

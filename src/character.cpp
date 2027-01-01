@@ -130,6 +130,7 @@ bool menu_demo_spectator_visibility();
 #include "realtime_regions.h"
 #include "realtime_scent.h"
 #include "realtime_sight.h"
+#include "realtime_aircraft_sight.h"
 #include "realtime_hearing.h"
 #include "skill.h"
 #include "sounds.h"
@@ -11882,7 +11883,9 @@ bool realtime::sees_tile( const Character &viewer, const map &area, const tripoi
         return true;
     }
     const int range = std::max( 1, viewer.sight_range( area.ambient_light_at( tile ) ) );
-    return area.sees( from, tile, range );
+    const auto eye = from != viewer.pos_bub( area ) || realtime::aircraft_sight::at( area, from ) ?
+                     std::array<double, 2>{ 0.5, 0.5 } : viewer.realtime_tile_position();
+    return in_sight_radius( from, eye, tile, range ) && area.sees( from, tile, -1 );
 }
 
 bool realtime::sees_creature_sprite( const Character &viewer, const map &area, const Creature &actor )

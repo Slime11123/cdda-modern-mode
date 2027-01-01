@@ -686,11 +686,14 @@ static int skill_points_left( const avatar &u, pool_type pool )
 // Toggle this trait and all prereqs, removing upgrades on removal
 void Character::toggle_trait_deps( const trait_id &tr, const std::string &variant )
 {
-    static const int depth_max = 10;
     const mutation_branch &mdata = tr.obj();
     if( mdata.category.empty() || mdata.startingtrait ) {
         toggle_trait( tr, variant );
     } else if( !has_trait( tr ) ) {
+        // A step can advance only one prerequisite. Two mandatory groups
+        // (e.g. ALPHA_COMPLEX) can exhaust a single chain's budget before
+        // the final selection is granted, leaving only intermediate traits.
+        const int depth_max = !mdata.prereqs.empty() && !mdata.prereqs2.empty() ? 20 : 10;
         int rc = 0;
         while( !has_trait( tr ) && rc < depth_max ) {
             const mutation_variant *chosen_var = variant.empty() ? nullptr : tr->variant( variant );

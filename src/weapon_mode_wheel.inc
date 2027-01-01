@@ -166,13 +166,14 @@ struct weapon_wheel_state {
     void draw( const SDL_Rect &view, const SDL_Rect &anchor, const std::string &held,
                const std::string &mode, const fp3d_multiplayer::peer_view *source, bool realtime ) {
         draw( view, anchor, held, mode, source, realtime, false, false,
-        []( const SDL_Rect & ) {}, []() {} );
+        []( const SDL_Rect & ) {}, []() {}, false );
     }
 
     template<typename BeginBadge, typename EndBadge>
     void draw( const SDL_Rect &view, const SDL_Rect &anchor, const std::string &held,
                const std::string &mode, const fp3d_multiplayer::peer_view *source, bool realtime,
-               bool preview, bool positioned, BeginBadge begin_badge, EndBadge end_badge ) {
+               bool preview, bool positioned, BeginBadge begin_badge, EndBadge end_badge,
+               bool modern = true ) {
         const bool peer = source != nullptr;
         using fp3d_ui::text;
         // Style buffs, skill thresholds and peer snapshots can change without an item swap.
@@ -256,10 +257,13 @@ struct weapon_wheel_state {
         const int fh = font->height;
         const auto label = [&]( const std::string &s, int x, int y, int width, int color ) {
             const auto line = utf8_truncate( s, std::max( 1, width / fw ) );
-            draw_string( *font, renderer, geometry, line,
-                         point( x - utf8_width( line ) * fw / 2, y - fh / 2 ), color );
+            hud_paint::label( line, point( x - utf8_width( line ) * fw / 2, y - fh / 2 ), color, modern );
         };
         const auto strip_frame = [&]( const SDL_Rect & rect ) {
+            if( modern ) {
+                hud_paint::surface( rect );
+                return;
+            }
             SDL_SetRenderDrawColor( renderer.get(), 12, 20, 26, 240 );
             RenderFillRectPixels( renderer.get(), &rect );
             SDL_SetRenderDrawColor( renderer.get(), 211, 168, 77, 230 );
@@ -343,7 +347,11 @@ struct weapon_wheel_state {
         cx = view.x + view.w / 2;
         cy = view.y + view.h / 2;
         radius = std::max( 1, std::min( { view.w / 2 - 8, view.h / 2 - fh * 2 - 22, fh * 12 } ) );
-        SDL_SetRenderDrawColor( renderer.get(), 3, 7, 12, 130 );
+        if( modern ) {
+            hud_paint::color( world_panel_style::inset, 130 );
+        } else {
+            SDL_SetRenderDrawColor( renderer.get(), 3, 7, 12, 130 );
+        }
         RenderFillRectPixels( renderer.get(), &view );
         const int n = pages.slots();
         const float sweep = tau / n;
@@ -351,9 +359,16 @@ struct weapon_wheel_state {
         for( int slot = 0; slot < n; ++slot ) {
             const int i = pages.index( slot );
             const float mid = slot * sweep;
-            const SDL_FColor fill = i == active ? SDL_FColor{ .53f, .35f, .09f, .98f } :
-                                    i == current ? SDL_FColor{ .10f, .31f, .31f, .98f } :
-                                    SDL_FColor{ .06f, .11f, .15f, .96f };
+            SDL_FColor fill;
+            if( modern ) {
+                const auto tint = i == active ? world_panel_style::primary :
+                                  i == current ? world_panel_style::selected_row : world_panel_style::surface;
+                fill = { tint.r / 255.f, tint.g / 255.f, tint.b / 255.f, .98f };
+            } else {
+                fill = i == active ? SDL_FColor{ .53f, .35f, .09f, .98f } :
+                       i == current ? SDL_FColor{ .10f, .31f, .31f, .98f } :
+                       SDL_FColor{ .06f, .11f, .15f, .96f };
+            }
             const auto vertex = [&]( float angle, float r ) {
                 return SDL_Vertex{ { cx + std::sin( angle ) * r, cy - std::cos( angle ) * r },
                                    fill, { 0, 0 } };
@@ -383,7 +398,11 @@ struct weapon_wheel_state {
         if( pages.count() > 1 ) {
             const int r = static_cast<int>( radius * .28f );
             const bool over = hover == center_button;
-            SDL_SetRenderDrawColor( renderer.get(), over ? 123 : 23, over ? 83 : 44, 49, 255 );
+            if( modern ) {
+                hud_paint::color( over ? world_panel_style::primary : world_panel_style::inset );
+            } else {
+                SDL_SetRenderDrawColor( renderer.get(), over ? 123 : 23, over ? 83 : 44, 49, 255 );
+            }
             for( int dy = -r; dy <= r; ++dy ) {
                 const int dx = static_cast<int>( std::sqrt( r * r - dy * dy ) );
                 const SDL_Rect line{ cx - dx, cy + dy, 2 * dx + 1, 1 };

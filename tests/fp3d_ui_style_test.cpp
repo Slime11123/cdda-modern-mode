@@ -1618,7 +1618,7 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
     SECTION( "More menu" ) {
         snapshot->page = 7;
         snapshot->revision = 55;
-        snapshot->history.emplace_back( "Today", "Observer message" );
+        snapshot->history.push_back( { "Today", "Observer message", c_yellow } );
         snapshot->faction_names.emplace_back( "Observer faction" );
         view.menu = fp3d_modern_ui::open_peer_inventory( snapshot );
         draw();
@@ -1737,6 +1737,16 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         }
         SECTION( "zones, activity list, diary and messages route to guest data" ) {
             CHECK( draw().find( "Observer message" ) != std::string::npos );
+            const auto yellow = ImGui::GetColorU32( cataimgui::imvec4_from_color( snapshot->history.front().color ) );
+            for( const char *name : { "/Message List_", "/Message Details_" } ) {
+                CAPTURE( name );
+                const auto *child = window( name );
+                REQUIRE( child );
+                const auto &glyphs = child->DrawList->VtxBuffer;
+                CHECK( std::any_of( glyphs.begin(), glyphs.end(), [yellow]( const ImDrawVert &v ) {
+                    return v.col == yellow;
+                } ) );
+            }
             CHECK( activate( categories, "Zones and Factions" ).find( "Observer faction" ) !=
                    std::string::npos );
             REQUIRE( snapshot->more_section == 1 );

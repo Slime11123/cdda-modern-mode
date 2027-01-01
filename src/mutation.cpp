@@ -1,4 +1,5 @@
 #include "mutation.h"
+#include "mutation_prereqs.h"
 #include "realtime_modal_input.h"
 
 #include <algorithm>
@@ -1612,6 +1613,45 @@ static std::vector<trait_id> get_all_mutation_prereqs( const trait_id &id )
     return ret;
 }
 
+void scoped_mutation_prereqs::narrow( const Character &who, const trait_id &target,
+                                      std::vector<trait_id> &candidates )
+{
+    if( !current || &current->actor != &who || candidates.size() < 2 ) {
+        return;
+    }
+    // A retained branch is visible in the final build. Otherwise prefer a
+    // prerequisite consumed by this upgrade (e.g. VEGETARIAN -> HERBIVORE).
+    // Never introduce an ID outside the engine's eligible candidates.
+    auto it = std::find_if( candidates.begin(), candidates.end(), []( const trait_id &id ) {
+        return current->retained.count( id ) != 0;
+    } );
+    if( it != candidates.end() ) {
+        // Each chargen roll advances one step. A previous roll towards a
+        // different branch can leave a required intermediate trait behind
+        // (e.g. PLANTSKIN before shifting bark when choosing THORNS).
+        const auto pending = [&]( const trait_id &pre ) {
+            return current->retained.count( pre ) && !who.has_permanent_trait( pre ) &&
+                   std::find( candidates.begin(), candidates.end(), pre ) == candidates.end();
+        };
+        const auto earlier = std::find_if( candidates.begin(), candidates.end(), [&]( const trait_id &id ) {
+            return std::any_of( id->prereqs.begin(), id->prereqs.end(), pending ) ||
+                   std::any_of( id->prereqs2.begin(), id->prereqs2.end(), pending );
+        } );
+        if( earlier != candidates.end() ) {
+            it = earlier;
+        }
+    } else {
+        it = std::find_if( candidates.begin(), candidates.end(), [&]( const trait_id &id ) {
+            return std::find( id->replacements.begin(), id->replacements.end(),
+                              target ) != id->replacements.end();
+        } );
+    }
+    if( it != candidates.end() ) {
+        candidates.front() = *it;
+        candidates.resize( 1 );
+    }
+}
+
 bool Character::mutate_towards( std::vector<trait_id> muts, const mutation_category_id &mut_cat,
                                 int num_tries, bool use_vitamins, bool removed_base_trait )
 {
@@ -1769,8 +1809,10 @@ bool Character::mutate_towards( const trait_id &mut, const mutation_category_id 
 
     if( !c_has_both_prereqs && ( !prereqs1.empty() || !prereqs2.empty() ) ) {
         if( !c_has_prereq1 && !prereqs1.empty() ) {
+            scoped_mutation_prereqs::narrow( *this, mut, prereqs1 );
             return mutate_towards( prereqs1, mut_cat, 2, use_vitamins, removed_base_trait );
         } else if( !c_has_prereq2 && !prereqs2.empty() ) {
+            scoped_mutation_prereqs::narrow( *this, mut, prereqs2 );
             return mutate_towards( prereqs2, mut_cat, 2, use_vitamins, removed_base_trait );
         }
     }

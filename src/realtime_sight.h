@@ -1,6 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+
 #include "coordinates.h"
+#include "map_scale_constants.h"
 
 class map;
 class Character;
@@ -10,6 +14,17 @@ namespace realtime
 {
 // The loaded map covering a spectator's sight radius, without loading new regions.
 map *active_view_map( const tripoint_abs_ms &eye );
+
+// Match refresh_realtime_sight's sub-tile eye and circular outer edge even
+// when the light-derived range exceeds the map radius or grid distances are square.
+inline bool in_sight_radius( const tripoint_bub_ms &origin, const std::array<double, 2> &eye,
+                             const tripoint_bub_ms &tile, int range )
+{
+    const double dx = tile.x() - origin.x() + 0.5 - eye[0];
+    const double dy = tile.y() - origin.y() + 0.5 - eye[1];
+    const int radius = std::min( range, MAX_VIEW_DISTANCE );
+    return dx * dx + dy * dy <= radius * radius;
+}
 
 // A remote avatar cannot use the primary avatar's cached field of view.
 bool sees_tile( const Character &viewer, const map &area, const tripoint_bub_ms &tile );

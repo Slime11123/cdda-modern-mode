@@ -24,6 +24,9 @@
 #include "creature_tracker.h"
 #include "current_map.h"
 #include "fp3d_admission.h"
+#include "fp3d_guest.h"
+#include "options_helpers.h"
+#include "mutation.h"
 #include "fp3d_respawn.h"
 #include "fp3d_spawn.h"
 #include "fp3d_window_status.h"
@@ -39,6 +42,7 @@
 #include "overmapbuffer.h"
 #include "profession.h"
 #include "scenario.h"
+#include "scoped_rng.h"
 #include "worldfactory.h"
 #include "fp3d_fast.h"
 #include "fp3d_fling.h"
@@ -68,6 +72,7 @@
 #include "realtime_session.h"
 #include "realtime_vehicle.h"
 #include "vehicle.h"
+#include "vpart_position.h"
 #include "scent_map.h"
 #include "timed_event.h"
 #include "weather.h"
@@ -426,6 +431,154 @@ TEST_CASE( "realtime_fling_moves_in_ticks_and_replicates_height", "[realtime_fli
     }
 }
 
+TEST_CASE( "respawn_beside_a_rider_keeps_a_walkable_exit", "[mp_respawn][vehicle_respawn]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore( calendar::turn );
+    clear_map();
+    clear_avatar();
+    map &area = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 85289 ) );
+    const bool host_rides = GENERATE( true, false );
+    CAPTURE( host_rides );
+    avatar &rider = host_rides ? host : guest;
+    avatar &survivor = host_rides ? guest : host;
+    const player_id local{ 1 }, remote{ 2 };
+    const auto endpoint = host_rides ? remote : local;
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    rider.setpos( area, tile );
+    survivor.setpos( area, tile + point( 5, 0 ) );
+    const auto center = rider.pos_abs();
+    const auto north = center + point::north;
+    auto *car = area.add_vehicle( vproto_id( "none" ), tile, 0_degrees, 0, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope cleanup( [&] {
+        if( rider.in_vehicle ) {
+            area.unboard_passenger( rider, rider.pos_bub( area ) );
+        }
+        area.destroy_vehicle( car );
+        if( awaiting_respawn( survivor ) ) {
+            recover_for_respawn( survivor );
+        }
+    } );
+    REQUIRE( car->install_part( area, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+    REQUIRE( car->install_part( area, point_rel_ms::zero, vpart_id( "seat" ) ) >= 0 );
+    area.rebuild_vehicle_level_caches();
+    area.build_map_cache( 0, true );
+    native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 50 );
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    area.board_vehicle( tile, &rider );
+    REQUIRE( rider.in_vehicle );
+    survivor.set_part_hp_cur( bodypart_id( "torso" ), 0 );
+    REQUIRE( settle_death( survivor, area, true ) );
+    car->realtime_pose = ground_vehicle_pose( *car );
+    REQUIRE_FALSE( area.veh_at( north ) );
+    REQUIRE( find_respawn( area, center, { center } ) == north );
+
+    // The map index hasn't moved, but the rotated seat now crosses the
+    // previously valid landing. Both the picker and commit must reject it.
+    car->realtime_pose->heading = 45.0;
+    car->realtime_pose->y -= 0.42;
+    const auto landing = find_respawn( area, center, { center } );
+    REQUIRE( landing );
+    CHECK( *landing != north );
+    REQUIRE_FALSE( sim.respawn_player( endpoint, north ) );
+    REQUIRE( awaiting_respawn( survivor ) );
+    REQUIRE( sim.respawn_player( endpoint, *landing ) );
+    CHECK_FALSE( survivor.in_vehicle );
+    CHECK_FALSE( area.veh_at( survivor.pos_abs() ) );
+    player_command walk;
+    walk.movement.y = 1;
+    for( int i = 1; i <= 16; ++i ) {
+        walk.sequence = i;
+        sim.step( 50ms, { { endpoint, walk } } );
+    }
+    CHECK( survivor.pos_abs().y() > landing->y() );
+    CHECK_FALSE( survivor.in_vehicle );
+    CHECK( rider.in_vehicle );
+    CHECK( rider.pos_abs() == center );
+    sim.detach_guest( remote );
+}
+
+TEST_CASE( "solo_respawn_avoids_a_car_parked_across_the_origin", "[solo_respawn][vehicle_respawn]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    map &area = get_map();
+    auto &who = get_avatar();
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    who.setpos( area, tile + point( 6, 0 ) );
+    auto *car = area.add_vehicle( vproto_id( "car_coupe_luxury_v6" ), tile, 0_degrees, 100, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope cleanup( [&] {
+        area.destroy_vehicle( car );
+        if( awaiting_respawn( who ) ) {
+            recover_for_respawn( who );
+        }
+    } );
+    car->realtime_pose = ground_vehicle_pose( *car );
+    car->realtime_pose->y += 0.4;
+    const auto origin = area.get_abs( tile + point( 0, 3 ) );
+    REQUIRE_FALSE( area.veh_at( origin ) );
+    const player_id local{ 1 };
+    native_player_simulation sim( *g, area, who, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 50 );
+    who.set_part_hp_cur( bodypart_id( "torso" ), 0 );
+    REQUIRE( settle_death( who, area, true ) );
+    CHECK_FALSE( safe_spawn( origin, {} ) );
+    REQUIRE( sim.respawn_player( local, origin, respawn_search::near_solo_origin ) );
+    CHECK( who.pos_abs() != origin );
+    CHECK( square_dist( who.pos_abs(), origin ) <= 3 );
+    CHECK_FALSE( area.veh_at( who.pos_abs() ) );
+    CHECK_FALSE( who.in_vehicle );
+}
+
+TEST_CASE( "respawn_skips_a_gap_between_a_vehicle_and_walls", "[mp_respawn][vehicle_respawn]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    map &area = get_map();
+    const tripoint_bub_ms tile( 65, 65, 0 );
+    get_avatar().setpos( area, tile + point( 6, 0 ) );
+    const auto center = area.get_abs( tile );
+    const auto gap = tile + point::north;
+    auto *car = area.add_vehicle( vproto_id( "shopping_cart" ), tile, 0_degrees, 0, 0, false );
+    REQUIRE( car );
+    const on_out_of_scope cleanup( [&] { area.destroy_vehicle( car ); } );
+    car->realtime_pose = realtime::ground_vehicle_pose( *car );
+    car->realtime_pose->speed = 1000;
+    CHECK_FALSE( safe_spawn( center + point::east, {} ) );
+    CHECK( safe_spawn( center + point::west, {} ) );
+    car->realtime_pose->speed = -1000;
+    CHECK_FALSE( safe_spawn( center + point::west, {} ) );
+    CHECK( safe_spawn( center + point::east, {} ) );
+    car->realtime_pose->speed = 0;
+    for( const point d : { point::north, point::east, point::west } ) {
+        area.ter_set( gap + d, ter_id( "t_wall" ) );
+    }
+    CHECK_FALSE( safe_spawn( area.get_abs( gap ), {} ) );
+    CHECK( find_respawn( area, center, {} ) != area.get_abs( gap ) );
+    area.ter_set( gap + point::north, ter_id( "t_floor" ) );
+    CHECK( find_respawn( area, center, {} ) == area.get_abs( gap ) );
+    CHECK_FALSE( safe_spawn( area.get_abs( gap ), { area.get_abs( gap + point::north ) } ) );
+    for( const auto &p : area.points_in_radius( tile, 3, 0 ) ) {
+        if( p != tile && p != gap ) {
+            area.ter_set( p, ter_id( "t_wall" ) );
+        }
+    }
+    CHECK_FALSE( find_respawn( area, center, {} ) );
+}
+
 TEST_CASE( "room_teleport_moves_only_the_source_and_preserves_life", "[mp_commands]" )
 {
     using namespace realtime;
@@ -546,6 +699,124 @@ TEST_CASE( "room_teleport_moves_only_the_source_and_preserves_life", "[mp_comman
     sim.detach_guest( a );
 }
 
+static void prepare_mutant( avatar &draft, const profession &job, const std::string &extra,
+                            unsigned int seed = 42 )
+{
+    draft.prof = &job;
+    draft.name = "Mutant";
+    draft.set_body();
+    draft.set_base_age( 25 );
+    draft.set_base_height( 172 );
+    draft.add_default_background();
+    draft.add_traits();
+    if( !extra.empty() ) {
+        const trait_id selected( extra );
+        REQUIRE( get_scenario()->traitquery( selected ) );
+        scoped_rng_restore restore_rng;
+        rng_set_engine_seed( seed );
+        draft.toggle_trait_deps( selected );
+    }
+}
+
+// Run with --mods=extra_mut_scens to exercise the actual scenario inheritance,
+// including mutations gained as prerequisites rather than picked individually.
+TEST_CASE( "guest_can_start_beyond_the_mutation_threshold", "[.mp_threshold]" )
+{
+    using namespace fp3d_multiplayer;
+    const auto original = get_scenario();
+    const on_out_of_scope reset( [original] { set_scenario( original ); } );
+    const string_id<scenario> alpha( "extscenario_alpha" );
+    REQUIRE( alpha.is_valid() );
+    const override_option points( "CHARACTER_POINT_POOLS", "story_teller" );
+    int checked_mutations = 0;
+    int checked_scenarios = 0;
+    const auto check = [&]( const scenario &start, const profession &job, const std::string &extra,
+                            unsigned int seed = 42 ) {
+        CAPTURE( start.ident().str(), job.ident().str(), extra, seed );
+        set_scenario( &start );
+        avatar draft;
+        prepare_mutant( draft, job, extra, seed );
+        if( !extra.empty() && !draft.has_permanent_trait( trait_id( extra ) ) ) {
+            // Some branches cannot actually be reached with this threshold.
+            REQUIRE( extra != "ALPHA_COMPLEX" );
+            return;
+        }
+        const auto choices = guest_choices( draft );
+        CAPTURE( choices );
+        set_scenario( scenario::generic() );
+        std::string reason;
+        auto player = create_guest_avatar( json_loader::from_string( choices ).get_object(),
+                                          get_avatar().pos_abs() + point::east, &reason );
+        CAPTURE( reason );
+        CHECK( get_scenario() == scenario::generic() );
+        if( !job.can_pick().success() ) {
+            CHECK_FALSE( player );
+            CHECK( reason == "profession_unavailable" );
+            return;
+        }
+        CHECK( player );
+        if( player ) {
+            CHECK_FALSE( player->is_dead_state() );
+            if( !extra.empty() ) {
+                ++checked_mutations;
+            }
+            for( const auto &id : draft.get_mutations( true, true ) ) {
+                CAPTURE( id.str() );
+                CHECK( player->has_permanent_trait( id ) );
+            }
+        }
+    };
+    for( const auto &id : alpha->permitted_professions() ) {
+        check( *alpha, *id, "" );
+    }
+    for( const auto &mutation : mutation_branch::get_all() ) {
+        if( alpha->traitquery( mutation.id ) && !mutation.startingtrait && !mutation.threshold &&
+            !mutation_branch::trait_is_blacklisted( mutation.id ) ) {
+            check( *alpha, *profession::generic(), mutation.id.str() );
+        }
+    }
+    for( const scenario &start : scenario::get_all() ) {
+        if( start.ident().str().find( "extscenario_" ) == 0 ) {
+            check( start, *profession::generic(), "" );
+            ++checked_scenarios;
+        }
+    }
+    CHECK( checked_mutations > 100 );
+    CHECK( checked_scenarios > 20 );
+    std::cout << "Extra Mutated Scenarios: " << checked_scenarios << " starts, "
+              << checked_mutations << " selectable mutations" << std::endl;
+    // The same selection can produce different chains of prerequisite traits.
+    for( unsigned int seed = 1; seed <= 12; ++seed ) {
+        for( const auto *id : { "ALPHA_COMPLEX", "THORNS", "RUMINANT", "CHITIN3" } ) {
+            check( *alpha, *profession::generic(), id, seed );
+        }
+    }
+
+    // A preference can never grant a second threshold or an unrelated trait.
+    set_scenario( &alpha.obj() );
+    avatar draft;
+    prepare_mutant( draft, *profession::generic(), "STR_ALPHA" );
+    auto choices = guest_choices( draft );
+    set_scenario( scenario::generic() );
+    const auto pos = get_avatar().pos_abs() + point::east;
+    choices.insert( 1, R"("prerequisites":["THRESH_PLANT","DEBUG_NODMG"],)" );
+    const auto player = create_guest_avatar( json_loader::from_string( choices ).get_object(), pos );
+    REQUIRE( player );
+    CHECK( player->has_trait( trait_id( "STR_ALPHA" ) ) );
+    CHECK_FALSE( player->has_trait( trait_id( "THRESH_PLANT" ) ) );
+    CHECK_FALSE( player->has_trait( trait_id( "DEBUG_NODMG" ) ) );
+    const override_option limited( "CHARACTER_POINT_POOLS", "multi_pool" );
+    CHECK( create_guest_avatar( json_loader::from_string( choices ).get_object(), pos ) );
+    set_scenario( &alpha.obj() );
+    draft.toggle_trait_deps( trait_id( "DEX_ALPHA" ) );
+    draft.toggle_trait_deps( trait_id( "PER_ALPHA" ) );
+    choices = guest_choices( draft );
+    set_scenario( scenario::generic() );
+    std::string reason;
+    CHECK_FALSE( create_guest_avatar( json_loader::from_string( choices ).get_object(), pos, &reason ) );
+    CHECK( reason == "trait_limit" );
+}
+
 // Opt-in. Run two isolated user directories on the same loopback port.
 // Only the host creates a fixture. All guest observations cross the real wire.
 TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]" )
@@ -582,6 +853,10 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     const trait_id feathers( "DRUID_SHIFTER_RAVEN_FORM_TRAITS" );
     const trait_id antlers( "DRUID_SHIFTER_DEER_FORM_TRAITS" );
     std::vector<mod_id> mods{ mod_id( "dda" ) };
+    const string_id<scenario> alpha( "extscenario_alpha" );
+    if( alpha.is_valid() ) {
+        mods.emplace_back( "extra_mut_scens" );
+    }
     if( magic_room ) {
         mods.emplace_back( "magiclysm" );
     }
@@ -686,6 +961,28 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         std::cout << "loopback host ready" << std::endl;
         REQUIRE( wait_for( [] { return view().members.size() == 2; }, 75s ) );
         REQUIRE_FALSE( view().members.back().host );
+        if( alpha.is_valid() ) {
+            const auto original = get_scenario();
+            REQUIRE( wait_for( [&] {
+                server.service();
+                for( const auto &line : chat::lines( 120 ) ) {
+                    if( line.text.find( "verified-threshold" ) != std::string::npos ) {
+                        return true;
+                    }
+                }
+                return false;
+            }, 40s ) );
+            REQUIRE( realtime::online_guests().size() == 1 );
+            auto &remote = *realtime::online_guests().begin()->second;
+            CHECK( remote.name == "Mutant" );
+            CHECK( remote.has_permanent_trait( trait_id( "THRESH_ALPHA" ) ) );
+            CHECK( remote.has_permanent_trait( trait_id( "ALPHA_COMPLEX" ) ) );
+            CHECK_FALSE( host.has_trait( trait_id( "THRESH_ALPHA" ) ) );
+            CHECK( get_scenario() == original );
+            CHECK( server.living_players().size() == 2 );
+            REQUIRE( wait_for( [] { return view().members.size() == 1; }, 10s ) );
+            return;
+        }
         avatar guest;
         clear_character( guest );
         guest.setID( character_id( 75382 ) );
@@ -899,6 +1196,9 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK( server.living_players().size() == 2 );
         CHECK_FALSE( host.is_dead_state() );
         CHECK( host.in_vehicle );
+        CHECK_FALSE( remote->in_vehicle );
+        CHECK_FALSE( area.veh_at( remote->pos_abs() ) );
+        CHECK( square_dist( remote->pos_abs(), host.pos_abs() ) <= 3 );
         std::cout << "loopback host killed Guest and kept both players connected" << std::endl;
         return;
     }
@@ -969,8 +1269,12 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     }
     REQUIRE( client.request() );
     receive( [&] { return client.choosing; } );
-    REQUIRE( client.characters.size() == 1 );
-    REQUIRE( client.characters.front().name == "Reader" );
+    if( alpha.is_valid() ) {
+        REQUIRE( client.characters.empty() );
+    } else {
+        REQUIRE( client.characters.size() == 1 );
+        REQUIRE( client.characters.front().name == "Reader" );
+    }
     {
         WORLD temporary( "guest-test" );
         std::string missing;
@@ -979,19 +1283,63 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         if( mismatch ) {
             WORLD declined( "guest-test" );
             REQUIRE( client.configure( declined, [&] { ++prompts; return false; }, missing ) == join_check::declined );
-            REQUIRE_FALSE( client.enter( client.characters.front().id ) );
+            REQUIRE_FALSE( client.enter( alpha.is_valid() ? "host" : client.characters.front().id ) );
         }
         REQUIRE( client.configure( temporary, [&] { ++prompts; return true; }, missing ) == join_check::ready );
         REQUIRE( prompts == ( mismatch ? 2 : 0 ) );
         REQUIRE( temporary.active_mod_order == mods );
     }
+    if( alpha.is_valid() ) {
+        const auto original = get_scenario();
+        const on_out_of_scope reset( [original] { set_scenario( original ); } );
+        set_scenario( &alpha.obj() );
+        avatar draft;
+        prepare_mutant( draft, *profession::generic(), "ALPHA_COMPLEX" );
+        REQUIRE( draft.has_permanent_trait( trait_id( "ALPHA_COMPLEX" ) ) );
+        client.draft = guest_choices( draft );
+    }
     restore_on_out_of_scope restore_world( world_generator->active_world );
     world_generator->active_world = nullptr;
     std::this_thread::sleep_for( 300ms );
-    REQUIRE( client.enter( client.characters.front().id ) );
+    if( alpha.is_valid() ) {
+        // The same mutations are illegal before the threshold. A rejection
+        // must leave the room usable for a subsequent valid draft.
+        const auto valid = client.draft;
+        const auto at = client.draft.find( alpha.str() );
+        REQUIRE( at != std::string::npos );
+        client.draft.replace( at, alpha.str().size(), "extscenario_prethresh" );
+        REQUIRE( client.enter( "host" ) );
+        receive( [&] { return !client.waiting; } );
+        REQUIRE( client.error == "trait_unavailable" );
+        REQUIRE( client.admitted.id.empty() );
+        client.draft = valid;
+        std::this_thread::sleep_for( 550ms ); // Server creation cooldown.
+    }
+    REQUIRE( client.enter( alpha.is_valid() ? "host" : client.characters.front().id ) );
     receive( [&] { return !client.admitted.id.empty(); } );
     receive( [&] { return !screen.players.empty() && !screen.terrain.cells.empty(); } );
     receive( [&] { return !screen.hud.body_regions.empty(); } );
+    if( alpha.is_valid() ) {
+        CHECK( client.admitted.name == "Mutant" );
+        const auto key = view().members.front().connection_id;
+        screen.request_inventory( key, 9 );
+        receive( [&] { return screen.inventory && screen.menu; } );
+        const auto &traits = screen.inventory->profile.traits;
+        for( const auto &id : { "THRESH_ALPHA", "ALPHA_COMPLEX" } ) {
+            CAPTURE( id );
+            CHECK( std::find( traits.begin(), traits.end(), trait_id( id ) ) != traits.end() );
+        }
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-threshold" ) );
+        receive( [] {
+            for( const auto &line : chat::lines( 120 ) ) {
+                if( line.text.find( "verified-threshold" ) != std::string::npos ) {
+                    return true;
+                }
+            }
+            return false;
+        } );
+        return;
+    }
     REQUIRE( screen.hud.body_regions.size() == 6 );
     for( const auto &part : screen.hud.body_regions ) {
         CHECK_FALSE( part.label.empty() );
@@ -1516,6 +1864,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     receive( [&] { return !screen.death_tick && guest_status( chat::presence::online ); } );
     CHECK_FALSE( screen.respawning );
     CHECK_FALSE( screen.respawn_failed );
+    CHECK_FALSE( screen.dashboard.vehicle_id );
     CHECK( view().members.size() == 2 );
     std::this_thread::sleep_for( 510ms );
     REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-room-kill" ) );

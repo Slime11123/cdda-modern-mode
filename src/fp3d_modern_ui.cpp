@@ -28,6 +28,7 @@
 #include "fp3d_survival_zoom.h"
 #include "scoped_rng.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_room_ui.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -817,7 +818,7 @@ class panel : public cataimgui::window
         std::optional<realtime::open_seal> pending_seal;
         bool ability_in_progress = false;
         bool messages_loaded = false;
-        std::vector<std::pair<std::string, std::string>> messages;
+        std::vector<Messages::recent_message_info> messages;
         std::vector<std::string> message_previews;
         std::string message_search;
         std::string action_message;
@@ -7928,13 +7929,15 @@ class panel : public cataimgui::window
                 guest_diary();
             } else if( more_section == 0 ) {
                 if( !messages_loaded || ( peer && ( messages.size() != peer->history.size() ||
-                    ( !messages.empty() && messages.front() != peer->history.back() ) ) ) ) {
+                    ( !messages.empty() && ( messages.front().timestamp != peer->history.back().timestamp ||
+                      messages.front().text != peer->history.back().text ||
+                      messages.front().color != peer->history.back().color ) ) ) ) ) {
                     message_previews.clear();
-                    messages = peer ? peer->history : Messages::recent_messages( 1000 );
+                    messages = peer ? peer->history : Messages::recent_messages_with_color( 1000 );
                     std::reverse( messages.begin(), messages.end() );
                     for( auto &row : messages ) {
-                        row.second = remove_color_tags( row.second );
-                        auto preview = row.first + "  " + row.second;
+                        row.text = remove_color_tags( row.text );
+                        auto preview = row.timestamp + "  " + row.text;
                         std::replace( preview.begin(), preview.end(), '\n', ' ' );
                         std::replace( preview.begin(), preview.end(), '\r', ' ' );
                         message_previews.push_back( utf8_truncate( preview, 180 ) );
@@ -7946,7 +7949,7 @@ class panel : public cataimgui::window
                 ImGui::InputTextWithHint( "##消息搜索", fp3d_ui::text( "Search messages", "搜索消息" ), &message_search );
                 std::vector<size_t> filtered;
                 for( size_t i = 0; i < messages.size(); ++i ) {
-                    if( lcmatch( messages[i].second, message_search ) ) {
+                    if( lcmatch( messages[i].text, message_search ) ) {
                         filtered.push_back( i );
                     }
                 }
@@ -7966,7 +7969,8 @@ class panel : public cataimgui::window
                                                ImVec2( 0, ImGui::GetTextLineHeight() ) ) ) {
                             selected_message = index;
                         }
-                        ImGui::GetWindowDrawList()->AddText( position, ImGui::GetColorU32( ImGuiCol_Text ),
+                        const auto color = cataimgui::imvec4_from_color( messages[index].color );
+                        ImGui::GetWindowDrawList()->AddText( position, ImGui::GetColorU32( color ),
                                                              message_previews[index].c_str() );
                         ImGui::PopID();
                     }
@@ -7975,9 +7979,10 @@ class panel : public cataimgui::window
                 ImGui::BeginChild( fp3d_ui::text( "Message Details", "消息详情" ), ImVec2( 0, -45 * scale ), true );
                 set_inventory_font_scale();
                 if( selected_message < messages.size() ) {
-                    ImGui::TextUnformatted( messages[selected_message].first.c_str() );
+                    const auto &message = messages[selected_message];
+                    ImGui::TextUnformatted( message.timestamp.c_str() );
                     ImGui::Separator();
-                    ImGui::TextWrapped( "%s", messages[selected_message].second.c_str() );
+                    cataimgui::draw_colored_text( message.text, message.color, ImGui::GetContentRegionAvail().x );
                 } else {
                     ImGui::TextDisabled( fp3d_ui::text( "No matching messages", "没有匹配的消息" ) );
                 }
@@ -8633,6 +8638,8 @@ class panel : public cataimgui::window
             return { size.x * .025f, size.y * .035f, size.x * .95f, size.y * .93f };
         }
         void draw_players() const {
+            const auto &room = fp3d_multiplayer::view();
+            fp3d_multiplayer::draw_room_code( fp3d_multiplayer::selected_method(), room );
             const char *states[] = {
                 fp3d_ui::text( "In lobby", "大厅等待" ), fp3d_ui::text( "Creating character", "创建角色" ),
                 fp3d_ui::text( "Loading", "加载中" ), fp3d_ui::text( "Online", "在线" ),
@@ -8663,7 +8670,6 @@ class panel : public cataimgui::window
                 const auto ping = row.ping >= 0 ? std::to_string( row.ping ) + " ms" : "—";
                 ImGui::TextWrapped( "%s  %s", states[static_cast<int>( row.status )], ping.c_str() );
             }
-            const auto &room = fp3d_multiplayer::view();
             for( const auto &peer : room.members ) {
                 if( peer.self || peer.connection_id.empty() || ( !room.host && !peer.host ) ) {
                     continue;

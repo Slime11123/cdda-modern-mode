@@ -13514,12 +13514,16 @@ TEST_CASE( "multiplayer_log_is_per_view_and_preserves_inventory_slots", "[direct
     first.hud.day_time = "12:00";
     first.hud.status = "Walking";
     for( int i = 0; i < 1001; ++i ) {
-        first.log_event( first.hud, std::to_string( i ), c_white );
+        first.log_event( first.hud, std::to_string( i ), i % 2 ? c_red : c_green );
     }
     first.inventory->update_sidebar( first.hud );
     REQUIRE( first.history.size() == 1000 );
-    CHECK( first.history.front().second == "1" );
-    CHECK( first.inventory->history == first.history );
+    CHECK( first.history.front().text == "1" );
+    CHECK( first.history.front().color == c_red );
+    CHECK( std::equal( first.inventory->history.begin(), first.inventory->history.end(),
+                       first.history.begin(), first.history.end(), []( const auto &lhs, const auto &rhs ) {
+        return lhs.timestamp == rhs.timestamp && lhs.text == rhs.text && lhs.color == rhs.color;
+    } ) );
     REQUIRE( first.inventory->sidebar.messages.size() == 100 );
     CHECK( first.inventory->sidebar.messages.front().text == "12:00  901" );
     CHECK( first.inventory->sidebar.messages.back().text == "12:00  1000" );
@@ -15613,12 +15617,19 @@ TEST_CASE( "private_messages_reach_only_their_owner_over_independent_peer_channe
                                   get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     REQUIRE( sim.attach_guest( player_id{ 2 }, alice, 0 ) );
     REQUIRE( sim.attach_guest( player_id{ 3 }, bob, 0 ) );
+    // Starting the guest's tracker can announce time-based achievements when
+    // earlier tests have advanced the calendar. Only observe actions below.
+    for( const avatar *player : { &alice, &bob } ) {
+        while( guest_notice( *player ) ) {
+            consume_guest_notice( *player );
+        }
+    }
     const size_t local_size = Messages::size();
     {
         const scoped_player_messages current( &alice );
-        add_msg( "Alice only" );
+        add_msg( m_warning, "Alice only" );
         host.add_msg_if_player( "Host only" );
-        bob.add_msg_if_player( "Bob only" );
+        bob.add_msg_if_player( m_good, "Bob only" );
     }
     REQUIRE( Messages::size() == local_size + 1 );
     CHECK( Messages::recent_messages( 1 ).back().second == "Host only" );
@@ -15626,6 +15637,8 @@ TEST_CASE( "private_messages_reach_only_their_owner_over_independent_peer_channe
     REQUIRE( guest_notice( bob ) );
     CHECK( *guest_notice( alice ) == "Alice only" );
     CHECK( *guest_notice( bob ) == "Bob only" );
+    CHECK( guest_notice_type( alice ) == m_warning );
+    CHECK( guest_notice_type( bob ) == m_good );
     CHECK_FALSE( guest_notice( host ) );
 
     // A rejected queue or a full outgoing packet must leave this notice with Alice.
@@ -15684,11 +15697,24 @@ TEST_CASE( "private_messages_reach_only_their_owner_over_independent_peer_channe
     peer_view alice_client;
     peer_view bob_client;
     send( alice, 2, alice_client );
-    CHECK( alice_client.history.back().second == "Alice only" );
+    CHECK( alice_client.history.back().text == "Alice only" );
+    CHECK( alice_client.history.back().color == msgtype_to_color( m_warning ) );
+    REQUIRE( alice_client.hud.messages.size() == 1 );
+    CHECK( alice_client.hud.messages.back().color == msgtype_to_color( m_warning ) );
     REQUIRE( guest_notice( bob ) );
     CHECK( *guest_notice( bob ) == "Bob only" );
     send( bob, 3, bob_client );
-    CHECK( bob_client.history.back().second == "Bob only" );
+    CHECK( bob_client.history.back().text == "Bob only" );
+    CHECK( bob_client.history.back().color == msgtype_to_color( m_good ) );
+    REQUIRE( bob_client.hud.messages.size() == 1 );
+    CHECK( bob_client.hud.messages.back().color == msgtype_to_color( m_good ) );
+    for( game_message_type type : { m_bad, m_info, m_mixed, m_neutral } ) {
+        alice.add_msg_if_player( type, "More feedback" );
+        peer_view next;
+        send( alice, 2, next );
+        REQUIRE( next.hud.messages.size() == 1 );
+        CHECK( next.hud.messages.back().color == msgtype_to_color( type ) );
+    }
     CHECK_FALSE( guest_notice( alice ) );
     CHECK_FALSE( guest_notice( bob ) );
     CHECK( Messages::size() == local_size + 1 );
@@ -15733,6 +15759,10 @@ TEST_CASE( "remote_melee_interrupts_the_victim_but_not_the_host", "[direct_lobby
                                   get_timed_events(), get_scent(), player_id{ 1 }, 30 );
     REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
     REQUIRE( get_creature_tracker().continuous_projection() );
+    // Discard any achievements from joining before testing a new pain event.
+    while( guest_notice( guest ) ) {
+        consume_guest_notice( guest );
+    }
     restore_on_out_of_scope pain_warning( uistate.distraction_pain );
     uistate.distraction_pain = true;
     const activity_id waiting( "ACT_WAIT" );
@@ -15762,6 +15792,50 @@ TEST_CASE( "remote_melee_interrupts_the_victim_but_not_the_host", "[direct_lobby
     REQUIRE( attacker.melee_attack( host, 100.f ) );
     CHECK( Messages::size() > before );
     CHECK_FALSE( host.has_activity( waiting ) );
+}
+
+TEST_CASE( "guest_terrain_and_interactions_use_the_same_circular_sight",
+           "[direct_lobby][mp_sight]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 65, 65, 0 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setpos( here, origin );
+    guest.set_realtime_tile_position( .5, .5 );
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0 );
+    const auto east = origin + point( MAX_VIEW_DISTANCE, 0 );
+    const auto corner = origin + point( MAX_VIEW_DISTANCE - 1, MAX_VIEW_DISTANCE - 1 );
+    REQUIRE( guest.sight_range( here.ambient_light_at( east ) ) >= MAX_VIEW_DISTANCE );
+    restore_on_out_of_scope restore_dist( trigdist );
+    for( const bool circular : { false, true } ) {
+        trigdist = circular;
+        CHECK( guest_sees_tile( guest, here.get_abs( east ) ) );
+        CHECK_FALSE( guest_sees_tile( guest, here.get_abs( corner ) ) );
+        // Publication updates exploration before enqueueing the frame. No
+        // transport is needed to check what the server actually revealed.
+        peer_map published;
+        published.publish( guest, "", 1 );
+        const auto explored = [&]( const tripoint_bub_ms &p ) {
+            const auto absolute = here.get_abs( p );
+            return published.explored.count( { absolute.x(), absolute.y(), absolute.z() } );
+        };
+        CHECK( explored( east ) == 1 );
+        CHECK( explored( corner ) == 0 );
+    }
+    guest.set_realtime_tile_position( .25, .5 );
+    CHECK_FALSE( guest_sees_tile( guest, here.get_abs( east ) ) );
+    guest.set_realtime_tile_position( .75, .5 );
+    CHECK( guest_sees_tile( guest, here.get_abs( east ) ) );
+    here.ter_set( origin + point( 2, 0 ), ter_id( "t_wall" ) );
+    here.build_map_cache( 0 );
+    CHECK_FALSE( guest_sees_tile( guest, here.get_abs( east ) ) );
 }
 
 TEST_CASE( "remote_exact_sight_draws_only_the_authorized_creature",
@@ -16691,7 +16765,7 @@ TEST_CASE( "multiplayer_environment_deltas_are_atomic_and_independent_of_map_act
     const auto event = R"({"tick":3,"version":3,"notice":"Weather changed","players":[{"id":3,"x":12,"y":84,"z":0,"name":"QA","left":false,"layers":["player_male"]}]})";
     REQUIRE( client.apply_poses( event ) );
     REQUIRE( client.history.size() == 1 );
-    CHECK( client.history.back().second == "Weather changed" );
+    CHECK( client.history.back().text == "Weather changed" );
     CHECK( client.environment->turn == later.turn );
 }
 

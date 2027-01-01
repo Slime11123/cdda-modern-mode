@@ -1,5 +1,6 @@
 #include "fp3d_multiplayer.h"
 #include "fp3d_identity.h"
+#include "fp3d_eos_rooms.h"
 
 #include <chrono>
 #include <set>
@@ -261,6 +262,19 @@ void tick()
         notify_loading();
     }
     publish_preview();
+}
+
+void host_eos( const std::string &nickname, const std::string &title, bool locked,
+               const std::string &password )
+{
+    clear_preview();
+    fp3d_eos::host_room( nickname, title, locked, password );
+}
+
+void enter_eos( const std::string &code, const std::string &nickname, const std::string &password )
+{
+    clear_preview();
+    fp3d_eos::enter_room( code, nickname, password );
 }
 
 void create( const std::string &name, std::uint16_t port )

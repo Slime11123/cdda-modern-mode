@@ -45,11 +45,13 @@
 #include "fp3d_save_preview.h"
 #include "fp3d_multiplayer.h"
 #include "fp3d_eos_directory_ui.h"
+#include "fp3d_eos_rooms.h"
 #include "fp3d_admission.h"
 #include "fp3d_peer_inventory.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_room_chat.h"
+#include "fp3d_room_ui.h"
 #include "fp3d_guest.h"
 #include "fp3d_input.h"
 #include "realtime_modal_input.h"
@@ -183,6 +185,7 @@ class multiplayer_preview : public cataimgui::window
         multiplayer_preview( const std::string &name, const std::optional<host_selection> &previous ) :
             cataimgui::window( fp3d_ui::text( "Multiplayer", "多人模式" ),
                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoResize ) {
+            window_flags &= ~ImGuiWindowFlags_NoMove;
             saved_name = fp3d_multiplayer::normalize_name( name );
             std::copy( saved_name.begin(), saved_name.end(), player_name.begin() );
             for( const auto &[name, world] : world_generator->get_all_worlds() ) {
@@ -259,9 +262,19 @@ class multiplayer_preview : public cataimgui::window
                 return false;
             }
             if( fp3d_multiplayer::view().code.empty() ) {
+                if( page != eos_page::browser ) {
+                    reset_room_form();
+                    fp3d_eos::forget_password();
+                    return false;
+                }
                 return true;
             }
             fp3d_multiplayer::leave();
+            reset_room_form();
+            // The host key belongs to the active room until EOS confirms destruction.
+            if( !fp3d_multiplayer::view().host ) {
+                fp3d_eos::forget_password();
+            }
             return false;
         }
 
@@ -299,6 +312,18 @@ class multiplayer_preview : public cataimgui::window
 
         void draw_controls() override {
             using namespace world_panel_style;
+            // Extend the title screen's outlined controls to ImGui's table, radio
+            // buttons and editable fields without changing the in-game HUD.
+            ImGui::PushStyleColor( ImGuiCol_CheckMark, color( accent ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBgHovered, color( selected_row ) );
+            ImGui::PushStyleColor( ImGuiCol_FrameBgActive, color( primary ) );
+            ImGui::PushStyleColor( ImGuiCol_Separator, color( divider ) );
+            ImGui::PushStyleColor( ImGuiCol_TableHeaderBg, color( selected ) );
+            ImGui::PushStyleColor( ImGuiCol_TableBorderLight, color( divider ) );
+            ImGui::PushStyleColor( ImGuiCol_TableBorderStrong, color( divider ) );
+            ImGui::PushStyleColor( ImGuiCol_TableRowBg, color( inset ) );
+            ImGui::PushStyleColor( ImGuiCol_TableRowBgAlt, color( surface ) );
+            const on_out_of_scope restore_colors( [] { ImGui::PopStyleColor( 9 ); } );
             if( join_flow.reconnecting() ) {
                 ImGui::TextWrapped( "%s", fp3d_ui::text(
                     "Connection lost. Reconnecting to the same room and character for up to 30 seconds.",
@@ -313,7 +338,7 @@ class multiplayer_preview : public cataimgui::window
                 ImGui::BeginDisabled( !profile_ready || fp3d_multiplayer::view().pending );
                 using fp3d_multiplayer::method;
                 const auto selection = fp3d_multiplayer::selected_method();
-                if( ImGui::RadioButton( fp3d_ui::text( "EOS Room Code", "EOS 房间码" ),
+                if( ImGui::RadioButton( fp3d_ui::text( "EOS Rooms", "EOS 房间列表" ),
                                        selection == method::eos ) ) {
                     fp3d_multiplayer::select_method( method::eos );
                     fp3d_multiplayer::start();
@@ -336,6 +361,16 @@ class multiplayer_preview : public cataimgui::window
             const auto &lobby = fp3d_multiplayer::view();
             const bool in_room = !lobby.code.empty();
             const bool lan = fp3d_multiplayer::selected_method() == fp3d_multiplayer::method::lan;
+            if( ( direct || in_room ) && page != eos_page::browser ) {
+                reset_room_form();
+            }
+            if( !direct && !in_room && !lobby.pending && lobby.status == fp3d_eos::connection::unavailable &&
+                lobby.error == fp3d_eos::issue::none ) {
+                fp3d_multiplayer::start();
+            }
+            if( !direct && !in_room && page == eos_page::unlock && lobby.pending ) {
+                password.fill( 0 );
+            }
             if( !direct || lan ) {
                 invalid_ip = false;
             }
@@ -395,14 +430,20 @@ class multiplayer_preview : public cataimgui::window
             };
             const int top_columns = columns_for( top );
             const int bottom_columns = columns_for( bottom );
-            const int rows = ( 3 + top_columns - 1 ) / top_columns +
+            const int rows = !direct ? ( page == eos_page::browser ? 2 : 1 ) :
+                             ( 3 + top_columns - 1 ) / top_columns +
                              ( 4 + bottom_columns - 1 ) / bottom_columns;
 
-            ImGui::TextColored( color( accent ), "%s", in_room ?
-                                fp3d_ui::text( "Room", "房间" ) : fp3d_ui::text( "Rooms", "房间列表" ) );
+            const char *heading = in_room ? fp3d_ui::text( "Room", "房间" ) :
+                                  page == eos_page::host ? fp3d_ui::text( "Create room", "创建房间" ) :
+                                  page == eos_page::unlock ? fp3d_ui::text( "Private room", "私密房间" ) :
+                                  page == eos_page::code ? fp3d_ui::text( "Join by code", "按房间码加入" ) :
+                                  fp3d_ui::text( "Rooms", "房间列表" );
+            ImGui::TextColored( color( accent ), "%s", heading );
             const float footer = ( in_room ? 1 : rows ) * ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y;
             const float list_height = std::max( ImGui::GetTextLineHeightWithSpacing() * 4.f,
                                                ImGui::GetContentRegionAvail().y - footer );
+            bool activate_eos_room = false;
             ImGui::PushStyleColor( ImGuiCol_ChildBg, color( inset ) );
             if( ImGui::BeginChild( "multiplayer-room-list", ImVec2( width, list_height ), true ) ) {
                 ImGui::Spacing();
@@ -480,21 +521,16 @@ class multiplayer_preview : public cataimgui::window
                         "A TCP tunnel alone works. Map UDP separately for real-time motion.",
                         "仅映射 TCP 也能联机。另行映射 UDP 可启用实时同步。" ) );
                 } else {
-                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Create a room or join by room code.",
-                                                           "创建房间，或通过房间码加入。" ) );
-                    ImGui::BeginDisabled( !profile_ready || lobby.pending );
-                    ImGui::SetNextItemWidth( -1.f );
-                    ImGui::InputTextWithHint( "##room-code",
-                                              fp3d_ui::text( "Enter room code", "输入房间码" ),
-                                              room_code.data(), room_code.size() );
-                    ImGui::EndDisabled();
+                    activate_eos_room = draw_eos_rooms( ready );
                 }
                 if( !in_room && !profile_ready ) {
                     ImGui::TextDisabled( "%s", fp3d_ui::text( "Save your player name to enable multiplayer.",
                                          "请先填写并保存玩家名称，再使用联机功能。" ) );
                 }
                 if( lobby.pending ) {
-                    ImGui::TextDisabled( "%s", fp3d_ui::text( "Working…", "处理中…" ) );
+                    ImGui::TextDisabled( "%s", !direct && fp3d_eos::checking_password() ?
+                                         fp3d_ui::text( "Verifying password…", "正在验证密码…" ) :
+                                         fp3d_ui::text( "Working…", "处理中…" ) );
                 }
                 if( join_flow.recovery_failed && !in_room && !lobby.pending &&
                     lobby.error == fp3d_multiplayer::issue::none ) {
@@ -520,8 +556,7 @@ class multiplayer_preview : public cataimgui::window
                     bool enabled = cancel && ( direct || !lobby.pending );
                     if( !has_cancel && profile_ready && !lobby.pending ) {
                         if( i == 0 ) {
-                            enabled = ready && ( lan ? !selected_lan_room.empty() :
-                                      direct || !fp3d_multiplayer::normalize_code( room_code.data() ).empty() );
+                            enabled = ready && ( !lan || !selected_lan_room.empty() );
                         } else if( i == 1 ) {
                             enabled = lan || lobby.status == fp3d_multiplayer::connection::unavailable ||
                                       lobby.error != fp3d_multiplayer::issue::none;
@@ -550,7 +585,7 @@ class multiplayer_preview : public cataimgui::window
                                     fp3d_multiplayer::join( tcp->ip + ":" + std::to_string( tcp->port ), saved_name );
                                 }
                             } else {
-                                fp3d_multiplayer::join( lan ? selected_lan_room : room_code.data(), saved_name );
+                                fp3d_multiplayer::join( selected_lan_room, saved_name );
                             }
                         } else if( !has_cancel && i == 1 ) {
                             if( lan ) {
@@ -572,11 +607,16 @@ class multiplayer_preview : public cataimgui::window
             };
             if( in_room ) {
                 ImGui::BeginDisabled( lobby.pending );
-                if( ImGui::Button( fp3d_ui::text( "Leave room [Esc]", "离开房间 [Esc]" ) ) ) {
+                const bool leaving = ImGui::Button( fp3d_ui::text( "Leave room [Esc]", "离开房间 [Esc]" ) );
+                ImGui::EndDisabled();
+                if( leaving ) {
                     save_picker_open = false;
                     back();
+                } else {
+                    draw_enter_button( width );
                 }
-                ImGui::EndDisabled();
+            } else if( !direct ) {
+                draw_eos_footer( width, ready, activate_eos_room );
             } else {
                 buttons( top, top_columns, false );
                 buttons( bottom, bottom_columns, true );
@@ -683,6 +723,263 @@ class multiplayer_preview : public cataimgui::window
             }
         }
 
+        enum class eos_page { browser, host, unlock, code };
+        eos_page page = eos_page::browser;
+        std::array<char, 97> room_name{};
+        std::array<char, 97> password{};
+        bool private_room = false;
+        bool focus_password = false;
+        std::string selected_room;
+        std::string selected_title;
+
+        void reset_room_form() {
+            password.fill( 0 );
+            room_name.fill( 0 );
+            private_room = false;
+            focus_password = false;
+            page = eos_page::browser;
+        }
+
+        void draw_password() {
+            ImGui::TextUnformatted( fp3d_ui::text( "Room password", "房间密码" ) );
+            if( std::exchange( focus_password, false ) ) {
+                ImGui::SetKeyboardFocusHere();
+            }
+            ImGui::SetNextItemWidth( -1.f );
+            ImGui::InputTextWithHint( "##room-password", fp3d_ui::text( "Enter the password", "请输入房间密码" ),
+                                      password.data(), password.size(),
+                                      ImGuiInputTextFlags_Password | ImGuiInputTextFlags_NoUndoRedo );
+        }
+
+        // Dispatch only after the table closes, through the same action as Join room.
+        bool draw_eos_rooms( bool ready ) {
+            using namespace world_panel_style;
+            using fp3d_ui::text;
+            const auto &lobby = fp3d_multiplayer::view();
+            const auto error = fp3d_eos::room_error();
+            if( error == fp3d_eos::access_error::denied ) {
+                ImGui::TextWrapped( "%s", text( "Incorrect password. Please try again.", "房间密码错误，请重新输入。" ) );
+            } else if( error == fp3d_eos::access_error::timed_out ) {
+                ImGui::TextWrapped( "%s", text( "The host did not respond in time.", "房主验证超时，请重试。" ) );
+            } else if( error == fp3d_eos::access_error::invalid_settings ) {
+                ImGui::TextWrapped( "%s", text( "Check the room name and password.", "请检查房间名称和密码。" ) );
+            } else if( error == fp3d_eos::access_error::password_required ) {
+                ImGui::TextWrapped( "%s", text( "This room requires a password.", "此房间为私密房间，请输入密码。" ) );
+                if( page == eos_page::browser ) {
+                    page = eos_page::unlock;
+                    focus_password = true;
+                }
+            }
+            if( page == eos_page::browser ) {
+                if( lobby.status == fp3d_eos::connection::unavailable ||
+                    lobby.status == fp3d_eos::connection::connecting ) {
+                    ImGui::TextDisabled( "%s", lobby.status == fp3d_eos::connection::connecting ?
+                                         text( "Connecting to EOS…", "正在连接 EOS…" ) :
+                                         text( "EOS disconnected", "EOS 未连接" ) );
+                    return false;
+                }
+                bool activate = false;
+                const auto &list = fp3d_eos::browse_rooms();
+                if( !list.find( selected_room ) ) {
+                    selected_room.clear();
+                }
+                if( list.failed ) {
+                    ImGui::TextWrapped( "%s", text( "Refresh failed. Retrying…", "刷新失败，正在重试…" ) );
+                } else if( list.busy || !list.scanned ) {
+                    ImGui::TextDisabled( "%s", text( "Finding EOS rooms…", "正在查找 EOS 房间…" ) );
+                } else if( list.rooms.empty() ) {
+                    ImGui::TextDisabled( "%s", text( "No rooms yet. Create a room to play.", "暂时没有房间，可以创建房间。" ) );
+                } else {
+                    ImGui::TextDisabled( text( "%u rooms · Auto-refresh", "%u 个房间 · 自动刷新" ),
+                                         static_cast<unsigned>( list.rooms.size() ) );
+                }
+                const bool needs_message = lobby.pending || lobby.error != fp3d_eos::issue::none ||
+                                           !ready || join_flow.recovery_failed;
+                const float height = std::max( ImGui::GetFrameHeight() * 2,
+                                               ImGui::GetContentRegionAvail().y -
+                                               ( needs_message ? ImGui::GetFrameHeightWithSpacing() : 0.f ) );
+                ImGui::PushStyleVar( ImGuiStyleVar_CellPadding, ImVec2( 10.f, 6.f ) );
+                if( ImGui::BeginTable( "##eos-browser", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                                       ImGuiTableFlags_PadOuterX | ImGuiTableFlags_BordersInnerH, ImVec2( -1.f, height ) ) ) {
+                    const float size = ImGui::GetFontSize();
+                    ImGui::TableSetupScrollFreeze( 0, 1 );
+                    ImGui::TableSetupColumn( text( "Room name", "房间名称" ), ImGuiTableColumnFlags_WidthStretch );
+                    ImGui::TableSetupColumn( text( "Players", "房间人数" ), ImGuiTableColumnFlags_WidthFixed, size * 5.f );
+                    ImGui::TableSetupColumn( text( "Access", "类型" ), ImGuiTableColumnFlags_WidthFixed, size * 4.f );
+                    ImGui::TableHeadersRow();
+                    for( const auto &row : list.rooms ) {
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::PushID( row.code.c_str() );
+                        const ImVec2 pos = ImGui::GetCursorScreenPos();
+                        ImGui::BeginDisabled( row.full() || lobby.pending );
+                        const bool was_selected = selected_room == row.code;
+                        if( title_menu_outline::selectable( "##pick", was_selected,
+                                ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick,
+                                ImVec2( 0.f, size ) ) ) {
+                            // An automatic refresh can put a different room under the second click.
+                            activate = was_selected && ImGui::IsMouseDoubleClicked( ImGuiMouseButton_Left );
+                            selected_room = row.code;
+                        }
+                        if( ImGui::IsItemHovered() ) {
+                            ImGui::SetTooltip( "%s", row.title.c_str() );
+                        }
+                        ImGui::SetCursorScreenPos( pos );
+                        ImGui::TextUnformatted( row.title.c_str() );
+                        ImGui::TableNextColumn();
+                        ImGui::Text( "%u/%u", row.players, row.capacity );
+                        ImGui::TableNextColumn();
+                        ImGui::TextColored( row.locked ? color( accent ) : ImGui::GetStyleColorVec4( ImGuiCol_Text ), "%s",
+                                            row.locked ? text( "Private", "私密" ) : text( "Public", "公开" ) );
+                        ImGui::EndDisabled();
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::PopStyleVar();
+                return activate;
+            }
+
+            ImGui::BeginDisabled( !ready );
+            ImGui::PushStyleColor( ImGuiCol_FrameBg, color( selected ) );
+            if( page == eos_page::host ) {
+                ImGui::TextUnformatted( text( "Room name", "房间名称" ) );
+                ImGui::SetNextItemWidth( -1.f );
+                ImGui::InputTextWithHint( "##room-title", fp3d_eos::default_title( saved_name ).c_str(),
+                                          room_name.data(), room_name.size() );
+                if( ImGui::RadioButton( text( "Public", "公开" ), !private_room ) ) {
+                    private_room = false;
+                    password.fill( 0 );
+                }
+                ImGui::SameLine();
+                if( ImGui::RadioButton( text( "Private", "私密" ), private_room ) ) {
+                    private_room = true;
+                }
+                if( private_room ) {
+                    draw_password();
+                    ImGui::TextWrapped( "%s", text( "The room is listed. A password is required to join.",
+                                        "私密房间仍会显示在列表中，加入时需要密码。" ) );
+                }
+            } else if( page == eos_page::code ) {
+                ImGui::SetNextItemWidth( -1.f );
+                ImGui::InputTextWithHint( "##room-code", text( "Enter room code", "输入房间码" ),
+                                          room_code.data(), room_code.size() );
+                draw_password();
+                ImGui::TextDisabled( "%s", text( "Leave blank for public rooms.", "公开房间无需填写密码。" ) );
+            } else {
+                ImGui::TextWrapped( "%s", selected_title.c_str() );
+                draw_password();
+            }
+            ImGui::PopStyleColor();
+            ImGui::EndDisabled();
+            return false;
+        }
+
+        void draw_eos_footer( float width, bool ready, bool activate ) {
+            using fp3d_ui::text;
+            const auto &room = fp3d_multiplayer::view();
+            const bool busy = room.pending;
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const float half = ( width - gap ) / 2;
+            if( page != eos_page::browser ) {
+                const bool host = page == eos_page::host;
+                const bool code = page == eos_page::code;
+                const bool needs_password = host ? private_room : !code;
+                const auto address = code ? fp3d_eos::normalize_code( room_code.data() ) : selected_room;
+                ImGui::BeginDisabled( !ready || ( !host && address.empty() ) ||
+                                      ( needs_password && !fp3d_eos::valid_password( password.data() ) ) );
+                if( ImGui::Button( host ? text( "Create room", "创建房间" ) : text( "Join room", "加入房间" ),
+                                   ImVec2( half, 0 ) ) ) {
+                    if( host ) {
+                        fp3d_multiplayer::host_eos( saved_name, room_name.data(), private_room, password.data() );
+                    } else {
+                        fp3d_multiplayer::enter_eos( address, saved_name, password.data() );
+                    }
+                    password.fill( 0 );
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled( busy );
+                if( ImGui::Button( text( "Back [Esc]", "返回 [Esc]" ), ImVec2( half, 0 ) ) ) {
+                    back();
+                }
+                ImGui::EndDisabled();
+                return;
+            }
+            const bool offline = room.status == fp3d_eos::connection::unavailable;
+            const auto *row = fp3d_eos::browse_rooms().find( selected_room );
+            const ImVec2 button( std::max( 1.f, ( width - 2 * gap ) / 3 ), 0.f );
+            const bool can_join = ready && row && !row->full();
+            ImGui::BeginDisabled( !can_join );
+            if( ( ImGui::Button( text( "Join room", "加入房间" ), button ) || activate ) && can_join ) {
+                selected_title = row->title;
+                if( row->locked ) {
+                    page = eos_page::unlock;
+                    focus_password = true;
+                    fp3d_eos::forget_password();
+                } else {
+                    fp3d_multiplayer::enter_eos( row->code, saved_name, {} );
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled( busy || room.status == fp3d_eos::connection::connecting ||
+                                  ( !offline && fp3d_eos::browse_rooms().busy ) );
+            if( ImGui::Button( offline ? text( "Reconnect", "重试连接" ) : text( "Refresh", "刷新房间" ), button ) ) {
+                if( offline ) {
+                    fp3d_multiplayer::start();
+                } else {
+                    fp3d_eos::browse_rooms( true );
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled( !ready );
+            if( ImGui::Button( text( "Create room", "创建房间" ), button ) ) {
+                fp3d_eos::forget_password();
+                page = eos_page::host;
+            }
+            if( ImGui::Button( text( "Join by code", "按房间码加入" ), ImVec2( half, 0 ) ) ) {
+                fp3d_eos::forget_password();
+                page = eos_page::code;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled( busy );
+            if( ImGui::Button( text( "Cancel [Esc]", "取消 [Esc]" ), ImVec2( half, 0 ) ) ) {
+                cancelled = back();
+            }
+            ImGui::EndDisabled();
+        }
+
+        void draw_enter_button( float width ) {
+            const auto &lobby = fp3d_multiplayer::view();
+            if( join_flow.choosing ) {
+                return;
+            }
+            const auto *label = lobby.host ? fp3d_ui::text( "Start game", "开始游戏" ) :
+                                fp3d_ui::text( "Join game", "加入游戏" );
+            const auto &style = ImGui::GetStyle();
+            const float button_width = std::max( ImGui::GetFontSize() * 8.f,
+                                                 ImGui::CalcTextSize( label ).x + 2.f * style.FramePadding.x );
+            if( ImGui::GetItemRectSize().x + style.ItemSpacing.x + button_width <= width ) {
+                ImGui::SameLine();
+            }
+            ImGui::BeginDisabled( lobby.pending || ( lobby.host ? chosen_save < 0 || save_picker_open :
+                                  !join_flow.can_join() ) );
+            if( ImGui::Button( label, ImVec2( button_width, 0.f ) ) ) {
+                if( lobby.host ) {
+                    const auto &entry = saves[chosen_save];
+                    launch = host_selection{ entry.world, entry.character };
+                } else {
+                    show_characters = false;
+                    join_flow.request();
+                }
+            }
+            ImGui::EndDisabled();
+        }
+
+
         void draw_room_preview() {
             const auto &room = fp3d_multiplayer::view();
             if( !room.host && received_preview != join_flow.save_preview ) {
@@ -748,6 +1045,20 @@ class multiplayer_preview : public cataimgui::window
                                        "原位置不可用，请房主检查该位置。" ) :
                         error == "save" ?
                         fp3d_ui::text( "The host could not save the character.", "房主保存角色失败。" ) :
+                        error == "scenario_unavailable" ?
+                        fp3d_ui::text( "The scenario is unavailable or locked on the host.",
+                                       "房主端未启用或未解锁所选场景。" ) :
+                        error == "profession_unavailable" ?
+                        fp3d_ui::text( "The profession is locked on the host or unavailable for this scenario.",
+                                       "房主端未解锁该职业，或当前场景不允许该职业。" ) :
+                        error == "trait_unavailable" ?
+                        fp3d_ui::text( "A selected trait is unavailable for this character on the host.",
+                                       "房主端不允许此角色选择其中一项特性或变异。" ) :
+                        error == "trait_conflict" ?
+                        fp3d_ui::text( "Conflicting traits or unmet mutation prerequisites.",
+                                       "特性存在冲突，或未满足变异的前置条件。" ) :
+                        error == "trait_limit" ?
+                        fp3d_ui::text( "Trait points exceed the room limit.", "特性点数超过房间上限。" ) :
                         error == "invalid" ?
                         fp3d_ui::text( "Character rejected by host rules.", "角色未通过房主规则校验。" ) :
                         fp3d_ui::text( "Could not load character. Try again.", "角色载入失败，请重试。" );
@@ -868,26 +1179,12 @@ class multiplayer_preview : public cataimgui::window
                         ImGui::TextDisabled( "%s", fp3d_ui::text( "Waiting for the host to enter the game.", "等待房主进入游戏。" ) );
                     }
                 }
-                ImGui::BeginDisabled( !join_flow.can_join() );
-                if( ImGui::Button( fp3d_ui::text( "Join game", "加入游戏" ), ImVec2( -1.f, 0.f ) ) ) {
-                    show_characters = false;
-                    join_flow.request();
-                }
-                ImGui::EndDisabled();
                 if( join_flow.failed ) {
                     ImGui::TextWrapped( "%s", fp3d_ui::text( "Could not load characters. Retry joining.",
                                         "无法加载角色，请重新加入。" ) );
                 } else if( join_flow.waiting ) {
                     ImGui::TextDisabled( "%s", fp3d_ui::text( "Loading characters…", "正在获取角色…" ) );
                 }
-            }
-            if( lobby.host ) {
-                ImGui::BeginDisabled( lobby.pending || chosen_save < 0 || save_picker_open );
-                if( ImGui::Button( fp3d_ui::text( "Start game", "开始游戏" ), ImVec2( -1.f, 0.f ) ) ) {
-                    const auto &entry = saves[chosen_save];
-                    launch = host_selection{ entry.world, entry.character };
-                }
-                ImGui::EndDisabled();
             }
             if( fp3d_multiplayer::selected_method() == fp3d_multiplayer::method::lan ) {
                 ImGui::TextDisabled( "%s", fp3d_ui::text( "LAN Room", "局域网房间" ) );
@@ -897,6 +1194,10 @@ class multiplayer_preview : public cataimgui::window
                 ImGui::Text( "%s: %s", lobby.host ? fp3d_ui::text( "TCP port", "TCP 端口" ) :
                              fp3d_ui::text( "Host address", "房主地址" ), lobby.code.c_str() );
                 return;
+            }
+            if( !fp3d_eos::room_title().empty() ) {
+                ImGui::TextWrapped( "%s  ·  %s", fp3d_eos::room_title().c_str(), fp3d_eos::room_locked() ?
+                                    fp3d_ui::text( "Private", "私密" ) : fp3d_ui::text( "Public", "公开" ) );
             }
             ImGui::Text( "%s: %s", fp3d_ui::text( "Room code", "房间码" ), lobby.code.c_str() );
             if( ImGui::Button( fp3d_ui::text( "Copy code", "复制房间码" ) ) ) {
@@ -975,17 +1276,32 @@ class multiplayer_preview : public cataimgui::window
 
         void draw_player_name( bool description ) {
             using namespace world_panel_style;
-            ImGui::TextColored( color( accent ), "%s", fp3d_ui::text( "Player Name", "玩家名称" ) );
+            const auto *label = fp3d_ui::text( "Player Name", "玩家名称" );
+            const auto *save = fp3d_ui::text( "Save name", "保存名称" );
+            const auto &style = ImGui::GetStyle();
+            const float field = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize( label ).x -
+                                ImGui::CalcTextSize( save ).x - 2.f * ( style.ItemSpacing.x + style.FramePadding.x );
+            const bool compact = !description && field >= 6.f * ImGui::GetFontSize();
+            if( compact ) {
+                ImGui::AlignTextToFramePadding();
+            }
+            ImGui::TextColored( color( accent ), "%s", label );
+            if( compact ) {
+                ImGui::SameLine();
+            }
             ImGui::PushStyleColor( ImGuiCol_FrameBg, color( description ? selected : inset ) );
             ImGui::PushStyleColor( ImGuiCol_Border, color( divider ) );
-            ImGui::SetNextItemWidth( -1.f );
+            ImGui::SetNextItemWidth( compact ? field : -1.f );
             ImGui::InputTextWithHint( "##multiplayer-name",
                                       fp3d_ui::text( "Enter your name", "填写玩家名称" ),
                                       player_name.data(), player_name.size() );
             ImGui::PopStyleColor( 2 );
             const auto name = fp3d_multiplayer::normalize_name( player_name.data() );
+            if( compact ) {
+                ImGui::SameLine();
+            }
             ImGui::BeginDisabled( name.empty() || name == saved_name || fp3d_multiplayer::view().pending );
-            if( ImGui::Button( fp3d_ui::text( "Save name", "保存名称" ) ) &&
+            if( ImGui::Button( save ) &&
                 write_to_file( multiplayer_name_path(), [&]( std::ostream & stream ) {
                     stream << name << '\n';
                 }, fp3d_ui::text( "Failed to save player name.", "无法保存玩家名称。" ) ) ) {
@@ -1092,6 +1408,9 @@ static std::optional<host_selection> show_multiplayer_preview(
 {
     multiplayer_preview panel( saved_multiplayer_name(), previous );
     const on_out_of_scope clear_chat( [] {
+        if( !fp3d_multiplayer::view().host ) {
+            fp3d_eos::forget_password();
+        }
         fp3d_eos::set_activity( fp3d_eos::activity::online );
         fp3d_compositor::set_peer_session( false, false );
         fp3d_multiplayer::chat::clear();
@@ -1298,7 +1617,8 @@ static std::optional<host_selection> show_multiplayer_preview(
                     }
                 }
             }
-        } else if( action == "QUIT" && panel.back() ) {
+        } else if( fp3d_multiplayer::lobby_back_requested( action, input.get_raw_input() ) &&
+                   panel.back() ) {
             break;
         }
     }

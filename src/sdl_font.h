@@ -40,9 +40,10 @@ class Font
         /// @param p Point on the screen where to draw character
         /// @param color Curses color to use when drawing
         /// @param opacity Optional opacity of the character
+        /// @param ink Optional explicit text color for UI outside the curses palette
         virtual void OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &geometry,
                                  const std::string &ch, const point &p,
-                                 unsigned char color, float opacity = 1.0f ) = 0;
+                                 unsigned char color, float opacity = 1.0f, const SDL_Color *ink = nullptr ) = 0;
 
         /// Draw an ascii line using font's palette.
         /// @param line_id Character to draw
@@ -83,20 +84,20 @@ class CachedTTFFont : public Font
         void OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &geometry,
                          const std::string &ch,
                          const point &p,
-                         unsigned char color, float opacity = 1.0f ) override;
+                         unsigned char color, float opacity = 1.0f, const SDL_Color *ink = nullptr ) override;
 
     protected:
         SDL_Texture_Ptr create_glyph( const SDL_Renderer_Ptr &renderer, const std::string &ch,
-                                      int &ch_width, int color );
+                                      int &ch_width, SDL_Color color );
 
         TTF_Font_Ptr font;
         // Maps (character code, color) to SDL_Texture*
 
         struct key_t {
             std::string   codepoints;
-            unsigned char color;
+            Uint32 color;
 
-            std::pair<std::string, unsigned char> as_pair() const {
+            std::pair<std::string, Uint32> as_pair() const {
                 return std::make_pair( codepoints, color );
             }
 
@@ -107,7 +108,7 @@ class CachedTTFFont : public Font
 
         struct key_t_hash {
             size_t operator()( const key_t &k ) const {
-                return cata::auto_hash<std::pair<std::string, unsigned char>>()( k.as_pair() );
+                return cata::auto_hash<std::pair<std::string, Uint32>>()( k.as_pair() );
             }
         };
 
@@ -137,7 +138,7 @@ class BitmapFont : public Font
         void OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &geometry,
                          const std::string &ch,
                          const point &p,
-                         unsigned char color, float opacity = 1.0f ) override;
+                         unsigned char color, float opacity = 1.0f, const SDL_Color *ink = nullptr ) override;
         void OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &geometry,  int t,
                          const point &p,
                          unsigned char color, float opacity = 1.0f );
@@ -165,7 +166,7 @@ class FontFallbackList : public Font
         void OutputChar( const SDL_Renderer_Ptr &renderer, const GeometryRenderer_Ptr &geometry,
                          const std::string &ch,
                          const point &p,
-                         unsigned char color, float opacity = 1.0f ) override;
+                         unsigned char color, float opacity = 1.0f, const SDL_Color *ink = nullptr ) override;
     protected:
         std::vector<std::unique_ptr<Font>> fonts;
         std::map<std::string, std::vector<std::unique_ptr<Font>>::iterator> glyph_font;

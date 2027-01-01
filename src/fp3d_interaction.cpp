@@ -1352,7 +1352,7 @@ bool pulp_nearby( avatar &who, map &here, const tripoint_bub_ms &p )
         if( &who == &get_avatar() ) {
             add_msg( m_info, msg );
         } else {
-            realtime::queue_guest_notice( who, msg );
+            realtime::queue_guest_notice( who, msg, m_info );
         }
         return true;
     }

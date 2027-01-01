@@ -54,6 +54,8 @@ inline constexpr int dialogue_range = 4;
 bool can_speak_to_npc( const Character &actor, const npc &person, const map &here );
 bool npc_available_for_dialogue( const npc &person );
 bool can_interact_with_npc( const Character &actor, const npc &person, const map &here );
+// Check the actual chassis as well as the map's rounded mount positions.
+bool vehicle_blocks_spawn( const map &here, const tripoint_abs_ms &pos );
 // A dropped piece of furniture occupies a whole map tile. A harness follows
 // its rotated mount and the selected animal vacates its old position.
 bool furniture_destination_clear( map &here, const tripoint_bub_ms &site );

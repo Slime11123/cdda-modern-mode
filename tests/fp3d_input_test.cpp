@@ -10,7 +10,9 @@
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "fp3d_performance.h"
+#include "fp3d_room_ui.h"
 #include "game.h"
+#include "imgui/imgui_internal.h"
 #include "input.h"
 #include "input_context.h"
 #include "input_enums.h"
@@ -46,6 +48,93 @@ TEST_CASE( "Chinese shortcuts bypass composition while editors accept IME commit
 }
 #endif
 
+
+TEST_CASE( "multiplayer_room_code_input_and_player_list", "[room_code][eos_lobby]" )
+{
+    using namespace fp3d_multiplayer;
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGuiContext *context = ImGui::CreateContext();
+    ImGui::SetCurrentContext( context );
+    const on_out_of_scope restore_context( [&] {
+        ImGui::DestroyContext( context );
+        ImGui::SetCurrentContext( previous );
+    } );
+    auto &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = { 640, 360 };
+    io.Fonts->AddFontDefault();
+    REQUIRE( io.Fonts->Build() );
+
+    SECTION( "The lobby must not handle typing as a back shortcut" ) {
+        input_context input( "SAVE_BROWSER", keyboard_mode::keychar );
+        input.register_action( "QUIT" );
+        const auto back = [&]( int key ) {
+            const input_event event( key, input_event_t::keyboard_char );
+            return lobby_back_requested( input.input_to_action( event ), event );
+        };
+        char code[32] = {};
+        const auto frame = [&]( bool focus ) {
+            ImGui::NewFrame();
+            ImGui::Begin( "Room" );
+            if( focus ) {
+                ImGui::SetKeyboardFocusHere();
+            }
+            ImGui::InputTextWithHint( "##room-code", "Enter room code", code, sizeof( code ) );
+            ImGui::End();
+            ImGui::Render();
+        };
+        frame( false );
+        REQUIRE( back( 'Q' ) );
+        frame( true );
+        frame( false );
+        REQUIRE( ImGui::IsAnyItemActive() );
+        CHECK_FALSE( back( 'Q' ) );
+        io.AddInputCharactersUTF8( "Qq23 CD45WZ" );
+        frame( false );
+        CHECK( normalize_code( code ) == "QQ23CD45WZ" );
+        CHECK_FALSE( back( 'Q' ) );
+        CHECK_FALSE( back( 'q' ) );
+        CHECK_FALSE( back( ' ' ) );
+        input_event shifted( SDLK_Q, input_event_t::keyboard_code );
+        shifted.modifiers.insert( keymod_t::shift );
+        CHECK_FALSE( lobby_back_requested( "QUIT", shifted ) );
+        CHECK( back( KEY_ESCAPE ) );
+        io.AddKeyEvent( ImGuiKey_Enter, true );
+        frame( false );
+        io.AddKeyEvent( ImGuiKey_Enter, false );
+        frame( false );
+        CHECK( back( 'Q' ) );
+    }
+
+    SECTION( "Only EOS rooms show the current code on both sides" ) {
+        lobby_view room;
+        const auto draw = [&]( method transport, float width ) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize( { width, 160 } );
+            ImGui::Begin( "Players" );
+            ImGui::LogToBuffer();
+            draw_room_code( transport, room );
+            const std::string text = context->LogBuffer.c_str();
+            ImGui::LogFinish();
+            ImGui::End();
+            ImGui::Render();
+            return text;
+        };
+        CHECK( draw( method::eos, 300 ).empty() );
+        room.code = "QQ23CD45WZ";
+        for( bool host : { true, false } ) {
+            room.host = host;
+            for( float width : { 300.f, 130.f } ) {
+                const std::string text = draw( method::eos, width );
+                CHECK( text.find( room.code ) != std::string::npos );
+                CHECK( text.find( fp3d_ui::text( "Room code", "房间代码" ) ) != std::string::npos );
+            }
+        }
+        room.code = "127.0.0.1:27580";
+        CHECK( draw( method::lan, 300 ).empty() );
+        CHECK( draw( method::ip, 300 ).empty() );
+    }
+}
 
 TEST_CASE( "multiplayer_guest_escape_routes_to_overlay_work_or_pause", "[guest_escape][nogame]" )
 {

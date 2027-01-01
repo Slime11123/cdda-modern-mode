@@ -1469,10 +1469,8 @@ bool peer_map::publish( avatar &viewer, const std::string &connection, std::uint
             last_light = level;
             range = std::max( 1, viewer.sight_range( level ) );
         }
-        if( clear.contains( tile.x(), tile.y() ) ) {
-            return rl_dist( center, tile ) <= range;
-        }
-        return here.sees( center, tile, range );
+        return realtime::in_sight_radius( center, viewer.realtime_tile_position(), tile, range ) &&
+               ( clear.contains( tile.x(), tile.y() ) || here.sees( center, tile, -1 ) );
     };
     // Preserve row order for interaction identities and light deltas. Each
     // column advances monotonically through the old and new ordered maps.
@@ -2335,7 +2333,7 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             last_action = seq;
             if( !authority->toggle_work_speed( viewer, offer ) ) {
                 realtime::queue_guest_notice( viewer, fp3d_ui::text(
-                    "Work or speed changed. Check the progress bar.", "工作或速度已变化，请查看进度条。" ) );
+                    "Work or speed changed. Check the progress bar.", "工作或速度已变化，请查看进度条。" ), m_warning );
                 return false;
             }
             return true;
@@ -2465,7 +2463,7 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             if( seq > last_action && obj.has_member( "x" ) && obj.has_member( "y" ) &&
                 obj.has_member( "version" ) && !realtime::guest_notice( viewer ) ) {
                 realtime::queue_guest_notice( viewer, fp3d_ui::text( "Please wait for the previous action.",
-                                              "上一次操作还在处理中，请稍后再试。" ) );
+                                              "上一次操作还在处理中，请稍后再试。" ), m_warning );
             }
             obj.allow_omitted_members();
             return false;
@@ -2588,7 +2586,7 @@ bool peer_map::interact( avatar &viewer, const std::string &payload, int *stairs
             !current_target( key, obj.get_member( "version" ).get_uint64() ) ) {
             if( seq > last_action && !realtime::guest_notice( viewer ) ) {
                 realtime::queue_guest_notice( viewer, fp3d_ui::text( "Target changed. Select it again.",
-                                              "目标已变化，请重新选择。" ) );
+                                              "目标已变化，请重新选择。" ), m_warning );
             }
             obj.allow_omitted_members();
             return false;
@@ -6265,7 +6263,8 @@ bool peer_view::apply_poses( const std::string &payload )
         }
         const auto refusal = obj.get_string( "spell_refusal", "" );
         const auto notice = obj.get_string( "notice", "" );
-        if( notice.size() > 15000 ) {
+        const int notice_type = obj.get_int( "notice_type", m_neutral );
+        if( notice.size() > 15000 || notice_type < 0 || notice_type >= num_game_message_type ) {
             return false;
         }
         std::vector<sounds::heard_effect> effects;
@@ -6711,7 +6710,8 @@ bool peer_view::apply_poses( const std::string &payload )
                                           "施法条件已变。请检查身体状态、材料和工具接线。" ), c_yellow );
         }
         if( !notice.empty() ) {
-            log_event( hud, remove_color_tags( notice ), c_white );
+            log_event( hud, remove_color_tags( notice ),
+                       msgtype_to_color( static_cast<game_message_type>( notice_type ) ) );
         }
         environment = std::move( updated );
         for( auto &p : next ) {
@@ -6874,7 +6874,7 @@ void inventory_snapshot::update_sidebar( const fp3d_hud::data &hud )
 void peer_view::log_event( fp3d_hud::data &data, const std::string &text, nc_color color )
 {
     const auto append = [&]( auto &rows ) {
-        rows.emplace_back( data.day_time, text );
+        rows.push_back( { data.day_time, text, color } );
         if( rows.size() > 1000 ) {
             rows.erase( rows.begin() );
         }

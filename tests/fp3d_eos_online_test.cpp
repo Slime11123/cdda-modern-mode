@@ -2,6 +2,7 @@
 
 #include "fp3d_eos_directory.h"
 #include "fp3d_eos_lobby.h"
+#include "fp3d_eos_rooms.h"
 #include "fp3d_room_link.h"
 
 TEST_CASE( "eos_directory_status_is_separate_from_room_membership", "[eos_lobby]" )
@@ -68,9 +69,51 @@ TEST_CASE( "eos_and_direct_motion_use_the_same_delivery_rules", "[eos_lobby][mp_
     CHECK( room_save_label( std::string( 383, 'a' ) + "中" ) == std::string( 383, 'a' ) );
 }
 
+TEST_CASE( "eos_room_list_tracks_the_selected_room_by_code", "[eos_lobby][mp_rooms]" )
+{
+    using namespace fp3d_eos;
+    CHECK( default_title( "  小明  " ) == "小明的游戏房间" );
+    CHECK_FALSE( valid_password( "" ) );
+    CHECK_FALSE( valid_password( "    " ) );
+    CHECK_FALSE( valid_password( "one\ntwo" ) );
+    CHECK( valid_password( "测试 123" ) );
+    room_browser list;
+    list.rooms = { { "AAAAAAAAAA", "相同名字", 2, 10, false },
+        { "BBBBBBBBBB", "相同名字", 10, 10, true } };
+    REQUIRE( list.find( "AAAAAAAAAA" ) );
+    CHECK_FALSE( list.find( "AAAAAAAAAA" )->full() );
+    CHECK( list.find( "BBBBBBBBBB" )->full() );
+    list.rooms.erase( list.rooms.begin() );
+    CHECK_FALSE( list.find( "AAAAAAAAAA" ) );
+    CHECK( list.find( "BBBBBBBBBB" )->locked );
+}
+
 #if defined(TILES) && defined(_WIN64)
+#include "fp3d_eos_password.h"
+
+TEST_CASE( "eos_private_room_checks_both_peers_and_each_new_join", "[eos_lobby][mp_rooms]" )
+{
+    fp3d_eos::room_key host;
+    fp3d_eos::room_key guest;
+    REQUIRE( host.derive( "room", "房间 密码" ) );
+    REQUIRE( guest.derive( "room", "房间 密码" ) );
+    const auto proof = guest.proof( "room", "owner/A", "player/B" );
+    CHECK( host.accepts( "room", "owner/A", "player/B", proof ) );
+    CHECK_FALSE( host.accepts( "room", "owner/A", "player/B", {} ) );
+    CHECK_FALSE( host.accepts( "room", "owner/A", "other/B", proof ) );
+    CHECK_FALSE( host.accepts( "room", "owner/A", "player/C", proof ) );
+    CHECK_FALSE( host.accepts( "room", "owner/C", "player/B", proof ) );
+    CHECK_FALSE( host.accepts( "different", "owner/A", "player/B", proof ) );
+    REQUIRE( guest.derive( "room", "错误密码" ) );
+    CHECK_FALSE( host.accepts( "room", "owner/A", "player/B",
+                               guest.proof( "room", "owner/A", "player/B" ) ) );
+    host.clear();
+    CHECK_FALSE( host.accepts( "room", "owner/A", "player/B", proof ) );
+}
+
 #include <chrono>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <thread>
 
@@ -132,6 +175,19 @@ TEST_CASE( "eos_live_create_publish_and_close", "[.eos_live]" )
     REQUIRE( wait_for( [&] { return visible( activity::solo ); } ) );
     set_activity( activity::online );
     REQUIRE( wait_for( [&] { return visible( activity::online ); } ) );
+    const auto check_listing = [&]( const std::string &title, bool locked ) {
+        const auto code = view().code;
+        REQUIRE_FALSE( code.empty() );
+        REQUIRE( wait_for( [&] {
+            const auto &list = browse_rooms();
+            const auto *row = list.find( code );
+            return row && row->title == title && row->locked == locked &&
+                   row->players == 1 && row->capacity == fp3d_net::max_members;
+        } ) );
+    };
+    host_room( "CDDA QA", "", true, "  " );
+    CHECK( room_error() == access_error::invalid_settings );
+    CHECK( view().code.empty() );
     create( "CDDA QA" );
     REQUIRE( wait_for( [] { return !view().pending; } ) );
     REQUIRE( view().error == issue::none );
@@ -139,12 +195,14 @@ TEST_CASE( "eos_live_create_publish_and_close", "[.eos_live]" )
     REQUIRE( view().host );
     REQUIRE( view().code.size() == 10 );
     REQUIRE( normalize_code( view().code ) == view().code );
+    REQUIRE( view().session_id == "eos:cddamodernroomv1" + view().code );
     REQUIRE( view().members.size() == 1 );
     const auto self = view().members.front();
     CHECK( self.self );
     CHECK( self.host );
     CHECK( self.name == "CDDA QA" );
     CHECK_FALSE( self.connection_id.empty() );
+    check_listing( "CDDA QA的游戏房间", false );
     choose_save( "QA preview" );
     REQUIRE( wait_for( [] { return !view().pending; } ) );
     CHECK( view().save_label == "QA preview" );
@@ -162,7 +220,98 @@ TEST_CASE( "eos_live_create_publish_and_close", "[.eos_live]" )
     CHECK( view().save_label.empty() );
     set_activity( activity::online );
     REQUIRE( wait_for( [&] { return visible( activity::online ); } ) );
+    host_room( "CDDA QA", "  QA 私密测试  ", true, "qa-test-only" );
+    REQUIRE( wait_for( [] { return !view().pending; } ) );
+    REQUIRE( view().host );
+    CHECK( room_locked() );
+    check_listing( "QA 私密测试", true );
+    leave();
+    REQUIRE( wait_for( [] { return !view().pending; } ) );
+    CHECK( view().code.empty() );
+    CHECK_FALSE( room_locked() );
     set_directory_name( {} );
     REQUIRE( wait_for( [] { return directory().players.empty(); } ) );
+}
+
+// Run with a fresh, shared scratch path in CDDA_EOS_REJOIN_FILE. Two processes
+// using one Device ID must find the room both times but may never replace its owner.
+TEST_CASE( "eos_live_find_same_room_twice", "[.eos_rejoin_live]" )
+{
+    using namespace fp3d_eos;
+    using namespace std::chrono_literals;
+    const char *file = std::getenv( "CDDA_EOS_REJOIN_FILE" );
+    const char *role = std::getenv( "CDDA_ROOM_TEST_ROLE" );
+    REQUIRE( file );
+    REQUIRE( role );
+    const std::string done = std::string( file ) + ".done";
+    const auto wait = []( auto ready ) {
+        const auto until = std::chrono::steady_clock::now() + 45s;
+        do {
+            tick();
+            if( ready() ) {
+                return true;
+            }
+            std::this_thread::sleep_for( 16ms );
+        } while( std::chrono::steady_clock::now() < until );
+        return false;
+    };
+    struct cleanup {
+        ~cleanup() {
+            fp3d_eos::stop();
+        }
+    } guard;
+    start();
+    REQUIRE( wait( [] { return view().status != connection::connecting; } ) );
+    REQUIRE( view().status == connection::authenticated );
+    if( std::string( role ) == "host" ) {
+        create( "Host QA" );
+        REQUIRE( wait( [] { return !view().pending; } ) );
+        REQUIRE( view().host );
+        REQUIRE( view().members.size() == 1 );
+        const auto original = view().members.front().connection_id;
+        std::ofstream( file ) << view().code;
+        REQUIRE( wait( [&] { return std::ifstream( done ).good(); } ) );
+        REQUIRE( view().host );
+        REQUIRE_FALSE( view().members.empty() );
+        CHECK( view().members.front().connection_id == original );
+        leave();
+        REQUIRE( wait( [] { return !view().pending; } ) );
+        CHECK( view().code.empty() );
+        std::ofstream( done + ".closed" ) << "ok";
+        return;
+    }
+    std::string code;
+    REQUIRE( wait( [&] {
+        std::ifstream( file ) >> code;
+        return normalize_code( code ).size() == 10;
+    } ) );
+    std::string first;
+    for( int attempt = 0; attempt < 2; ++attempt ) {
+        join( code, "Guest QA" );
+        REQUIRE( wait( [] { return !view().pending; } ) );
+        CAPTURE( attempt, static_cast<int>( view().error ) );
+        if( std::getenv( "CDDA_EOS_SAME_DEVICE" ) ) {
+            REQUIRE( view().error == issue::identity_in_use );
+            REQUIRE( view().code.empty() );
+            continue;
+        }
+        REQUIRE( view().error == issue::none );
+        REQUIRE( view().code == code );
+        REQUIRE( wait( [] {
+            return view().members.size() == 2 && transport_open( view().members.front().connection_id );
+        } ) );
+        REQUIRE( view().members.back().self );
+        CHECK( view().members.back().connection_id != first );
+        first = view().members.back().connection_id;
+        leave();
+        REQUIRE( wait( [] { return !view().pending; } ) );
+        REQUIRE( view().code.empty() );
+    }
+    std::ofstream( done ) << "ok";
+    REQUIRE( wait( [&] { return std::ifstream( done + ".closed" ).good(); } ) );
+    join( code, "Guest QA" );
+    REQUIRE( wait( [] { return !view().pending; } ) );
+    CHECK( view().error == issue::not_found );
+    CHECK( view().code.empty() );
 }
 #endif
