@@ -1908,23 +1908,37 @@ static void register_emitter( map &writer, const tripoint_bub_ms &p,
                               std::vector<tripoint_bub_ms> map::*index )
 {
     ( writer.*index ).push_back( p );
-    if( realtime::active_regions().empty() && !realtime::is_guest_region( writer ) ) {
-        return;
-    }
-    map &primary = reality_bubble();
-    if( &writer != &primary && !realtime::is_guest_region( writer ) ) {
-        return;
-    }
-    const auto absolute = writer.get_abs( p );
-    const auto mirror = [&]( map &area ) {
-        if( &area != &writer && area.inbounds( absolute ) ) {
-            ( area.*index ).push_back( area.get_bub( absolute ) );
-        }
+    realtime::for_each_shared_view( writer, writer.get_abs( p ),
+    [index]( map &area, const tripoint_bub_ms &local ) {
+        ( area.*index ).push_back( local );
+    } );
+}
+
+// The submap has already changed. Only invalidate the other window's derived
+// state. Replaying the setter there would also replay drops and other effects.
+static void invalidate_shared_surface( map &other, const tripoint_bub_ms &at,
+                                       const map_data_common_t &before, const map_data_common_t &after )
+{
+    const auto changed = [&]( ter_furn_flag flag ) {
+        return before.has_flag( flag ) != after.has_flag( flag );
     };
-    mirror( primary );
-    for( const auto &area : realtime::active_regions() ) {
-        mirror( *area );
+    if( before.transparent != after.transparent || changed( ter_furn_flag::TFLAG_TRANSLUCENT ) ) {
+        other.set_transparency_cache_dirty( at );
+        other.set_seen_cache_dirty( at.z() );
     }
+    if( changed( ter_furn_flag::TFLAG_INDOORS ) ) {
+        other.set_outside_cache_dirty( at.z() );
+    }
+    if( changed( ter_furn_flag::TFLAG_NO_FLOOR ) ) {
+        other.set_floor_cache_dirty( at.z() );
+        other.set_seen_cache_dirty( at.z() );
+    }
+    if( changed( ter_furn_flag::TFLAG_SUN_ROOF_ABOVE ) ) {
+        other.set_floor_cache_dirty( at.z() + 1 );
+    }
+    other.memory_cache_dec_set_dirty( at, true );
+    other.set_pathfinding_cache_dirty( at );
+    other.invalidate_visibility_cache();
 }
 
 bool map::furn_set( const tripoint_bub_ms &p, const furn_id &new_furniture, const bool furn_reset,
@@ -1985,7 +1999,7 @@ bool map::furn_set( const tripoint_bub_ms &p, const furn_id &new_furniture, cons
     // If player has grabbed this furniture and it's no longer grabbable, release the grab.
     if( player_character.get_grab_type() == object_type::FURNITURE &&
         !furn_reset &&
-        player_character.pos_bub() + player_character.grab_point == p && !new_f.is_movable() ) {
+        player_character.pos_abs() + player_character.grab_point == get_abs( p ) && !new_f.is_movable() ) {
         add_msg( _( "The %s you were grabbing is destroyed!" ), old_f.name() );
         player_character.grab( object_type::NONE );
     }
@@ -2041,7 +2055,12 @@ bool map::furn_set( const tripoint_bub_ms &p, const furn_id &new_furniture, cons
     invalidate_max_populated_zlev( p.z() );
 
     memory_cache_dec_set_dirty( p, true );
-    if( player_character.sees( *this, p ) ) {
+    realtime::for_each_shared_view( *this, get_abs( p ),
+    [&]( map &other, const tripoint_bub_ms &at ) {
+        invalidate_shared_surface( other, at, old_f, new_f );
+        other.invalidate_max_populated_zlev( at.z() );
+    } );
+    if( inbounds( player_character.pos_abs() ) && player_character.sees( *this, p ) ) {
         player_character.memorize_clear_decoration( get_abs( p ), "f_" );
     }
 
@@ -2489,8 +2508,14 @@ bool map::ter_set( const tripoint_bub_ms &p, const ter_id &new_terrain, bool avo
 
     memory_cache_dec_set_dirty( p, true );
     memory_cache_ter_set_dirty( p, true );
+    realtime::for_each_shared_view( *this, get_abs( p ),
+    [&]( map &other, const tripoint_bub_ms &at ) {
+        invalidate_shared_surface( other, at, old_t, new_t );
+        other.memory_cache_ter_set_dirty( at, true );
+        other.invalidate_max_populated_zlev( at.z() );
+    } );
     avatar &player_character = get_avatar();
-    if( player_character.sees( *this, p ) ) {
+    if( inbounds( player_character.pos_abs() ) && player_character.sees( *this, p ) ) {
         player_character.memorize_clear_decoration( get_abs( p ), "t_" );
     }
 
@@ -4612,7 +4637,24 @@ void map::bash_vehicle( const tripoint_bub_ms &p, bash_params &params )
 {
     // Smash vehicle if present
     if( const optional_vpart_position vp = veh_at( p ) ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        const bool appliance = vp->vehicle().is_appliance() &&
+                               !vp->vehicle().part( vp->part_index() ).is_broken();
+        const auto prior = appliance ? vp->vehicle().get_safe_reference() : safe_reference<vehicle>{};
+        const auto device = appliance ? vp->vehicle().part( vp->part_index() ).info().id : vpart_id::NULL_ID();
+#endif
         vp->vehicle().damage( *this, vp->part_index(), params.strength, damage_bash );
+#if defined(TILES) && defined(ENABLE_FP3D)
+        // damage() may remove the entire installation; re-query the map.
+        if( appliance ) {
+            const auto after = veh_at( p );
+            if( !after || &after->vehicle() != prior.get() ||
+                after->vehicle().part( after->part_index() ).info().id != device ||
+                after->vehicle().part( after->part_index() ).is_broken() ) {
+                fp3d_debris::broken( *this, p, "vp_" + device.str() );
+            }
+        }
+#endif
         if( !params.silent ) {
             sounds::sound( p, 18, sounds::sound_t::combat, _( "crash!" ), false,
                            "smash_success", "hit_vehicle" );
@@ -6219,7 +6261,7 @@ void map::process_items_in_vehicle( vehicle &cur_veh, submap &current_submap, in
 bool map::sees_some_items( const tripoint_bub_ms &p, const Creature &who ) const
 {
     // Can only see items if there are any items.
-    return has_items( p ) && could_see_items( p, who.pos_bub() );
+    return has_items( p ) && could_see_items( p, who.pos_bub( *this ) );
 }
 
 bool map::sees_some_items( const tripoint_bub_ms &p, const tripoint_bub_ms &from ) const
@@ -6229,7 +6271,7 @@ bool map::sees_some_items( const tripoint_bub_ms &p, const tripoint_bub_ms &from
 
 bool map::could_see_items( const tripoint_bub_ms &p, const Creature &who ) const
 {
-    return could_see_items( p, who.pos_bub() );
+    return could_see_items( p, who.pos_bub( *this ) );
 }
 
 bool map::could_see_items( const tripoint_bub_ms &p, const tripoint_bub_ms &from ) const

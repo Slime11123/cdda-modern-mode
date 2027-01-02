@@ -6,6 +6,7 @@
 #include "activity_actor_definitions.h"
 #include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
+#include "realtime_reading.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_workout.h"
 #include "activity_handlers.h"
@@ -222,7 +223,7 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
 
     std::string extra_info;
     if( type == ACT_READ ) {
-        if( const item *book = targets.front().get_item() ) {
+        if( const item *book = targets.empty() ? nullptr : targets.front().get_item() ) {
             if( const auto &reading = book->type->book ) {
                 const skill_id &skill = reading->skill;
                 if( skill && u.get_knowledge_level( skill ) < reading->level &&
@@ -234,6 +235,10 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
                                                 skill_level.knowledgeLevel(),
                                                 skill_level.knowledgeLevel() + 1,
                                                 skill_level.knowledgeExperience() );
+                    if( name == realtime::study_to_limit && read_activity_actor::is_realtime( *this ) ) {
+                        extra_info += string_format( fp3d_ui::text( " · Goal Lv. %d", " · 读至 %d 级" ),
+                                                     reading->level );
+                    }
                 }
             }
         }
@@ -275,7 +280,9 @@ std::optional<std::string> player_activity::get_progress_message( const avatar &
         }
     }
 
-    if( actor ) {
+    // The reading actor uses the local avatar. Preserve the actual reader's
+    // progress calculated above when building a guest's realtime HUD.
+    if( actor && !read_activity_actor::is_realtime( *this ) ) {
         extra_info = actor->get_progress_message( *this );
     }
 

@@ -47,6 +47,7 @@
 #include "fp3d_local_lights.h"
 #include "creature_tracker.h"
 #include "realtime_vehicle.h"
+#include "realtime_sight.h"
 #include "fp3d_materials.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_peer_view.h"
@@ -1139,6 +1140,10 @@ TEST_CASE( "fp3d_medevac_open_cabin_door_interact", "[fp3d][vehicle][door_pick3d
         REQUIRE( peer.poll_tile_press( hit->position, true, false, start ) == gesture::none );
         REQUIRE( peer.poll_tile_press( hit->position, false, true,
                                        start + std::chrono::milliseconds( 40 ) ) == gesture::tap );
+        // Admission recalculates the guest's sight before publishing the
+        // visible cells. A bare normalized avatar still has zero sight_max.
+        guest.recalc_sight_limits();
+        REQUIRE( realtime::sees_tile( guest, here, tile ) );
         REQUIRE( source.interact( guest, R"({"version":1,"token":0,"x":)" +
                                   std::to_string( hit->position.x() ) + R"(,"y":)" +
                                   std::to_string( hit->position.y() ) + R"(,"hatch":4,"sequence":1})" ) );

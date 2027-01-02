@@ -212,7 +212,8 @@ void remember_slot( int index, const item_location &location )
         return;
     }
     identity.type = location->typeId();
-    identity.variant = location->has_itype_variant() ? location->itype_variant().id : std::string();
+    // Display preferences must never change which physical item occupies a slot.
+    identity.variant = location->has_itype_variant( false ) ? location->itype_variant().id : std::string();
     identity.invlet = location->invlet;
     identity.valid = true;
 }
@@ -223,7 +224,7 @@ void refresh_slots( avatar &you )
         auto &slot = slots[index];
         const auto &identity = slot_identities[index];
         if( slot && you.has_item( *slot ) && slot->typeId() == identity.type &&
-            ( slot->has_itype_variant() ? slot->itype_variant().id : std::string() ) == identity.variant &&
+            ( slot->has_itype_variant( false ) ? slot->itype_variant().id : std::string() ) == identity.variant &&
             ( identity.invlet == 0 || slot->invlet == identity.invlet ) ) {
             continue;
         }
@@ -235,7 +236,7 @@ void refresh_slots( avatar &you )
         int matches = 0;
         for( const item_location &candidate : you.all_items_loc() ) {
             if( !candidate || candidate->typeId() != identity.type ||
-                ( candidate->has_itype_variant() ? candidate->itype_variant().id : std::string() ) != identity.variant ) {
+                ( candidate->has_itype_variant( false ) ? candidate->itype_variant().id : std::string() ) != identity.variant ) {
                 continue;
             }
             if( identity.invlet == 0 || candidate->invlet == identity.invlet ) {
@@ -486,7 +487,9 @@ std::vector<placement_tile> placement_tiles( const avatar &who, map &here, bool 
         const bool fixture = inventory_sources &&
                              ( storage_furniture( here, tile ) ||
                                ( !here.has_furn( tile ) && realtime::fixed_pickup_storage( here, tile ) ) );
-        if( ( fixture || ( !cargo_available && tile != origin ) ) && !who.in_vehicle &&
+        // The aggregate Ground tab also accepts drops at the viewer's feet.
+        if( ( fixture || ( inventory_sources && tile == origin ) ||
+              ( !cargo_available && tile != origin ) ) && !who.in_vehicle &&
             here.can_put_items_ter_furn( tile ) && here.has_floor( tile ) &&
             !here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, tile ) ) {
             result.push_back( { here.get_abs( tile ), remove_color_tags( here.name( tile ) ),
@@ -1117,6 +1120,12 @@ void load_slots( avatar &you, const JsonObject &data )
                 } );
             }
         }
+        // Older saves omitted variants when the host hid brand names.
+        const auto &restored = slots[index];
+        if( identity.valid && identity.variant.empty() && restored &&
+            restored->typeId() == identity.type && restored->has_itype_variant( false ) ) {
+            identity.variant = restored->itype_variant().id;
+        }
         ++index;
     }
     // Inventory and worn containers have already been loaded by Character::load.
@@ -1131,14 +1140,15 @@ std::vector<std::string> slot_names( avatar &you )
     }
     return names;
 }
-std::vector<slot_icon> slot_icons( avatar &you )
+std::vector<slot_icon> slot_icons( avatar &you, bool respect_display_options )
 {
     refresh_slots( you );
     std::vector<slot_icon> icons;
     icons.reserve( slots.size() );
     for( auto &slot : slots ) {
         if( slot ) {
-            icons.push_back( { slot->typeId().str(), slot->has_itype_variant() ? slot->itype_variant().id : std::string() } );
+            icons.push_back( { slot->typeId().str(), slot->has_itype_variant( respect_display_options ) ?
+                               slot->itype_variant().id : std::string() } );
         } else {
             icons.emplace_back();
         }
@@ -1858,6 +1868,35 @@ bool execute( const operation &action, avatar &you, map &here, std::string *erro
                     }
                 }
             }
+            return true;
+        }
+        case operation_kind::stow: {
+            if( action.items.size() != 1 || loc != you.get_wielded_item() ||
+                !loc->is_owned_by( you, true ) ) {
+                return fail( _( "The item is no longer available." ) );
+            }
+            const auto allowed = you.can_unwield( *loc );
+            if( !allowed.success() ) {
+                return fail( allowed.str() );
+            }
+            const char *no_room = fp3d_ui::text( "No suitable pocket in your inventory.",
+                                                "背包无合适位置" );
+            if( loc->made_of( phase_id::LIQUID ) || realtime::would_spill_on_stow( *loc ) ) {
+                return fail( no_room );
+            }
+            // Exclude the entire held container. Commit the full stack to a
+            // compatible pocket before clearing the hand, with no ground fallback.
+            refresh_slots( you );
+            const auto stored = you.try_add( *loc, loc.get_item(), loc.get_item(), false );
+            if( !stored ) {
+                return fail( no_room );
+            }
+            for( size_t i = 0; i < slots.size(); ++i ) {
+                if( slots[i] == loc ) {
+                    remember_slot( static_cast<int>( i ), stored );
+                }
+            }
+            you.remove_weapon();
             return true;
         }
         case operation_kind::wield: {

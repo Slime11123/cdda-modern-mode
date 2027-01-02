@@ -193,8 +193,7 @@ class multiplayer_preview : public cataimgui::window
                     continue;
                 }
                 if( world->world_saves.empty() ) {
-                    saves.push_back( { name, name + fp3d_ui::text( " / New character", " / 新建角色" ),
-                                       std::nullopt } );
+                    add_empty_world( name );
                 }
                 for( const save_t &save : world->world_saves ) {
                     if( MAP_SHARING::isSharing() && save.decoded_name() != MAP_SHARING::getUsername() ) {
@@ -285,6 +284,28 @@ class multiplayer_preview : public cataimgui::window
         bool guest_pause_requested = false;
         bool guest_modal = false;
         std::optional<host_selection> launch;
+        bool create_world = false;
+
+        void open_world_creator() {
+            // This dialog runs its own input loop. Hide the lobby until it returns.
+            const on_out_of_scope restore( [&] {
+                create_world = false;
+                ui_manager::invalidate_all_ui_adaptors();
+            } );
+            const auto &room = fp3d_multiplayer::view();
+            if( !room.host || room.pending || room.code.empty() ) {
+                return;
+            }
+            const auto code = room.code;
+            if( WORLD *world = world_generator->make_new_world( true, {}, true ) ) {
+                add_empty_world( world->world_name );
+                // The room can disappear during a nested dialog.
+                const auto &current = fp3d_multiplayer::view();
+                if( current.host && current.code == code ) {
+                    select_save( saves.size() - 1 );
+                }
+            }
+        }
 
         cataimgui::bounds get_bounds() override {
             const ImGuiViewport *viewport = ImGui::GetMainViewport();
@@ -293,7 +314,7 @@ class multiplayer_preview : public cataimgui::window
         }
 
         void draw() override {
-            if( create_guest || !resume_guest.empty() ) {
+            if( create_world || create_guest || !resume_guest.empty() ) {
                 return;
             }
             if( !join_flow.admitted.id.empty() ) {
@@ -694,6 +715,11 @@ class multiplayer_preview : public cataimgui::window
             return "";
         }
 
+        void add_empty_world( const std::string &name ) {
+            saves.push_back( { name, name + fp3d_ui::text( " / New character", " / 新建角色" ),
+                               std::nullopt } );
+        }
+
         void select_save( std::size_t index ) {
             chosen_save = static_cast<int>( index );
             save_picker_open = false;
@@ -907,7 +933,8 @@ class multiplayer_preview : public cataimgui::window
                 return;
             }
             const bool offline = room.status == fp3d_eos::connection::unavailable;
-            const auto *row = fp3d_eos::browse_rooms().find( selected_room );
+            const auto &browser = fp3d_eos::browse_rooms();
+            const auto *row = browser.find( selected_room );
             const ImVec2 button( std::max( 1.f, ( width - 2 * gap ) / 3 ), 0.f );
             const bool can_join = ready && row && !row->full();
             ImGui::BeginDisabled( !can_join );
@@ -923,9 +950,15 @@ class multiplayer_preview : public cataimgui::window
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
+            const int cooldown = offline ? 0 : browser.refresh_seconds();
+            std::string label = offline ? text( "Reconnect", "重试连接" ) : text( "Refresh", "刷新房间" );
+            if( cooldown > 0 ) {
+                label += " (" + std::to_string( cooldown ) + "s)";
+            }
+            label += "###eos_refresh";
             ImGui::BeginDisabled( busy || room.status == fp3d_eos::connection::connecting ||
-                                  ( !offline && fp3d_eos::browse_rooms().busy ) );
-            if( ImGui::Button( offline ? text( "Reconnect", "重试连接" ) : text( "Refresh", "刷新房间" ), button ) ) {
+                                  ( !offline && ( browser.busy || cooldown > 0 ) ) );
+            if( ImGui::Button( label.c_str(), button ) ) {
                 if( offline ) {
                     fp3d_multiplayer::start();
                 } else {
@@ -965,8 +998,8 @@ class multiplayer_preview : public cataimgui::window
             if( ImGui::GetItemRectSize().x + style.ItemSpacing.x + button_width <= width ) {
                 ImGui::SameLine();
             }
-            ImGui::BeginDisabled( lobby.pending || ( lobby.host ? chosen_save < 0 || save_picker_open :
-                                  !join_flow.can_join() ) );
+            const bool host_ready = chosen_save >= 0 && !save_picker_open && !create_world;
+            ImGui::BeginDisabled( lobby.pending || !( lobby.host ? host_ready : join_flow.can_join() ) );
             if( ImGui::Button( label, ImVec2( button_width, 0.f ) ) ) {
                 if( lobby.host ) {
                     const auto &entry = saves[chosen_save];
@@ -1141,16 +1174,23 @@ class multiplayer_preview : public cataimgui::window
                                     fp3d_ui::text( "Select a Modern Real-Time save", "选择现代实时存档" );
                 const auto toggle = std::string( save_picker_open ? "▲ " : "▼ " ) +
                                     label + "###realtime-room-save";
-                ImGui::BeginDisabled( lobby.pending || saves.empty() );
+                ImGui::BeginDisabled( lobby.pending );
                 if( ImGui::Button( toggle.c_str(), ImVec2( -1.f, 0.f ) ) ) {
                     save_picker_open = !save_picker_open;
                 }
-                if( save_picker_open && !saves.empty() ) {
+                if( save_picker_open ) {
                     const float row_height = ImGui::GetTextLineHeightWithSpacing();
                     const float height = row_height * static_cast<float>(
-                                             std::min<size_t>( saves.size(), 6 ) ) +
+                                             std::min<size_t>( saves.size() + 1, 6 ) ) +
                                          2.f * ImGui::GetStyle().WindowPadding.y;
                     if( ImGui::BeginChild( "##realtime-room-save-list", ImVec2( 0.f, height ), true ) ) {
+                        if( ImGui::IsWindowAppearing() ) {
+                            ImGui::SetScrollY( 0.f );
+                        }
+                        if( ImGui::Selectable( fp3d_ui::text( "Create new world", "创建新世界" ) ) ) {
+                            save_picker_open = false;
+                            create_world = true;
+                        }
                         for( std::size_t index = 0; index < saves.size(); ++index ) {
                             ImGui::PushID( static_cast<int>( index ) );
                             if( ImGui::Selectable( saves[index].label.c_str(),
@@ -1163,8 +1203,9 @@ class multiplayer_preview : public cataimgui::window
                     ImGui::EndChild();
                 }
                 ImGui::EndDisabled();
-                if( saves.empty() ) {
-                    ImGui::TextDisabled( "%s", fp3d_ui::text( "No Modern Real-Time saves.", "没有现代实时存档。" ) );
+                if( saves.empty() && !save_picker_open ) {
+                    ImGui::TextDisabled( "%s", fp3d_ui::text( "Create a world from the menu above.",
+                                         "暂无现代实时存档，可从上方菜单创建新世界。" ) );
                 }
             } else {
                 if( !lobby.members.empty() &&
@@ -1460,6 +1501,10 @@ static std::optional<host_selection> show_multiplayer_preview(
             restore_on_out_of_scope restore_trickle( trickle );
             trickle = true;
             ui_manager::redraw();
+        }
+        if( panel.create_world ) {
+            panel.open_world_creator();
+            continue;
         }
         if( panel.create_guest || !panel.resume_guest.empty() ) {
             const on_out_of_scope show_panel( [&] {

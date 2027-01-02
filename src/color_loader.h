@@ -3,6 +3,7 @@
 #define CATA_SRC_COLOR_LOADER_H
 
 #include <array>
+#include <filesystem>
 #include <map>
 #include <string>
 
@@ -11,6 +12,24 @@
 #include "json.h"
 #include "json_loader.h"
 #include "path_info.h"
+
+// User palettes are optional. Keep existing overrides and use the bundled
+// file directly if a first-run copy cannot be made in the profile.
+inline cata_path user_color_file_or_default( const cata_path &custom, const cata_path &bundled )
+{
+    const auto path = custom.get_unrelative_path();
+    std::error_code error;
+    if( !std::filesystem::exists( path, error ) && !error &&
+        assure_dir_exist( path.parent_path() ) ) {
+        copy_file( bundled, custom );
+    }
+    if( std::filesystem::is_regular_file( path, error ) ) {
+        return custom;
+    }
+    DebugLog( D_WARNING, DC_ALL ) << "Cannot initialize " << path.u8string()
+                                 << ", using " << bundled.generic_u8string();
+    return bundled;
+}
 
 template<typename ColorType>
 class color_loader
@@ -59,12 +78,8 @@ class color_loader
         /// @throws std::exception upon any kind of error.
         void load( std::array<ColorType, COLOR_NAMES_COUNT> &windowsPalette ) {
             const cata_path default_path = PATH_INFO::colors();
-            const cata_path custom_path = PATH_INFO::base_colors();
-
-            if( !file_exist( custom_path ) ) {
-                assure_dir_exist( PATH_INFO::config_dir() );
-                copy_file( default_path, custom_path );
-            }
+            const cata_path custom_path = user_color_file_or_default( PATH_INFO::base_colors(),
+                                          default_path );
 
             try {
                 load_colorfile( custom_path );

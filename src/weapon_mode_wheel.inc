@@ -278,7 +278,10 @@ struct weapon_wheel_state {
         };
         const auto *overlay = peer ? source->visible_spell_overlay() :
                               ( fp3d_spell_mode::overlay ? &*fp3d_spell_mode::overlay : nullptr );
-        const std::string hint = magic == &turn_cast ? "" :
+        const auto *mutation = realtime && !preview && fp3d_abilities::aimed_mutation ?
+                               &*fp3d_abilities::aimed_mutation : nullptr;
+        const std::string hint = mutation ? fp3d_abilities::targeting_hint() :
+                                 magic == &turn_cast ? "" :
                                  magic && magic->layer_aim ? std::string( text( "  PgUp/PgDn Z ", "  PgUp/PgDn 层差 " ) ) +
                                  ( magic->layer > 0 ? "+" : "" ) + std::to_string( magic->layer ) + text( "  [X] Cancel", "  [X] 取消" ) :
                                  magic && overlay && !overlay->valid ? text( " · Invalid target", " · 目标无效" ) :
@@ -292,12 +295,14 @@ struct weapon_wheel_state {
         const bool held_down = defense && !weapon_mode::wheel_open &&
                                ( remote ? ( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_LMASK ) != 0 :
                                  g && weapon_mode::guarding( get_avatar() ) );
-        const std::string prefix = magic ? magic->name + " Lv." + std::to_string( magic->level ) + " · " :
+        const std::string prefix = mutation ? mutation->name + text( " · Range ", " · 射程 " ) +
+                                   std::to_string( mutation->range ) + " · " :
+                                   magic ? magic->name + " Lv." + std::to_string( magic->level ) + " · " :
                                    defense ? ( held_down ? text( "Guarding · ", "防御中 · " ) :
                                    text( "Hold LMB · ", "按住左键 · " ) ) : text( "Attack · ", "攻击模式 · " );
         const auto progress = peer ? source->attack_progress : fp3d_attack_bar::progress;
         const bool casting = magic && fp3d_spell_mode::buttons.casting && progress;
-        std::string active_mode = choices[current].label;
+        std::string active_mode = mutation ? "" : choices[current].label;
         if( magic ) {
             active_mode = magic->price + text( " · Fail ", " · 失败 " ) +
                           std::to_string( magic->failure ) + "%";
@@ -317,7 +322,7 @@ struct weapon_wheel_state {
             }
         }
         const std::string summary = prefix + active_mode + hint +
-                                    ( !magic && choices.size() == 1 ? "  " + passive : "" );
+                                    ( !mutation && !magic && choices.size() == 1 ? "  " + passive : "" );
         constexpr int gap = 6;
         // A manually placed badge has the full canvas available, even when the
         // shortcut bar moves against the left edge.

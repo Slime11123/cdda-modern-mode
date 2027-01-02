@@ -21,6 +21,7 @@
 #include "realtime_cooperation.h"
 #include "realtime_guest_work.h"
 #include "realtime_fling.h"
+#include "realtime_monster_motion.h"
 #include "realtime_session.h"
 #include "reach_feedback.h"
 #include "realtime_survey.h"
@@ -215,6 +216,7 @@ class native_player_simulation : public simulation
                 std::string special;
                 mtype_id source_type;
                 int cost;
+                std::optional<monster_bash> obstacle;
             };
             std::optional<swing> pending_melee;
             bool awaiting_rider = false;
@@ -242,8 +244,8 @@ class native_player_simulation : public simulation
             npc_attitude walking_attitude{};
         };
 
-        bool prepare_furniture_step( world_position from, double &dx, double &dy );
-        void update_player( std::chrono::milliseconds elapsed, vehicle *driven );
+        void update_player( std::chrono::milliseconds elapsed, vehicle *driven,
+                            std::chrono::milliseconds work_elapsed );
         bool can_pull( const avatar &who, map &area, const Creature &target, int range ) const;
         void update_glide( avatar &who, map &area, entity_id id, std::chrono::milliseconds elapsed );
         bool descend_guest( avatar &who, entity_id id, world_position next, bool falling );

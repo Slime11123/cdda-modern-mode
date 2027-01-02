@@ -357,7 +357,12 @@ class guide_window : public cataimgui::window
                     } else {
                         binding( native, "map" );
                     }
-                    binding( native, "look" );
+                    const bool turn_keys = !use_native && active.context.is_registered_action( "look" );
+                    binding( turn_keys ? active : native, "look" );
+                    binding( turn_keys ? active : native, "listitems" );
+                    if( turn_keys ) {
+                        binding( active, "insert" );
+                    }
                     binding( native, action_ident( ACTION_HELP ) );
                 }
                 ImGui::Spacing();

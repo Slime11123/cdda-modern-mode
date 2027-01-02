@@ -1180,6 +1180,8 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         CHECK( page.find( "Missions" ) == std::string::npos );
     }
     SECTION( "guest can box select vertically from the nearby left gutter" ) {
+        snapshot->feet = tripoint_abs_ms( 152, 161, 0 );
+        snapshot->placements.push_back( { *snapshot->feet, "Ground", 0, false } );
         auto &group = snapshot->view.groups.emplace_back();
         group.name = "Ground";
         group.nearby = true;
@@ -1223,7 +1225,20 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         mouse( 120, 51, true );
         REQUIRE( ImGui::GetDragDropPayload() );
         CHECK( ImGui::GetDragDropPayload()->IsDataType( "FP3D_ITEM" ) );
-        mouse( 120, 51, false );
+        ImGuiWindow *sources = nullptr;
+        for( auto *window : GImGui->Windows ) {
+            if( window->Active && std::string_view( window->Name ).find( "/##拾取来源" ) != std::string_view::npos ) {
+                sources = window;
+            }
+        }
+        REQUIRE( sources );
+        const float x = sources->DC.CursorStartPos.x + 16 - list->DC.CursorStartPos.x;
+        const float y = sources->DC.CursorStartPos.y + 16 - list->DC.CursorStartPos.y;
+        mouse( x, y, true );
+        mouse( x, y, false );
+        CHECK( snapshot->pending.find( "\"place\"" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "152" ) != std::string::npos );
+        CHECK( snapshot->pending.find( "161" ) != std::string::npos );
     }
     SECTION( "guest drop picker keeps checks across category and container views" ) {
         snapshot->use_menu.active = true;

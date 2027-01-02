@@ -12,8 +12,10 @@
 #include <thread>
 
 #include "avatar.h"
+#include "cached_options.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
+#include "chargen_background.h"
 #include "cata_tiles.h"
 #include "cata_imgui.h"
 #include "color.h"
@@ -27,6 +29,7 @@
 #include "fp3d_guest.h"
 #include "options_helpers.h"
 #include "mutation.h"
+#include "skill.h"
 #include "fp3d_respawn.h"
 #include "fp3d_spawn.h"
 #include "fp3d_window_status.h"
@@ -47,6 +50,7 @@
 #include "fp3d_fast.h"
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_peer_vehicles.h"
 #include "fp3d_quick_menu.h"
 #include "fp3d_save_preview.h"
 #include "fp3d_spell_mode.h"
@@ -68,6 +72,7 @@
 #include "player_helpers.h"
 #include "realtime_player_simulation.h"
 #include "realtime_regions.h"
+#include "realtime_sight.h"
 #include "realtime_scheduler.h"
 #include "realtime_session.h"
 #include "realtime_vehicle.h"
@@ -239,6 +244,27 @@ TEST_CASE( "room_commands_resolve_unique_connections_and_reject_guest_input",
     CHECK( chat::lines( 100 ).empty() );
 }
 
+TEST_CASE( "guest_outfit_preserves_a_disguise_but_never_sends_hidden_gear", "[mp_outfit]" )
+{
+    using namespace fp3d_multiplayer;
+    avatar guest;
+    clear_character( guest );
+    item coat( itype_id( "jacket_jean" ) );
+    coat.set_var( "sprite_override", "jacket_leather" );
+    coat.set_var( "sprite_override_variant", "jacket_leather_red" );
+    REQUIRE( guest.wear_item( coat, false ) );
+    item helmet( itype_id( "helmet_army" ) );
+    helmet.set_flag( flag_id( "HIDDEN" ) );
+    REQUIRE( guest.wear_item( helmet, false ) );
+    const auto look = player_outfit::capture( guest );
+    CHECK( std::any_of( look.overlays.begin(), look.overlays.end(), []( const auto &layer ) {
+        return layer.first == "worn_jacket_leather" && layer.second == "jacket_leather_red";
+    } ) );
+    CHECK_FALSE( std::any_of( look.overlays.begin(), look.overlays.end(), []( const auto &layer ) {
+        return layer.first == "worn_helmet_army" || layer.first == "worn_jacket_jean";
+    } ) );
+}
+
 TEST_CASE( "guest_scene_uses_viewers_wielded_tool_without_granting_reach", "[mp_commands][view_hands]" )
 {
     using namespace fp3d_multiplayer;
@@ -262,7 +288,12 @@ TEST_CASE( "guest_scene_uses_viewers_wielded_tool_without_granting_reach", "[mp_
     }
     auto cached = capture_peer_scene( guest, { self }, false );
     guest.hud.held_item_icon = { "wrench", "old" };
-    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    bool changed = false;
+    REQUIRE( update_peer_offsets( cached, guest, { self }, &changed ) );
+    CHECK( changed );
+    self.x += .125;
+    REQUIRE( update_peer_offsets( cached, guest, { self }, &changed ) );
+    CHECK_FALSE( changed );
     REQUIRE( cached.held_item );
     CHECK( cached.held_item->id == "wrench" );
     guest.hud.held_item_icon = { "fire_ax", "" };
@@ -273,6 +304,15 @@ TEST_CASE( "guest_scene_uses_viewers_wielded_tool_without_granting_reach", "[mp_
     REQUIRE( update_peer_offsets( cached, guest, { self } ) );
     CHECK_FALSE( cached.hud.held_two_handed.value_or( true ) );
     CHECK_FALSE( other.hud.held_two_handed.has_value() );
+    guest.hud.held_item_icon = { "corpse", "" };
+    guest.held_sprite = "corpse_mon_zombie";
+    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    CHECK( cached.held_item_type == "corpse" );
+    REQUIRE( cached.held_item );
+    CHECK( cached.held_item->id == "corpse_mon_zombie" );
+    guest.held_sprite = "corpse_mon_dog";
+    REQUIRE( update_peer_offsets( cached, guest, { self } ) );
+    CHECK( cached.held_item->id == "corpse_mon_dog" );
     guest.hud.held_item_icon = {};
     REQUIRE( update_peer_offsets( cached, guest, { self } ) );
     CHECK_FALSE( cached.hud.held_two_handed.has_value() );
@@ -718,6 +758,63 @@ static void prepare_mutant( avatar &draft, const profession &job, const std::str
     }
 }
 
+TEST_CASE( "guest_point_budget_follows_the_world_setting", "[mp_point_pool]" )
+{
+    using namespace fp3d_multiplayer;
+    const auto original = get_scenario();
+    const on_out_of_scope reset( [original] { set_scenario( original ); } );
+    set_scenario( scenario::generic() );
+    avatar draft;
+    prepare_mutant( draft, *profession::generic(), "" );
+    const auto pos = get_avatar().pos_abs() + point::east;
+    const std::string rule = GENERATE( "any", "story_teller", "multi_pool" );
+    CAPTURE( rule );
+    const override_option points( "CHARACTER_POINT_POOLS", rule );
+    const auto normal = guest_choices( draft );
+    REQUIRE( create_guest_avatar( json_loader::from_string( normal ).get_object(), pos ) );
+    draft.str_max = draft.dex_max = draft.int_max = draft.per_max = 12;
+    const auto over_budget = guest_choices( draft );
+    const auto player = create_guest_avatar( json_loader::from_string( over_budget ).get_object(), pos );
+    CHECK( static_cast<bool>( player ) == ( rule != "multi_pool" ) );
+}
+
+TEST_CASE( "host_rebuilds_only_remaining_guest_backgrounds", "[chargen_background][mp_background]" )
+{
+    using namespace fp3d_multiplayer;
+    const auto original = get_scenario();
+    const on_out_of_scope reset( [original] { set_scenario( original ); } );
+    set_scenario( scenario::generic() );
+    const override_option points( "CHARACTER_POINT_POOLS", "any" );
+    avatar draft;
+    prepare_mutant( draft, *profession::generic(), "" );
+    const auto host_hobbies = get_avatar().hobbies;
+    const auto host_traits = get_avatar().get_mutations( true, true );
+    const auto &swim = profession_id( "swimming_expert" ).obj();
+    const auto &camp = profession_id( "camping" ).obj();
+    chargen_backgrounds picker;
+    REQUIRE( picker.toggle( draft, camp ).success() );
+    REQUIRE( picker.toggle( draft, swim ).success() );
+    REQUIRE( picker.toggle( draft, swim ).success() );
+    for( bool camping : { true, false } ) {
+        CAPTURE( camping );
+        if( !camping ) {
+            REQUIRE( picker.toggle( draft, camp ).success() );
+        }
+        std::string reason;
+        const auto choices = guest_choices( draft );
+        auto player = create_guest_avatar( json_loader::from_string( choices ).get_object(),
+                                           get_avatar().pos_abs() + point::east, &reason );
+        CAPTURE( reason );
+        REQUIRE( player );
+        CHECK( player->hobbies == draft.hobbies );
+        CHECK( player->hobbies.count( &swim ) == 0 );
+        CHECK_FALSE( player->has_trait( trait_id( "GOODCARDIO" ) ) );
+        CHECK( player->has_trait( trait_id( "OUTDOORSMAN" ) ) == camping );
+        CHECK( get_avatar().hobbies == host_hobbies );
+        CHECK( get_avatar().get_mutations( true, true ) == host_traits );
+    }
+}
+
 // Run with --mods=extra_mut_scens to exercise the actual scenario inheritance,
 // including mutations gained as prerequisites rather than picked individually.
 TEST_CASE( "guest_can_start_beyond_the_mutation_threshold", "[.mp_threshold]" )
@@ -815,6 +912,321 @@ TEST_CASE( "guest_can_start_beyond_the_mutation_threshold", "[.mp_threshold]" )
     std::string reason;
     CHECK_FALSE( create_guest_avatar( json_loader::from_string( choices ).get_object(), pos, &reason ) );
     CHECK( reason == "trait_limit" );
+}
+
+TEST_CASE( "motion_of_one_player_does_not_freeze_a_returning_teammate",
+           "[mp_remote_view][mp_hybrid]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace fp3d_net;
+    peer_view view;
+    const auto reliable = [&]( int tick, int x ) {
+        const std::string other = x == 0 ? "" : R"(,{"id":1,"x":)" + std::to_string( x ) +
+                                  R"(,"y":4,"z":0,"name":"Host","left":false,"layers":["player_female"],"posture":0})";
+        return view.apply_poses( "{\"tick\":" + std::to_string( tick ) +
+                                 R"(,"version":49,"players":[{"id":2,"x":2,"y":4,"z":0,"name":"Guest","left":false,"layers":["player_male"],"posture":0})" +
+                                 other + "]}" );
+    };
+    REQUIRE( reliable( 10, 5 ) );
+    motion_batch batch;
+    batch.rows.push_back( motion{ 2, 3.25, 4, 0, true, peer_pose::running } );
+    view.apply_fast( { fast_kind::players, 12, encode_motion( fast_kind::players, batch ) }, 0 );
+    REQUIRE( reliable( 11, 6 ) );
+    REQUIRE( view.players.size() == 2 );
+    CHECK( view.players.front().x == Approx( 3.25 ) );
+    CHECK( view.players.front().position_tick == 12 );
+    CHECK( view.players.back().x == Approx( 6 ) );
+    CHECK( view.players.back().position_tick == 11 );
+    REQUIRE( reliable( 13, 0 ) );
+    REQUIRE( view.players.size() == 1 );
+    REQUIRE( reliable( 14, 8 ) );
+    REQUIRE( view.players.size() == 2 );
+    CHECK( view.players.back().x == Approx( 8 ) );
+    CHECK( view.players.back().layers.front() == "player_female" );
+}
+
+TEST_CASE( "guest_stow_checks_the_requesting_players_hand_and_pockets", "[mp_objects][auto_stow]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    REQUIRE( host.wear_item( item( itype_id( "backpack" ) ), false ) );
+    host.set_wielded_item( item( itype_id( "hammer" ) ) );
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 82439 ) );
+    guest.setpos( here, host.pos_bub( here ) + point::east );
+    guest.set_wielded_item( item( itype_id( "rock" ) ) );
+    // A standalone inventory_session has no admission server to allocate row IDs.
+    guest.get_wielded_item()->realtime_item_id = 82440;
+    realtime::native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( realtime::player_id{ 2 }, guest, 0 ) );
+    inventory_session server;
+    inventory_snapshot panel;
+    REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+    REQUIRE( panel.details.size() == 1 );
+    REQUIRE( panel.details.front().sprite == "rock" );
+    REQUIRE( panel.details.front().id == 82440 );
+    panel.request( 0, "stow" );
+    REQUIRE_FALSE( panel.pending.empty() );
+    SECTION( "the host backpack never counts as spare capacity for a guest" ) {
+        inventory_snapshot result;
+        server.next_request = {};
+        REQUIRE( result.read( server.handle( guest, here, panel.pending ) ) );
+        CHECK( result.feedback == fp3d_ui::text( "No suitable pocket in your inventory.", "背包无合适位置" ) );
+        REQUIRE( guest.get_wielded_item() );
+        CHECK( guest.get_wielded_item()->typeId() == itype_id( "rock" ) );
+    }
+    SECTION( "a delayed request cannot stow the replacement" ) {
+        REQUIRE( guest.wear_item( item( itype_id( "backpack" ) ), false ) );
+        guest.set_wielded_item( item( itype_id( "wrench" ) ) );
+        server.next_request = {};
+        inventory_snapshot result;
+        REQUIRE( result.read( server.handle( guest, here, panel.pending ) ) );
+        REQUIRE( guest.get_wielded_item() );
+        CHECK( guest.get_wielded_item()->typeId() == itype_id( "wrench" ) );
+    }
+    REQUIRE( host.get_wielded_item() );
+    CHECK( host.get_wielded_item()->typeId() == itype_id( "hammer" ) );
+    fp3d_inventory::operation stow;
+    stow.kind = fp3d_inventory::operation_kind::stow;
+    stow.items.emplace_back( host.get_wielded_item(), 1 );
+    REQUIRE( fp3d_inventory::execute( stow, host, here ) );
+    CHECK_FALSE( host.get_wielded_item() );
+    CHECK( host.has_amount( itype_id( "hammer" ), 1 ) );
+    CHECK_FALSE( host.has_amount( itype_id( "rock" ), 1 ) );
+    CHECK( here.i_at( guest.pos_bub( here ) ).empty() );
+}
+
+TEST_CASE( "remote_browse_binds_the_fixture_or_ground_below_the_parked_car",
+           "[mp_objects][mp_walk_pickup]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &primary = get_map();
+    auto &host = get_avatar();
+    host.setpos( primary, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto home = host.pos_abs();
+    const auto far = home + point( 168, 0 );
+    auto region = region_for( primary, far );
+    REQUIRE( region );
+    REQUIRE_FALSE( primary.inbounds( far ) );
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 82716 ) );
+    const auto dest = far + point( 4, 0 );
+    const auto p = region->get_bub( dest );
+    const std::string fixture = GENERATE( "f_locker", "f_bookcase", "f_null" );
+    const bool replace = GENERATE( false, true );
+    CAPTURE( fixture, replace );
+    vehicle *cart = nullptr;
+    const on_out_of_scope cleanup( [&] {
+        const swap_map local( *region );
+        if( cart ) {
+            region->destroy_vehicle( cart );
+        }
+        region->i_clear( p );
+        region->furn_set( p, furn_id( "f_null" ) );
+    } );
+    {
+        const swap_map local( *region );
+        const auto center = region->get_bub( far );
+        for( const auto &tile : region->points_in_radius( center, 5 ) ) {
+            region->ter_set( tile, ter_id( "t_pavement" ) );
+            region->furn_set( tile, furn_id( "f_null" ) );
+            region->i_clear( tile );
+        }
+        guest.setpos( *region, center );
+        guest.recalc_sight_limits();
+        if( fixture == "f_null" ) {
+            cart = region->add_vehicle( vproto_id( "shopping_cart" ), p, 0_degrees, 100, 0, false );
+            REQUIRE( cart );
+            cart->realtime_entity_id = 8674;
+            const auto hold = region->veh_at( p ).cargo();
+            REQUIRE( hold );
+            hold->items().clear();
+        } else {
+            region->furn_set( p, furn_id( fixture ) );
+        }
+        if( fixture != "f_bookcase" ) {
+            region->add_item( p, item( itype_id( "hammer" ) ) );
+        }
+        refresh_region( *region );
+    }
+    const player_id remote{ 2 };
+    native_player_simulation sim( *g, primary, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    peer_map source;
+    source.version = 1;
+    auto &cell = source.cells[{ dest.x(), dest.y() }];
+    cell.first = "t_pavement";
+    if( cart ) {
+        cell.sprite_vehicle = cart->realtime_entity_id;
+        cell.vehicle = "vp_frame";
+        auto stack = region->i_at( p );
+        REQUIRE( cell.capture_items( stack ) );
+    } else {
+        cell.second = fixture;
+        CHECK_FALSE( region->sees_some_items( p, guest ) );
+    }
+    {
+        const swap_map local( *region );
+        REQUIRE( source.interact( guest, string_format(
+                                      R"({"sequence":7,"version":1,"token":0,"x":%d,"y":%d,"approach_pickup":true})",
+                                      dest.x(), dest.y() ), nullptr, nullptr, &sim ) );
+    }
+    player_command cmd;
+    for( int i = 0; i < 100; ++i ) {
+        if( replace && i == 2 ) {
+            const swap_map local( *region );
+            if( cart ) {
+                region->i_clear( p );
+                region->add_item( p, item( itype_id( "hammer" ) ) );
+            } else {
+                region->furn_set( p, furn_id( "f_null" ) );
+            }
+        }
+        ++cmd.sequence;
+        sim.step( 50ms, { { remote, cmd } } );
+    }
+    const auto result = sim.take_guest_pickup( remote );
+    CHECK( host.pos_abs() == home );
+    CHECK_FALSE( sim.take_guest_pickup( remote ) );
+    if( replace ) {
+        CHECK_FALSE( result );
+    } else {
+        REQUIRE( result );
+        CHECK( result->target == dest );
+        CHECK( result->sequence == 7 );
+        CHECK( square_dist( guest.pos_abs(), dest ) == 1 );
+        CHECK( &get_map() == &primary );
+        CHECK( region->sees_some_items( p, guest ) == ( fixture != "f_bookcase" ) );
+        if( fixture == "f_locker" ) {
+            CHECK_FALSE( region->could_see_items( p, host ) );
+        }
+        const swap_map local( *region );
+        inventory_session bag;
+        const auto contents = bag.handle( guest, *region, browse_request( dest ) );
+        CHECK_FALSE( contents.empty() );
+        CHECK( ( contents.find( "hammer" ) != std::string::npos ) == ( fixture != "f_bookcase" ) );
+    }
+}
+
+TEST_CASE( "combat_feedback_uses_each_witness_region", "[mp_remote_view][mp_sct]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &primary = get_map();
+    auto &host = get_avatar();
+    host.setpos( primary, tripoint_bub_ms( 65, 65, 0 ) );
+    const auto home = host.pos_abs();
+    const auto far = home + point( 168, 0 );
+    auto region = region_for( primary, far );
+    REQUIRE( region );
+    REQUIRE_FALSE( primary.inbounds( far ) );
+    REQUIRE_FALSE( region->inbounds( home ) );
+    avatar distant;
+    avatar nearby;
+    clear_character( distant );
+    clear_character( nearby );
+    distant.setID( character_id( 82711 ) );
+    nearby.setID( character_id( 82712 ) );
+    nearby.setpos( primary, primary.get_bub( home + point::south ) );
+    {
+        const swap_map context( *region );
+        const auto center = region->get_bub( far );
+        for( const auto &tile : region->points_in_radius( center, 5 ) ) {
+            region->ter_set( tile, ter_id( "t_pavement" ) );
+            region->furn_set( tile, furn_id( "f_null" ) );
+        }
+        distant.setpos( *region, center );
+    }
+    native_player_simulation sim( *g, primary, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    REQUIRE( sim.attach_guest( player_id{ 2 }, distant, 0 ) );
+    REQUIRE( sim.attach_guest( player_id{ 3 }, nearby, 0 ) );
+    sim.step( 50ms, {} );
+    const on_out_of_scope cleanup( [&] {
+        sim.detach_guest( player_id{ 3 } );
+        sim.detach_guest( player_id{ 2 } );
+        SCT.vSCT.clear();
+    } );
+    const bool away = GENERATE( false, true );
+    CAPTURE( away );
+    auto &witness = away ? distant : nearby;
+    auto &other = away ? nearby : distant;
+    auto &area = away ? *region : primary;
+    auto &elsewhere = away ? primary : *region;
+    REQUIRE( active_view_map( witness.pos_abs() ) == &area );
+    const auto spot = witness.pos_abs() + point::east;
+    const swap_map local( area );
+    // A viewer's forward arc must not follow a different player's camera.
+    const auto east = witness.pos_abs() + point( 3, 0 );
+    const auto west = witness.pos_abs() + point( -3, 0 );
+    area.build_map_cache( 0 );
+    witness.recalc_sight_limits();
+    witness.set_realtime_view_heading( 90 );
+    host.set_realtime_view_heading( -90 );
+    CHECK( guest_sees_tile( witness, east ) );
+    CHECK_FALSE( guest_sees_tile( witness, west ) );
+    CHECK( witness.Creature::sees( area, area.get_bub( east ) ) );
+    CHECK_FALSE( witness.Creature::sees( area, area.get_bub( west ) ) );
+    CHECK( host.outside_realtime_view( 3, 0 ) );
+    CHECK_FALSE( host.outside_realtime_view( -3, 0 ) );
+    host.set_realtime_view_heading( std::nullopt );
+    witness.set_realtime_view_heading( std::nullopt );
+    CHECK( guest_sees_tile( witness, west ) );
+    auto &enemy = spawn_test_monster( "mon_zombie", area.get_bub( spot ) );
+    enemy.set_realtime_entity_id( 48115 );
+    area.build_map_cache( 0 );
+    witness.recalc_sight_limits();
+    REQUIRE( witness.sees( area, enemy ) );
+    const auto base = creature_frame::capture( witness, 1 );
+    REQUIRE( base.rows.count( 48115 ) );
+    peer_view client;
+    REQUIRE( client.apply_creatures( base.encode( {} ) ) );
+    const override_option animate( "ANIMATION_SCT", "true" );
+    SCT.vSCT.clear();
+    restore_on_out_of_scope restore_test( test_mode );
+    test_mode = false;
+    {
+        // The attack/cleanup pass may be running on another map when it reports the hit.
+        const swap_map other_turn( elsewhere );
+        share_combat_text( witness, enemy, 7, m_critical, {}, false );
+        record_creature_impact( enemy, 7 );
+        CHECK( &get_map() == &elsewhere );
+        CHECK( SCT.vSCT.empty() == away );
+        const auto hidden = creature_frame::capture( other, 2, &base );
+        CHECK( hidden.captions.empty() );
+        // The event ring also holds hits from before this observer's baseline.
+        CHECK( std::none_of( hidden.impacts.begin(), hidden.impacts.end(), [&]( const auto &hit ) {
+            return hit.serial > base.last_impact;
+        } ) );
+    }
+    const auto hit = creature_frame::capture( witness, 2, &base );
+    CHECK( hit.captions.size() == 1 );
+    CHECK( hit.impacts.size() == 1 );
+    REQUIRE( client.apply_creatures( hit.encode( base ) ) );
+    CHECK_FALSE( client.captions.vSCT.empty() );
+    REQUIRE( client.hits.size() == 1 );
+    CHECK( client.hits.front().entity == 48115 );
+    CHECK( client.hits.front().damage == 7 );
+    CHECK( host.pos_abs() == home );
 }
 
 // Opt-in. Run two isolated user directories on the same loopback port.
@@ -1013,6 +1425,13 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                                     pocket_type::CONTAINER ).success() );
             guest.set_wielded_item( bottle );
         } else {
+            const trait_id crewcut( "hair_crewcut" );
+            const trait_id medium( "hair_medium" );
+            host.set_mutation( crewcut, crewcut->variant( "red" ) );
+            guest.set_mutation( medium, medium->variant( "black" ) );
+            host.set_mutation( trait_id( "ALBINO" ) );
+            guest.set_mutation( trait_id( "FACIAL_HAIR_BEARD" ) );
+            guest.set_mutation( trait_id( "ELFAEYES" ) );
             host.set_wielded_item( item( itype_id( "wrench" ) ) );
             guest.set_wielded_item( item( itype_id( "cordless_drill" ) ) );
         }
@@ -1039,6 +1458,12 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         bool guest_drove = false;
         bool switched = false;
         bool held_polearm = false;
+        int before_barbs = 0;
+        bool barbs_fired = false;
+        bool book_offered = false;
+        bool book_finished = false;
+        const skill_id fabrication( "fabrication" );
+        const int host_skill = host.get_knowledge_level( fabrication );
         bool timed_work = false;
         bool saw_acceleration = false;
         bool shifted = false;
@@ -1054,6 +1479,14 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                                transport.has_input_edge( sim, sim.time().tick, sim.state_version() ) );
             session.receive_events();
             server.service();
+            if( before_barbs && !barbs_fired ) {
+                auto *remote = realtime::guest_at( guest.pos_abs() );
+                if( remote && remote->get_stored_kcal() == before_barbs - trait_id( "BARBS" )->cost ) {
+                    CHECK_FALSE( remote->activity );
+                    CHECK_FALSE( host.has_trait( trait_id( "BARBS" ) ) );
+                    barbs_fired = true;
+                }
+            }
             if( magic_room && switched && !reverted ) {
                 auto *remote = realtime::guest_at( guest.pos_abs() );
                 if( remote && remote->has_active_mutation( raven ) && !shifted ) {
@@ -1088,8 +1521,20 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                     REQUIRE( remote->get_wielded_item() );
                     CHECK( remote->get_wielded_item()->typeId().str() == "cordless_drill" );
                     CHECK( fp3d_snapshot::capture_camera( host, area, 0, 0 ).held_item_type == "wrench" );
+                    const trait_id crewcut( "hair_crewcut" );
+                    host.set_mut_variant( crewcut, crewcut->variant( "blond" ) );
+                    host.unset_mutation( trait_id( "ALBINO" ) );
+                    host.set_mutation( trait_id( "SKIN_TAN" ) );
+                    REQUIRE( host.wear_item( item( itype_id( "helmet_army" ) ), false ) );
+                    item jacket( itype_id( "jacket_leather" ) );
+                    jacket.set_itype_variant( "jacket_leather_brown" );
+                    REQUIRE( remote->wear_item( jacket, false ) );
                     host.set_wielded_item( item( itype_id( "knife_combat" ) ) );
                     remote->set_wielded_item( item( itype_id( "halberd" ) ) );
+                    host.add_effect( efftype_id( "stunned" ), 5_minutes );
+                    remote->add_effect( efftype_id( "bleed" ), 5_minutes, bodypart_id( "arm_l" ) );
+                    REQUIRE( host.has_effect( efftype_id( "stunned" ) ) );
+                    REQUIRE( remote->has_effect( efftype_id( "bleed" ) ) );
                     CHECK_FALSE( fp3d_hud::capture( host ).held_two_handed.value_or( true ) );
                     CHECK( fp3d_hud::capture_peer( *remote ).held_two_handed.value_or( false ) );
                     held_polearm = true;
@@ -1099,7 +1544,18 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                     auto *remote = realtime::guest_at( guest.pos_abs() );
                     REQUIRE( remote );
                     host.get_wielded_item().remove_item();
+                    host.remove_effect( efftype_id( "stunned" ) );
+                    remote->remove_effect( efftype_id( "bleed" ) );
+                    const auto gear = []( item &it ) {
+                        return it.typeId() == itype_id( "jacket_leather" ) ||
+                               it.typeId() == itype_id( "helmet_army" );
+                    };
+                    CHECK( host.remove_worn_items_with( gear ).size() == 1 );
+                    CHECK( remote->remove_worn_items_with( gear ).size() == 1 );
                     remote->set_wielded_item( apple );
+                    remote->set_mutation( trait_id( "BARBS" ) );
+                    remote->set_stored_kcal( remote->get_healthy_kcal() );
+                    before_barbs = remote->get_stored_kcal();
                     switched = true;
                 }
                 if( !switched && line.text.find( "verified-flask-preview" ) != std::string::npos ) {
@@ -1122,6 +1578,26 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
                     if( car->get_driver( area ) == &host ) {
                         host.controlling_vehicle = false;
                         released = true;
+                    }
+                }
+                if( !magic_room && !book_offered && line.text.find( "offer-manual" ) != std::string::npos ) {
+                    auto *remote = realtime::guest_at( guest.pos_abs() );
+                    REQUIRE( remote );
+                    remote->set_wielded_item( item( itype_id( "manual_fabrication" ) ) );
+                    remote->set_knowledge_level( fabrication, 0 );
+                    remote->identify( *remote->get_wielded_item() );
+                    book_offered = true;
+                }
+                if( book_offered && !book_finished && line.text.find( "advance-manual" ) != std::string::npos ) {
+                    auto *remote = realtime::guest_at( guest.pos_abs() );
+                    REQUIRE( remote );
+                    if( remote->activity.id() == activity_id( "ACT_READ" ) ) {
+                        // Accelerate the fixture, leaving chapter XP and stopping to the simulation.
+                        remote->activity.moves_left = 1;
+                    } else {
+                        REQUIRE( remote->get_knowledge_level( fabrication ) == 3 );
+                        CHECK( host.get_knowledge_level( fabrication ) == host_skill );
+                        book_finished = true;
                     }
                 }
                 if( !timed_work && line.text.find( "begin-work-speed" ) != std::string::npos ) {
@@ -1147,6 +1623,10 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK_FALSE( host.activity );
         std::cout << "loopback host stopped acceleration after the shorter job" << std::endl;
         REQUIRE( switched );
+        if( !magic_room ) {
+            CHECK( barbs_fired );
+            CHECK( book_finished );
+        }
         if( magic_room ) {
             REQUIRE( shifted );
             REQUIRE( reverted );
@@ -1200,6 +1680,122 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK_FALSE( area.veh_at( remote->pos_abs() ) );
         CHECK( square_dist( remote->pos_abs(), host.pos_abs() ) <= 3 );
         std::cout << "loopback host killed Guest and kept both players connected" << std::endl;
+        if( !magic_room ) {
+            const auto origin = host.pos_abs();
+            const auto far = origin + point( 168, 0 );
+            auto region = realtime::region_for( area, far );
+            REQUIRE( region );
+            REQUIRE_FALSE( area.inbounds( far ) );
+            // An extra destination exists only for the relocation. Neither
+            // client knows the destination's coordinates or its contents.
+            avatar destination;
+            clear_character( destination );
+            destination.setID( character_id( 82713 ) );
+            {
+                const swap_map context( *region );
+                const auto center = region->get_bub( far );
+                for( const auto &p : region->points_in_radius( center, 5 ) ) {
+                    region->ter_set( p, ter_id( "t_pavement" ) );
+                    region->furn_set( p, furn_id( "f_null" ) );
+                }
+                destination.setpos( *region, center );
+            }
+            const realtime::player_id beacon{ 21 };
+            REQUIRE( sim.attach_guest( beacon, destination, 0 ) );
+            const bool moved = sim.teleport_player( realtime::player_id{ 2 }, beacon );
+            sim.detach_guest( beacon );
+            REQUIRE( moved );
+            REQUIRE( square_dist( remote->pos_abs(), far ) == 1 );
+            const auto pet_tile = remote->pos_abs() + point( 3, 0 );
+            const auto hostile_tile = remote->pos_abs() + point( -2, 0 );
+            REQUIRE( remote->wear_item( item( itype_id( "backpack" ) ), false ) );
+            remote->set_wielded_item( item( itype_id( "rock" ) ) );
+            const auto cabinet = region->get_bub( remote->pos_abs() + point::north );
+            const auto hatch = region->get_bub( remote->pos_abs() + point::south );
+            shared_ptr_fast<monster> hostile;
+            vehicle *remote_car = nullptr;
+            int hatch_index = -1;
+            const on_out_of_scope remove_remote( [&] {
+                const swap_map local( *region );
+                if( remote_car ) {
+                    region->destroy_vehicle( remote_car );
+                }
+                region->i_clear( cabinet );
+                region->furn_set( cabinet, furn_id( "f_null" ) );
+            } );
+            {
+                const swap_map context( *region );
+                region->i_clear( cabinet );
+                region->furn_set( cabinet, furn_id( "f_locker" ) );
+                region->set_furniture_turns( cabinet, 1 );
+                region->add_item( cabinet, item( itype_id( "hammer" ) ) );
+                remote_car = region->add_vehicle( vproto_id( "none" ), hatch, 0_degrees, 0, 0, false );
+                REQUIRE( remote_car );
+                REQUIRE( remote_car->install_part( *region, point_rel_ms::zero, vpart_id( "frame" ) ) >= 0 );
+                hatch_index = remote_car->install_part( *region, point_rel_ms::zero, vpart_id( "door" ) );
+                REQUIRE( hatch_index >= 0 );
+                remote_car->is_locked = false;
+                region->rebuild_vehicle_level_caches();
+                auto &pet = spawn_test_monster( "mon_cat", region->get_bub( pet_tile ) );
+                pet.nickname = "Remote QA";
+                pet.friendly = -1;
+                pet.add_effect( efftype_id( "tied" ), 1_days );
+                auto &danger = spawn_test_monster( "mon_zombie", region->get_bub( hostile_tile ) );
+                hostile = get_creature_tracker().shared_monster( danger );
+                REQUIRE( hostile );
+                danger.set_moves( -1000000 );
+                danger.add_effect( efftype_id( "tied" ), 1_days );
+                region->build_map_cache( 0, true );
+            }
+            previous_frame = test_clock::now();
+            const auto acknowledged = [&]( const std::string &message ) {
+                return wait_for( [&] {
+                    const auto now = test_clock::now();
+                    scheduler.advance( session, now - previous_frame, false, false );
+                    previous_frame = now;
+                    session.receive_events();
+                    server.service();
+                    for( const auto &line : chat::lines( 120 ) ) {
+                        if( line.text.find( message ) != std::string::npos ) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }, 12s );
+            };
+            REQUIRE( acknowledged( "verified-remote-map" ) );
+            REQUIRE( remote_car->part( hatch_index ).open );
+            CHECK( &get_map() == &area );
+            const auto local = fp3d_hud::capture( host );
+            CHECK( std::none_of( local.effect_icons.begin(), local.effect_icons.end(),
+            []( const auto &entry ) { return entry.is_hostile_alert(); } ) );
+            {
+                const swap_map context( *region );
+                hostile->friendly = -1;
+                region->i_clear( cabinet );
+                region->furn_set( cabinet, furn_id( "f_chair" ) );
+                region->set_furniture_turns( cabinet, 2 );
+                remote_car->close( *region, hatch_index );
+            }
+            REQUIRE( acknowledged( "verified-object-delta" ) );
+            CHECK_FALSE( remote->get_wielded_item() );
+            CHECK( remote->has_amount( itype_id( "rock" ), 1 ) );
+            CHECK_FALSE( host.has_amount( itype_id( "rock" ), 1 ) );
+            const auto *pet = get_creature_tracker().creature_at<monster>( pet_tile );
+            REQUIRE( pet );
+            REQUIRE( &get_map() == &area );
+            share_combat_text( *remote, *pet, 7, m_critical, {}, false );
+            record_creature_impact( *pet, 7 );
+            REQUIRE( acknowledged( "verified-remote-impact" ) );
+            enter_room_chat( "/tp Guest Host" );
+            server.checkpoint_changes( false );
+            REQUIRE( square_dist( remote->pos_abs(), origin ) <= 3 );
+            REQUIRE( acknowledged( "verified-back-home" ) );
+            CHECK( host.pos_abs() == origin );
+            CHECK( square_dist( remote->pos_abs(), origin ) <= 3 );
+            CHECK( host.in_vehicle );
+            std::cout << "loopback host maintained a separate guest region and reunited" << std::endl;
+        }
         return;
     }
 
@@ -1358,6 +1954,19 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         CHECK( screen.reach_weapon.empty() );
         const auto scene = capture_peer_scene( screen, screen.players, false );
         REQUIRE( scene.held_item_type == "cordless_drill" );
+        const auto shows_layer = []( const auto &frame, bool self, const std::string &style,
+                                     const std::string &color = "" ) {
+            return std::any_of( frame.sprites.begin(), frame.sprites.end(), [&]( const auto &image ) {
+                return image.is_avatar == self && std::any_of( image.overlays.begin(), image.overlays.end(),
+                [&]( const auto &layer ) { return layer.first == style && layer.second == color; } );
+            } );
+        };
+        CHECK( shows_layer( scene, true, "mutation_hair_medium", "black" ) );
+        CHECK( shows_layer( scene, false, "mutation_hair_crewcut", "red" ) );
+        CHECK( shows_layer( scene, false, "mutation_ALBINO" ) );
+        CHECK( shows_layer( scene, true, "mutation_FACIAL_HAIR_BEARD" ) );
+        CHECK( shows_layer( scene, true, "mutation_ELFAEYES" ) );
+        CHECK_FALSE( shows_layer( scene, true, "mutation_ALBINO" ) );
         CHECK( std::any_of( scene.sprites.begin(), scene.sprites.end(), []( const auto &image ) {
             return !image.is_avatar && std::any_of( image.overlays.begin(), image.overlays.end(),
             []( const auto &layer ) { return layer.first == "wielded_wrench"; } );
@@ -1365,7 +1974,29 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-hand-tools" ) );
         receive( [&] { return screen.hud.held_item_icon.id == "halberd"; } );
         const auto polearm = capture_peer_scene( screen, screen.players, false );
+        const auto has_stun = []( const auto &image ) {
+            return std::find( image.status_icons.begin(), image.status_icons.end(),
+                              "overlay_effect_stunned" ) != image.status_icons.end();
+        };
+        CHECK( std::any_of( polearm.sprites.begin(), polearm.sprites.end(), [&]( const auto &image ) {
+            return !image.is_avatar && has_stun( image ) && !image.bleeding;
+        } ) );
+        CHECK( std::any_of( polearm.sprites.begin(), polearm.sprites.end(), [&]( const auto &image ) {
+            return image.is_avatar && !has_stun( image ) && image.bleeding;
+        } ) );
         CHECK( polearm.held_item_type == "halberd" );
+        CHECK( shows_layer( polearm, false, "mutation_hair_crewcut", "blond" ) );
+        CHECK_FALSE( shows_layer( polearm, false, "mutation_hair_crewcut", "red" ) );
+        CHECK( shows_layer( polearm, true, "mutation_hair_medium", "black" ) );
+        CHECK_FALSE( shows_layer( polearm, false, "mutation_ALBINO" ) );
+        CHECK( shows_layer( polearm, false, "mutation_SKIN_TAN" ) );
+        CHECK( shows_layer( polearm, true, "mutation_ELFAEYES" ) );
+        CHECK( shows_layer( polearm, false, "worn_helmet_army" ) );
+        CHECK( shows_layer( polearm, true, "worn_jacket_leather", "jacket_leather_brown" ) );
+        CHECK_FALSE( shows_layer( polearm, true, "worn_helmet_army" ) );
+        CHECK_FALSE( shows_layer( polearm, false, "worn_jacket_leather", "jacket_leather_brown" ) );
+        CHECK( shows_layer( polearm, true, "wielded_halberd" ) );
+        CHECK_FALSE( shows_layer( polearm, true, "wielded_cordless_drill" ) );
         CHECK( polearm.hud.held_two_handed.value_or( false ) );
         CHECK( std::any_of( polearm.sprites.begin(), polearm.sprites.end(), []( const auto &image ) {
             return !image.is_avatar && std::any_of( image.overlays.begin(), image.overlays.end(),
@@ -1376,8 +2007,62 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-polearm-grip" ) );
         receive( [&] { return screen.hud.held_item_icon.id == "apple"; } );
         CHECK_FALSE( screen.hud.held_two_handed.value_or( true ) );
-        CHECK( capture_peer_scene( screen, screen.players, true ).held_item_type == "apple" );
+        const auto unequipped = capture_peer_scene( screen, screen.players, true );
+        CHECK( std::none_of( unequipped.sprites.begin(), unequipped.sprites.end(), [&]( const auto &image ) {
+            return image.kind == fp3d_snapshot::sprite_kind::character && ( has_stun( image ) || image.bleeding );
+        } ) );
+        CHECK( unequipped.held_item_type == "apple" );
+        CHECK_FALSE( shows_layer( unequipped, true, "worn_jacket_leather", "jacket_leather_brown" ) );
+        CHECK_FALSE( shows_layer( unequipped, false, "worn_helmet_army" ) );
+        CHECK_FALSE( shows_layer( unequipped, false, "wielded_knife_combat" ) );
         std::cout << "loopback guest verified drill -> two-handed halberd -> apple" << std::endl;
+        screen.request_inventory( key, 9 );
+        receive( [&] { return screen.inventory && screen.menu; } );
+        REQUIRE( screen.inventory->ready.count( trait_id( "BARBS" ) ) );
+        draw();
+        const char *label = "Activate · Aim";
+        REQUIRE( draw().find( label ) != std::string::npos );
+        ImGuiWindow *actions = nullptr;
+        for( auto *window : GImGui->Windows ) {
+            if( window->Active && std::string( window->Name ).find( "Ability Actions" ) != std::string::npos ) {
+                actions = window;
+                break;
+            }
+        }
+        REQUIRE( actions );
+        // Locate the button even when cosmetic traits precede the active mutation.
+        const auto button = ImHashStr( label, 0, ImHashStr( "BARBS", 0, actions->ID ) );
+        const auto first = actions->DC.CursorStartPos;
+        for( float y = first.y + 10; y < actions->ClipRect.Max.y && GImGui->HoveredId != button; y += 12 ) {
+            ImGui::GetIO().AddMousePosEvent( first.x + 20, y );
+            draw();
+        }
+        REQUIRE( GImGui->HoveredId == button );
+        ImGui::GetIO().AddMouseButtonEvent( 0, true );
+        draw();
+        ImGui::GetIO().AddMouseButtonEvent( 0, false );
+        draw();
+        client.service();
+        REQUIRE_FALSE( screen.menu );
+        REQUIRE( fp3d_abilities::aimed_mutation );
+        const auto selected = fp3d_abilities::aimed_mutation->id.str();
+        REQUIRE( selected == "BARBS" );
+        // Fire at open ground through the reliable command channel.
+        const auto origin = screen.players.front();
+        const auto seq = ++screen.sequence;
+        const auto command = R"({"sequence":)" + std::to_string( seq ) +
+                             R"(,"tick":)" + std::to_string( screen.tick ) +
+                             R"(,"version":)" + std::to_string( screen.version ) +
+                             R"(,"x":0,"y":0,"heading":0,"stance":0,"primary":[0,true,false],)" +
+                             R"("ranged_mutation":")" + selected + R"(","aim":[)" +
+                             std::to_string( static_cast<int>( std::floor( origin.x ) ) ) + "," +
+                             std::to_string( static_cast<int>( std::floor( origin.y ) ) - 3 ) + "," +
+                             std::to_string( origin.z ) + "]}";
+        REQUIRE( send_message( key, fp3d_net::kind::command, command ) );
+        fp3d_abilities::aimed_mutation.reset();
+        receive( [&] { return screen.input_ack == seq && !screen.projectiles.empty(); } );
+        CHECK( screen.hud.held_item_icon.id == "apple" );
+        std::cout << "loopback guest fired and received the mutation projectile" << std::endl;
     }
     if( magic_room ) {
         const auto &owner = screen.players.front();
@@ -1832,6 +2517,23 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     CHECK( panel->autodrive_kmh == 65 );
     screen.menu.reset();
     screen.inventory.reset();
+    if( !magic_room ) {
+        std::this_thread::sleep_for( 510ms );
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "offer-manual" ) );
+        receive( [&] { return screen.hud.held_item_icon.id == "manual_fabrication"; } );
+        screen.request_inventory( key, 0 );
+        receive( [&] { return panel && screen.menu; } );
+        REQUIRE( panel->details.size() == 1 );
+        REQUIRE( panel->details[0].actions & inventory_snapshot::detail::study );
+        panel->request( 0, "study_limit" );
+        receive( [&] { return !panel && screen.work && screen.work_id == "ACT_READ"; } );
+        CHECK( screen.work->title.find( "Goal Lv. 3" ) != std::string::npos );
+        std::this_thread::sleep_for( 510ms );
+        REQUIRE( send_message( key, fp3d_net::kind::chat, "advance-manual" ) );
+        receive( [&] { return !screen.work; } );
+        std::cout << "loopback guest studied to the book limit" << std::endl;
+        std::this_thread::sleep_for( 510ms );
+    }
     REQUIRE( send_message( key, fp3d_net::kind::chat, "begin-work-speed" ) );
     receive( [&] { return screen.work && screen.work->speed_offer; } );
     CHECK_FALSE( screen.work->accelerated );
@@ -1869,6 +2571,167 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     std::this_thread::sleep_for( 510ms );
     REQUIRE( send_message( key, fp3d_net::kind::chat, "verified-room-kill" ) );
     std::cout << "loopback guest saw death and respawned near Host" << std::endl;
+    if( !magic_room ) {
+        const auto confirm = [&]( const std::string &stage ) {
+            // The real room rate-limits a participant to one message per 500 ms.
+            std::this_thread::sleep_for( 550ms );
+            REQUIRE( send_message( key, fp3d_net::kind::chat, stage ) );
+            std::cout << stage << std::endl;
+        };
+        const auto start = screen.players.front().x;
+        const auto far_pet = [&] {
+            return std::find_if( screen.creatures.begin(), screen.creatures.end(), []( const auto &row ) {
+                return row.second.display_name == "Remote QA";
+            } );
+        };
+        receive( [&] {
+            const auto found = far_pet();
+            return screen.players.size() == 1 && screen.players.front().x > start + 150 &&
+                   found != screen.creatures.end() && screen.creature_sprite_visible( found->second );
+        } );
+        const auto id = far_pet()->first;
+        const auto in_scene = [&]( bool overhead ) {
+            const auto scene = capture_peer_scene( screen, screen.players, overhead );
+            return std::any_of( scene.sprites.begin(), scene.sprites.end(), [&]( const auto &s ) {
+                return s.creature_entity_id == id && s.id == "mon_cat";
+            } );
+        };
+        CHECK( in_scene( true ) );
+        CHECK( in_scene( false ) );
+        CHECK( pet() == screen.creatures.end() );
+        const int x = static_cast<int>( std::floor( screen.players.front().x ) );
+        const int y = static_cast<int>( std::floor( screen.players.front().y ) );
+        const auto cabinet = std::make_pair( x, y - 1 );
+        const auto hatch = std::make_pair( x, y + 1 );
+        const auto alert = [&] {
+            return !screen.hud.effect_icons.empty() && screen.hud.effect_icons.front().is_hostile_alert();
+        };
+        receive( [&] {
+            const auto &cells = screen.terrain.cells;
+            return alert() && cells.count( cabinet ) && cells.at( cabinet ).token &&
+                   cells.count( hatch ) && cells.at( hatch ).door == 3 &&
+                   screen.terrain.vehicles.count( cells.at( hatch ).sprite_vehicle );
+        } );
+        const auto chassis = screen.terrain.cells.at( hatch ).sprite_vehicle;
+        const auto check_objects = [&]( bool emptied, bool opened ) {
+            const auto &fixture = screen.terrain.cells.at( cabinet );
+            CHECK( fixture.second == ( emptied ? "f_chair" : "f_locker" ) );
+            CHECK( fixture.furniture_turns == ( emptied ? 2u : 1u ) );
+            CHECK( fixture.item == ( emptied ? "" : "hammer" ) );
+            CHECK( ( fixture.token != 0 ) == !emptied );
+            CHECK( fixture.stack_ids.empty() == emptied );
+            REQUIRE( screen.terrain.vehicles.size() == 1 );
+            const auto parts = overhead_parts( *screen.terrain.vehicles.at( chassis ), false );
+            REQUIRE( parts.size() == 1 );
+            CHECK( parts.front()->id == "door" );
+            CHECK( parts.front()->open == opened );
+            for( const bool overhead : { false, true } ) {
+                const auto scene = capture_peer_scene( screen, screen.players, overhead );
+                const tripoint_abs_ms at( x, y - 1, 0 );
+                const auto tile = std::find_if( scene.cells.begin(), scene.cells.end(),
+                [&]( const auto &c ) { return c.position == at; } );
+                REQUIRE( tile != scene.cells.end() );
+                CHECK( bool( tile->furniture ) );
+                CHECK( tile->furniture_turns == fixture.furniture_turns );
+                CHECK( std::any_of( scene.sprites.begin(), scene.sprites.end(), [&]( const auto &s ) {
+                    return s.position == at && s.id == "hammer";
+                } ) == !emptied );
+                REQUIRE( scene.vehicles.size() == 1 );
+                const auto &car = scene.vehicles.front();
+                CHECK( car.render_identity == chassis );
+                CHECK( std::any_of( car.parts.begin(), car.parts.end(), [&]( const auto &part ) {
+                    return part.id == "door" && part.open == opened;
+                } ) );
+            }
+        };
+        check_objects( false, false );
+        REQUIRE( send_message( key, fp3d_net::kind::interact,
+                               R"({"sequence":)" + std::to_string( ++screen.action_sequence ) +
+                               R"(,"version":)" + std::to_string( screen.terrain.version ) +
+                               R"(,"token":0,"hatch":3,"x":)" + std::to_string( x ) +
+                               R"(,"y":)" + std::to_string( y + 1 ) + "}" ) );
+        receive( [&] { return screen.terrain.cells.at( hatch ).door == 4; } );
+        check_objects( false, true );
+        confirm( "verified-remote-map" );
+        receive( [&] {
+            return !alert() && screen.terrain.cells.at( hatch ).door == 3 &&
+                   screen.terrain.cells.at( cabinet ).second == "f_chair";
+        } );
+        check_objects( true, false );
+        receive( [&] { return screen.hud.held_item_icon.id == "rock"; } );
+        screen.request_inventory( key, 0 );
+        receive( [&] { return panel && screen.menu; } );
+        const auto held = std::find_if( panel->details.begin(), panel->details.end(),
+        []( const auto &entry ) { return entry.sprite == "rock"; } );
+        REQUIRE( held != panel->details.end() );
+        REQUIRE( held->id );
+        const size_t held_index = held - panel->details.begin();
+        panel->reopen_actions = held->id;
+        draw();
+        REQUIRE( draw().find( "Stow in a suitable pocket" ) != std::string::npos );
+        const auto before_stow = panel->revision;
+        panel->request( held_index, "stow" );
+        receive( [&] { return panel && panel->revision > before_stow && screen.hud.held_item_icon.id.empty(); } );
+        CHECK( capture_peer_scene( screen, screen.players, false ).held_item_type.empty() );
+        CHECK( capture_peer_scene( screen, screen.players, true ).held_item_type.empty() );
+        screen.menu.reset();
+        screen.inventory.reset();
+        std::cout << "loopback guest stowed the held item away from host" << std::endl;
+        confirm( "verified-object-delta" );
+        receive( [&] {
+            return std::any_of( screen.hits.begin(), screen.hits.end(), [&]( const auto &hit ) {
+                return hit.entity == id && hit.damage == 7;
+            } );
+        } );
+        // Aim the camera away from the target, then turn back. Both the
+        // terrain and the actor stream must follow this guest's own cone.
+        const auto observed = [&]( int offset ) {
+            const auto &self = screen.players.front();
+            const auto tile = screen.terrain.cells.find( { int( std::floor( self.x ) ) + offset,
+                                                         int( std::floor( self.y ) ) } );
+            return tile != screen.terrain.cells.end() && !tile->second.remembered;
+        };
+        const auto look = [&]( peer_sight mode, int yaw, bool east, bool west ) {
+            CAPTURE( static_cast<int>( mode ), yaw, east, west );
+            const auto seq = ++screen.sequence;
+            const auto cmd = R"({"sequence":)" + std::to_string( seq ) +
+                             R"(,"tick":)" + std::to_string( screen.tick ) +
+                             R"(,"version":)" + std::to_string( screen.version ) +
+                             R"(,"x":0,"y":0,"heading":0,"stance":0,"camera":)" + std::to_string( yaw ) +
+                             R"(,"sight":)" + std::to_string( static_cast<int>( mode ) ) + "}";
+            REQUIRE( send_message( key, fp3d_net::kind::command, cmd ) );
+            receive( [&] {
+                return screen.input_ack == seq && observed( 3 ) == east && observed( -3 ) == west &&
+                       ( far_pet() != screen.creatures.end() ) == east;
+            } );
+            CHECK( observed( 1 ) );
+            CHECK( observed( -1 ) );
+            CHECK( in_scene( true ) == east );
+            CHECK( in_scene( false ) == east );
+        };
+        look( peer_sight::camera, -90, false, true );
+        look( peer_sight::camera, 90, true, false );
+        look( peer_sight::planar, 0, true, false );
+        look( peer_sight::overhead, 0, true, false );
+        look( peer_sight::all, 0, true, true );
+        std::cout << "loopback guest verified independent camera, planar and overhead sight" << std::endl;
+        confirm( "verified-remote-impact" );
+        receive( [&] {
+            return screen.players.size() == 2 && std::abs( screen.players.front().x - start ) < 8 &&
+                   !screen.terrain.vehicles.empty() && pet() != screen.creatures.end();
+        } );
+        CHECK( far_pet() == screen.creatures.end() );
+        CHECK_FALSE( screen.terrain.vehicles.count( chassis ) );
+        CHECK_FALSE( screen.terrain.cells.count( cabinet ) );
+        CHECK_FALSE( screen.terrain.cells.count( hatch ) );
+        CHECK_FALSE( in_scene( true ) );
+        CHECK_FALSE( in_scene( false ) );
+        CHECK( std::none_of( screen.hits.begin(), screen.hits.end(), [&]( const auto &hit ) {
+            return hit.entity == id;
+        } ) );
+        confirm( "verified-back-home" );
+        std::cout << "loopback guest verified remote map, 3D views, impacts and return" << std::endl;
+    }
     REQUIRE( wait_for( [] { return view().error == issue::closed; }, 10s ) );
 }
 

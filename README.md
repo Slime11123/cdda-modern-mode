@@ -37,6 +37,9 @@ Modern Mode is a personal project I work on for fun in my spare time. There’s 
 | **E** | Interact, choose a direction or climb |
 | **Q** | Open the quick action wheel |
 | **Tab** | Open or close the survival menu |
+| **X** | Look around or check the time |
+| **V** | List nearby items and creatures |
+| **Alt + V** | Insert an item into a container |
 | **R** | With a ranged weapon equipped, tap to reload or hold to choose ammunition |
 | **Z** | Crouch in 3D |
 | **F5** | Open display, control, HUD and shader settings |
@@ -49,7 +52,7 @@ Modern Mode is a personal project I work on for fun in my spare time. There’s 
 ## Play with friends
 
 1. Save a nickname in Multiplayer. Use the same game build and mod selection as the host.
-2. The host selects a modern real-time world and opens a LAN or direct-connect room. Guests can join from the LAN list or enter the host’s IP address or domain and port. On EOS-enabled builds, the lobby connects automatically and its public list appears only on the title screen. Other lobby members see your saved nickname or a temporary name and your play status. Save a nickname in Multiplayer and choose EOS Rooms on both PCs. The host creates a public or private room. Guests select it from the list or choose Join by code and enter the ten-character code. Private rooms appear in the list and require a password to join. Keep `EOSSDK-Win64-Shipping.dll` next to the game.
+2. The host selects a modern real-time world and opens a LAN or direct-connect room. Guests can join from the LAN list or enter the host’s IP address or domain and port. On EOS-enabled builds, the lobby connects automatically and its public list appears only on the title screen. The public roster combines multiple EOS lobbies. Players in other lobbies can see your nickname and play status, including during solo play. Save a nickname in Multiplayer and choose EOS Rooms on both PCs. The host creates a public or private room. Guests select it from the list or choose Join by code and enter the ten-character code. Private rooms appear in the list and require a password to join. Keep `EOSSDK-Win64-Shipping.dll` next to the game.
 3. Create or resume a character. The host saves the world and characters. Guests should keep their local player identity files to resume their characters later.
 
 A room holds up to 10 players including the host. Direct connections are unencrypted, so play only with people you trust. [Multiplayer guide](doc/MULTIPLAYER_PROVIDERS.md)

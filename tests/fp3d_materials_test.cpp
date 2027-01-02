@@ -26,6 +26,13 @@
 #include "fp3d_geometry_curved.h"
 #include "fp3d_gpu_camera_math.h"
 #include "mapdata.h"
+#include "avatar.h"
+#include "map.h"
+#include "map_helpers.h"
+#include "monster.h"
+#include "options_helpers.h"
+#include "player_helpers.h"
+#include "fp3d_zombie_speed.h"
 #include "mtype.h"
 #include "options.h"
 #include "path_info.h"
@@ -400,8 +407,28 @@ TEST_CASE( "fp3d_materials_resolve_sprite_variants_and_worn_layers", "[fp3d][mat
            set.find_tile_type( "overlay_worn_shirt" ) );
     CHECK( fp3d_materials::resolve_overlay( set, true, "worn_shirt", "red" ) ==
            set.find_tile_type( "overlay_worn_shirt_var_red" ) );
+    for( const std::string prefix : { "worn_", "wielded_" } ) {
+        const std::string parent = "overlay_" + prefix + "boots";
+        set.create_tile_type( parent, tile_type{} );
+        set.create_tile_type( parent + "_var_red", tile_type{} );
+        CHECK( fp3d_materials::resolve_overlay( set, false, prefix + "xs_boots", "red" ) ==
+               set.find_tile_type( parent + "_var_red" ) );
+        CHECK( fp3d_materials::resolve_overlay( set, false, prefix + "xs_boots", "missing" ) ==
+               set.find_tile_type( parent ) );
+    }
     CHECK( fp3d_materials::resolve_overlay( set, true, "mutation_active_test", "red" ) ==
            set.find_tile_type( "overlay_mutation_test_var_red" ) );
+    CHECK( fp3d_materials::resolve_overlay( set, true, "mutation_active_test", "" ) ==
+           set.find_tile_type( "overlay_male_mutation_active_test" ) );
+    CHECK( fp3d_materials::resolve_overlay( set, true, "mutation_active_test", "unknown" ) ==
+           set.find_tile_type( "overlay_male_mutation_active_test" ) );
+    const std::string beard = "mutation_FACIAL_HAIR_BEARD";
+    const std::string longest = beard + "_VERY_LONG";
+    for( const std::string &id : { beard, beard + "_LONG", longest } ) {
+        set.create_tile_type( "overlay_male_" + id, tile_type{} );
+        CHECK( fp3d_materials::resolve_overlay( set, true, longest, "" ) ==
+               set.find_tile_type( "overlay_male_" + id ) );
+    }
     CHECK_FALSE( fp3d_materials::resolve_overlay( set, true, "fp3d_missing_overlay", "" ) );
 }
 
@@ -751,6 +778,134 @@ TEST_CASE( "fp3d_material_request_groups_preserve_distinct_recipes", "[fp3d][mat
 }
 
 #if defined(_WIN32)
+TEST_CASE( "guest_cell_art_tracks_only_visible_replacements", "[fp3d][mp_world_art]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    auto &here = get_map();
+    const tripoint_bub_ms p( 60, 60, 0 );
+    here.add_item_or_charges( p, item( itype_id( "m1911" ) ) );
+    auto stack = here.i_at( p );
+    stack.begin()->set_itype_variant( "m1911_MEU" );
+    peer_map server;
+    peer_view guest;
+    peer_pose self;
+    self.id = 1;
+    self.layers = { "player_male" };
+    const auto key = std::make_pair( 0, 0 );
+    const auto send = [&]( peer_tile::part_state state ) {
+        visible_map next;
+        auto &tile = next[key];
+        tile.first = "t_floor";
+        tile.vehicle = "vp_door#front";
+        tile.vehicle_state = state;
+        const override_option host_setting( "SHOW_GUN_VARIANTS", "false" );
+        tile.capture_items( stack );
+        std::ostringstream data;
+        JsonOut out( data );
+        out.start_object();
+        out.member( "base", server.version );
+        out.member( "version", server.version + 1 );
+        out.member( "z", 0 );
+        server.write_cells( out, next, !server.version );
+        out.end_object();
+        REQUIRE( guest.apply_terrain( data.str(), !server.version ) );
+        server.cells = std::move( next );
+        ++server.version;
+        CHECK( guest.terrain.cells.at( key ).vehicle_state == state );
+    };
+    send( peer_tile::part_state::normal );
+    CHECK( guest.terrain.cells.at( key ).item == "m1911" );
+    CHECK( guest.terrain.cells.at( key ).item_variant == "m1911_MEU" );
+    send( peer_tile::part_state::open );
+    for( const bool enabled : { true, false } ) {
+        const override_option preference( "SHOW_GUN_VARIANTS", enabled ? "true" : "false" );
+        for( const bool overhead : { true, false } ) {
+            const auto scene = capture_peer_scene( guest, { self }, overhead );
+            const auto weapon = std::find_if( scene.sprites.begin(), scene.sprites.end(), []( const auto &s ) {
+                return s.kind == fp3d_snapshot::sprite_kind::item && s.id == "m1911";
+            } );
+            REQUIRE( weapon != scene.sprites.end() );
+            CHECK( weapon->variant == ( enabled ? "m1911_MEU" : "" ) );
+        }
+    }
+    // A style-only change must not leave the previous sprite behind.
+    stack.begin()->clear_itype_variant();
+    send( peer_tile::part_state::open );
+    CHECK( guest.terrain.cells.at( key ).item_variant.empty() );
+    CHECK( guest.terrain.cells.at( key ).changed_at == 3 );
+    CHECK_FALSE( guest.apply_terrain(
+                     R"({"base":3,"version":4,"z":0,"cells":[[0,0,"t_floor",""]],"cell_art":[[0,0,"secret",0]]})",
+                     false ) );
+    CHECK_FALSE( guest.apply_terrain(
+                     R"({"base":3,"version":4,"z":0,"cells":[[0,0,"t_floor","","",0,0,"vp_door",0,true]],"cell_art":[[0,0,"",2]]})",
+                     false ) );
+    CHECK( guest.terrain.version == 3 );
+    CHECK( guest.terrain.cells.at( key ).item == "m1911" );
+    here.i_clear( p );
+    send( peer_tile::part_state::broken );
+    CHECK( guest.terrain.cells.at( key ).item.empty() );
+    send( peer_tile::part_state::normal );
+    auto &tile = guest.terrain.cells.at( key );
+    tile.grid.emplace().parts.emplace_back( "ap_oven", 0 );
+    const auto scene = capture_peer_scene( guest, { self }, true );
+    REQUIRE( scene.cells.size() == 1 );
+    REQUIRE( scene.cells.front().furniture );
+    CHECK( scene.cells.front().appliance == "ap_oven" );
+}
+
+TEST_CASE( "guest_monster_sprites_match_native_size_and_motion", "[fp3d][mp_world_art]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_map();
+    clear_avatar();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &viewer = get_avatar();
+    viewer.setpos( here, tripoint_bub_ms( 60, 60, 0 ) );
+    peer_pose self;
+    self.id = 1;
+    self.layers = { "player_male" };
+    self.x = viewer.pos_abs().x() + .5;
+    self.y = viewer.pos_abs().y() + .5;
+    peer_view guest;
+    int dx = 0;
+    for( const char *id : { "mon_squirrel", "mon_moose", "mon_mi_go", "mon_zombie" } ) {
+        auto &mon = spawn_test_monster( id, viewer.pos_bub( here ) + tripoint( ++dx, 0, 0 ) );
+        mon.set_realtime_entity_id( 40 + dx );
+        if( dx == 4 ) {
+            mon.mod_size_bonus( 1 );
+        }
+        guest.terrain.cells[{ mon.pos_abs().x(), mon.pos_abs().y() }].first = "t_floor";
+    }
+    viewer.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    REQUIRE( guest.apply_creatures( creature_frame::capture( viewer, 1 ).encode( {} ) ) );
+    REQUIRE( guest.creatures.size() == 4 );
+    CHECK( guest.creatures.at( 44 ).size_override == static_cast<int>( creature_size::large ) );
+    const auto native = fp3d_snapshot::capture( viewer, here, 0, 0 );
+    for( const bool overhead : { true, false } ) {
+        const auto scene = capture_peer_scene( guest, { self }, overhead );
+        int count = 0;
+        for( const auto &image : scene.sprites ) {
+            if( image.kind != fp3d_snapshot::sprite_kind::monster ) {
+                continue;
+            }
+            CAPTURE( image.id );
+            const auto local = std::find_if( native.sprites.begin(), native.sprites.end(), [&]( const auto &s ) {
+                return s.id == image.id;
+            } );
+            REQUIRE( local != native.sprites.end() );
+            CHECK( image.height == local->height );
+            CHECK( image.zombie_playback_rate == local->zombie_playback_rate );
+            CHECK( image.monster_sprite_roll == local->monster_sprite_roll );
+            ++count;
+        }
+        CHECK( count == 4 );
+    }
+}
+
 TEST_CASE( "fp3d_peer_furniture_rotation_rejects_stale_or_hidden_tiles", "[fp3d][mp_map]" )
 {
     using namespace fp3d_multiplayer;
@@ -763,6 +918,31 @@ TEST_CASE( "fp3d_peer_furniture_rotation_rejects_stale_or_hidden_tiles", "[fp3d]
     REQUIRE( guest.apply_terrain( packet + R"("storey_turns":[[4,5,1,3]]})", true ) );
     REQUIRE( guest.terrain.storeys.size() == 1 );
     CHECK( guest.terrain.storeys.begin()->second.furniture_turns == 3 );
+}
+
+TEST_CASE( "peer_furniture_drag_tracks_interpolated_walker_only_while_visible", "[mp_furniture]" )
+{
+    using namespace fp3d_multiplayer;
+    peer_view view;
+    REQUIRE( view.terrain.apply( R"({"base":0,"version":1,"z":0,"cells":[
+        [10,20,"t_floor",""],[11,20,"t_floor",""],[12,20,"t_floor","f_chair"]]})", true ) );
+    REQUIRE( view.apply_poses( R"({"tick":4,"version":10,"players":[
+        {"id":9,"x":10.75,"y":20.5,"z":0,"name":"Self","left":false,"drag":[12,20,1,0],
+        "base":"player_male","male":true,"outfit":[]}]})" ) );
+    auto scene = capture_peer_scene( view, view.players, false );
+    REQUIRE( scene.dragged_furniture.size() == 1 );
+    CHECK( scene.dragged_furniture.front().shift[0] == Approx( -.75f ) );
+    auto display = view.players;
+    display.front().x = 11.25;
+    update_peer_offsets( scene, view, display );
+    REQUIRE( scene.dragged_furniture.size() == 1 );
+    CHECK( scene.dragged_furniture.front().shift[0] == Approx( -.25f ) );
+    view.terrain.cells.at( {12, 20} ).remembered = true;
+    update_peer_offsets( scene, view, display );
+    CHECK( scene.dragged_furniture.empty() );
+    CHECK_FALSE( view.apply_poses( R"({"tick":5,"version":11,"players":[
+        {"id":9,"x":11.25,"y":20.5,"z":0,"name":"Self","left":false,"drag":[12,20,8,0],
+        "base":"player_male","male":true,"outfit":[]}]})" ) );
 }
 
 TEST_CASE( "fp3d_udp_furniture_keeps_local_profile_after_peer_map_delta",

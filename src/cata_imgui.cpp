@@ -12,6 +12,7 @@
 #include "catacharset.h"
 #include "cached_options.h"
 #include "color.h"
+#include "color_loader.h"
 #include "input.h"
 #include "output.h"
 #include "path_info.h"
@@ -36,8 +37,6 @@ static ImGuiKey cata_key_to_imgui( int cata_key );
 #include <curses.h>
 #include <imtui/imtui-impl-ncurses.h>
 #include <imtui/imtui-impl-text.h>
-
-#include "color_loader.h"
 
 struct RGBTuple {
     uint8_t Blue;
@@ -1605,16 +1604,16 @@ void cataimgui::init_colors()
 {
     const cata_path default_style_path = PATH_INFO::datadir_path() / "raw" / "imgui_styles" /
                                          "default_style.json";
-    const cata_path style_path = PATH_INFO::config_dir_path() / "imgui_style.json";
-    if( !file_exist( style_path ) ) {
-        assure_dir_exist( PATH_INFO::config_dir() );
-        copy_file( default_style_path, style_path );
-    }
+    const cata_path style_path = user_color_file_or_default(
+                                     PATH_INFO::config_dir_path() / "imgui_style.json", default_style_path );
 
     try {
         load_imgui_style_file( style_path );
     } catch( const JsonError &err ) {
         debugmsg( "Failed to load imgui color data from \"%s\": %s",
                   style_path.generic_u8string(), err.what() );
+        if( !( style_path == default_style_path ) ) {
+            load_imgui_style_file( default_style_path );
+        }
     }
 }

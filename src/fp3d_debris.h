@@ -64,6 +64,7 @@ inline int shift( const shifts &doors, const tripoint_abs_ms &pos, const std::st
 }
 
 void broken( const map &here, const tripoint_bub_ms &p, const std::string &tile, bool shake = false );
+bool pending_after( int viewer, int z, std::uint64_t last_impact );
 void reset();
 } // namespace fp3d_debris
 #endif

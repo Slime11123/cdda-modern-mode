@@ -488,7 +488,7 @@ TEST_CASE( "guest_E_recognizes_storage_and_devices_without_an_item_token",
     const tripoint_abs_ms pos( 2, 1, 0 );
     auto &tile = view.terrain.cells[{ pos.x(), pos.y() }];
     tile.first = "t_floor";
-    tile.second = GENERATE( "f_locker", "f_vending_c", "f_vending_reinforced_networked" );
+    tile.second = GENERATE( "f_locker", "f_bookcase", "f_vending_c", "f_vending_reinforced_networked" );
     tile.changed_at = ++view.terrain.version;
     view.inspect_tile( pos, true );
     REQUIRE( view.inspection );

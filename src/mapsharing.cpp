@@ -6,6 +6,7 @@
 #include <string>
 
 #include "filesystem.h"
+#include "json_file_path.h"
 #include "ofstream_wrapper.h"
 
 #if defined(__linux__)
@@ -14,10 +15,6 @@
 
 #if defined(_WIN32)
 #include "platform_win.h"
-#endif
-
-#if defined(EMSCRIPTEN)
-#include <emscripten.h>
 #endif
 
 bool MAP_SHARING::sharing;
@@ -131,6 +128,11 @@ void ofstream_wrapper::open( const std::ios::openmode mode )
         throw std::runtime_error( "path has an invalid name" );
     }
 
+#if defined(_WIN32)
+    // The profile file can fit under MAX_PATH while its .<pid>.temp does not.
+    temp_path = json_file_path( temp_path );
+    path = json_file_path( path );
+#endif
     if( std::filesystem::exists( temp_path ) && !std::filesystem::is_directory( temp_path ) ) {
         std::error_code ec;
         std::filesystem::remove( temp_path, ec );
@@ -151,21 +153,15 @@ void ofstream_wrapper::close()
     file_stream.flush();
     bool failed = file_stream.fail();
     file_stream.close();
-    if( failed ) {
+    if( failed || file_stream.fail() ) {
         // Remove the incomplete or otherwise faulty file (if possible).
         // Failures from it are ignored as we can't really do anything about them.
         std::error_code ec;
         std::filesystem::remove( temp_path, ec );
         throw std::runtime_error( "writing to file failed" );
     }
-    std::error_code ec2;
-    std::filesystem::rename( temp_path, path, ec2 );
-    if( ec2 ) {
+    if( !rename_file( temp_path, path ) ) {
         // Leave the temp path, so the user can move it if possible.
         throw std::runtime_error( "moving temporary file \"" + temp_path.u8string() + "\" failed" );
     }
-
-#if defined(EMSCRIPTEN)
-    EM_ASM( window.setFsNeedsSync(); );
-#endif
 }

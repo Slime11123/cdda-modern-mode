@@ -118,7 +118,8 @@ class worldfactory
         ~worldfactory();
 
         // Generate a world
-        WORLD *make_new_world( bool show_prompt = true, const std::string &world_to_copy = "" );
+        WORLD *make_new_world( bool show_prompt = true, const std::string &world_to_copy = "",
+                               bool realtime_only = false );
         WORLD *make_new_world( special_game_type special_type );
         // Used for unit tests - does NOT verify if the mods can be loaded
         WORLD *make_new_world( const std::string &name, const std::vector<mod_id> &mods );
@@ -172,7 +173,7 @@ class worldfactory
         std::string pick_random_name();
         int show_worldgen_tab_options( const catacurses::window &win, WORLD *world, bool with_tabs );
         int show_worldgen_tab_modselection( const catacurses::window &win, WORLD *world, bool with_tabs );
-        int show_worldgen_basic( WORLD *world );
+        int show_worldgen_basic( WORLD *world, bool realtime_only );
         int show_worldgen_advanced( WORLD *world );
 
         void draw_modselection_borders( const catacurses::window &win, const input_context &ctxtp );

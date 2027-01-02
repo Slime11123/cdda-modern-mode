@@ -3,6 +3,7 @@
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -36,6 +37,7 @@
 #include "fp3d_reload_ring.h"
 #include "fp3d_reload_wheel.h"
 #include "fp3d_materials.h"
+#include "json.h"
 #include "json_loader.h"
 #include "path_info.h"
 #include "fp3d_peer_inventory.h"
@@ -50,6 +52,7 @@
 #include "fp3d_peer_view.h"
 #include "fp3d_peer_grid.h"
 #include "fp3d_debris_motion.h"
+#include "realtime_attack_actor.h"
 #include "fp3d_peer_pixels.h"
 #include "fp3d_placement.h"
 #include "fp3d_hud_layout.h"
@@ -74,10 +77,13 @@
 #include "rng.h"
 #include "calendar.h"
 #include "sdl_geometry.h"
+#include "sdl_utils.h"
 #include "sdltiles.h"
 #include "uilist.h"
 #include "ui_manager.h"
 #include "avatar.h"
+#include "mutation.h"
+#include "npc.h"
 #include "inventory_ui.h"
 #include "item.h"
 #include "lightmap.h"
@@ -680,6 +686,105 @@ TEST_CASE( "debris_draws_texture_chips_in_sdl_and_peer_view", "[.][debris_tiles]
             CHECK( visible > 20 );
         }
     }
+    // Exercise the same monster/obstacle layers together on all four sheets.
+    // One intact door, a heavy blow into glass and a weakened display rack.
+    const char *preview = std::getenv( "CDDA_MONSTER_BASH_PREVIEW" );
+    // Use finalized monster data, including inherited bash strength. Check the
+    // authority's style and each client's actual atlas lookup, including aliases.
+    int checked = 0;
+    for( const auto &type : MonsterGenerator::generator().get_all_mtypes() ) {
+        if( type.bash_skill <= 0 ) {
+            continue;
+        }
+        const auto &id = type.id.str();
+        // mammal.json uses three zombie-derived entries solely as corpse
+        // templates. Their inherited bash score does not make them actors.
+        if( id == "mon_human" || id == "mon_human_scorched" || id == "mon_child" ) {
+            continue;
+        }
+        CAPTURE( id );
+        const int style = realtime::attack_animation( type, {} );
+        REQUIRE( style >= 0 );
+        REQUIRE( style < realtime::monster_attack::acid_spray );
+        const int hit = realtime::monster_attack::impact + style * realtime::monster_attack::span;
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        auto &list = *ImGui::GetBackgroundDrawList();
+        for( bool left : { false, true } ) {
+            const int idle = list.VtxBuffer.Size;
+            tilecontext->draw_peer_tile( list, id, 128, 104, 48, left, lit_level::LIT, false, nullptr,
+                                         TILE_CATEGORY::MONSTER, 75, -1, -1, -1 );
+            const int begin = list.VtxBuffer.Size;
+            tilecontext->draw_peer_tile( list, id, 128, 104, 48, left, lit_level::LIT, false, nullptr,
+                                         TILE_CATEGORY::MONSTER, 75, -1, -1, hit );
+            REQUIRE( list.VtxBuffer.Size > begin );
+            bool changed = list.VtxBuffer.Size - begin != begin - idle;
+            for( int k = 0; !changed && k < begin - idle; ++k ) {
+                const auto &a = list.VtxBuffer[idle + k];
+                const auto &b = list.VtxBuffer[begin + k];
+                changed = a.pos.x != b.pos.x || a.pos.y != b.pos.y || a.uv.x != b.uv.x || a.uv.y != b.uv.y;
+            }
+            CHECK( changed );
+        }
+        ImGui::Render();
+        ++checked;
+    }
+    CHECK( checked > 0 );
+    if( preview ) {
+        std::ofstream( std::string( preview ) + "/" + pack + ".txt" ) << checked;
+    }
+    const std::string actors[] = { "mon_zombie", "mon_zombie_hulk", "mon_bear" };
+    const std::string objects[] = { "t_door_c", "t_wall_glass", "f_rack" };
+    for( int ms = 0; ms <= 1150; ms += 25 ) {
+        if( !preview && ms != 0 && ms != 200 && ms != 300 && ms != 400 && ms != 500 && ms != 1000 ) {
+            continue;
+        }
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        auto &list = *ImGui::GetBackgroundDrawList();
+        REQUIRE( SDL_SetRenderDrawColor( renderer.get(), 32, 32, 32, 255 ) );
+        REQUIRE( SDL_RenderClear( renderer.get() ) );
+        for( int row = -1; row < 6; ++row ) {
+            for( int col = -1; col < 11; ++col ) {
+                tilecontext->draw_peer_tile( list, "t_floor", 40 + 48 * col, 8 + 48 * row,
+                                             48, false, lit_level::LIT, false );
+            }
+        }
+        for( int j = 0; j < 3; ++j ) {
+            CAPTURE( j, ms );
+            const int contact = j == 1 ? 300 : 400;
+            const int age = ms - contact;
+            const float x = 88 + j * 168;
+            if( j == 0 || age < 0 ) {
+                tilecontext->draw_peer_tile( list, objects[j], x + fp3d_debris::door_offset( age, 48.f ),
+                                             104, 48, false, lit_level::LIT, false, nullptr,
+                                             j == 2 ? TILE_CATEGORY::FURNITURE : TILE_CATEGORY::TERRAIN, 0, 10 );
+            }
+            const int style = realtime::attack_animation( mtype_id( actors[j] ).obj(), {} );
+            namespace swing = realtime::monster_attack;
+            const int phase = age < 0 ? swing::first + ( swing::impact - swing::first ) * ms / contact :
+                              std::min( swing::last, swing::impact + int( std::lround(
+                                            ( swing::last - swing::impact ) * float( age ) / ( 1000 - contact ) ) ) );
+            const int begin = list.VtxBuffer.Size;
+            tilecontext->draw_peer_tile( list, actors[j], x - 48, 104, 48, false, lit_level::LIT, false,
+                                         nullptr, TILE_CATEGORY::MONSTER, 75, -1, -1,
+                                         ms >= 1000 ? -1 : phase + style * swing::span );
+            REQUIRE( list.VtxBuffer.Size > begin );
+            if( ms == contact ) {
+                CHECK( list.VtxBuffer.Size - begin > 8 );
+            }
+            if( j != 0 && age >= 0 ) {
+                tilecontext->draw_debris( objects[j], x + 24, 128, 48, age, j + 1, false, &list );
+            }
+        }
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        REQUIRE( SDL_FlushRenderer( renderer.get() ) );
+        if( preview ) {
+            const auto file = std::string( preview ) + "/" + pack + std::to_string( ms ) + ".bmp";
+            REQUIRE( SDL_SaveBMP( surface.get(), file.c_str() ) );
+        }
+    }
     if( const char *folder = std::getenv( "CDDA_DEBRIS_PREVIEW" ) ) {
         for( int i = -13; i < 30; ++i ) {
             ImGui_ImplSDLRenderer3_NewFrame();
@@ -799,6 +904,417 @@ TEST_CASE( "guest_evolution_draws_the_witnessed_skins_in_both_directions", "[.][
     ImGui::Render();
 }
 
+TEST_CASE( "guest_outfit_budget_keeps_outer_gear_and_the_weapon", "[mp_outfit]" )
+{
+    using namespace fp3d_multiplayer;
+    avatar player;
+    npc other;
+    for( Character *who : { static_cast<Character *>( &player ), static_cast<Character *>( &other ) } ) {
+        clear_character( *who );
+        // Simulate a modded loadout without the normal duplicate clothing limit.
+        for( int i = 0; i < 65; ++i ) {
+            REQUIRE( who->worn.wear_item( *who, item( itype_id( "tshirt" ) ), false, false ) );
+        }
+        REQUIRE( who->worn.wear_item( *who, item( itype_id( "backpack" ) ), false, false ) );
+        who->set_wielded_item( item( itype_id( "fire_ax" ) ) );
+        const auto look = player_outfit::capture( *who );
+        REQUIRE( look.overlays.size() == 64 );
+        CHECK( look.overlays[62].first == "worn_backpack" );
+        CHECK( look.overlays[63].first == "wielded_fire_ax" );
+    }
+}
+
+template<typename Test>
+static void with_guest_tiles( Test test )
+{
+    using namespace fp3d_multiplayer;
+    SDL_Surface_Ptr surface( SDL_CreateSurface( 512, 256, SDL_PIXELFORMAT_RGBA32 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    tileset_cache cache;
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    restore_on_out_of_scope restore_names( TILESETS );
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const std::string pack = udp ? "UNDEAD_PEOPLE_BASE" : "UltimateCataclysm";
+    TILESETS.insert_or_assign( pack, udp ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / pack );
+    tilecontext->load_tileset( pack, false, false, false );
+    REQUIRE( tilecontext->is_valid() );
+    tilecontext->set_draw_scale( 16 );
+    const auto set = cache.load_tileset( pack, renderer, false, false, false, true );
+    REQUIRE( set );
+    on_out_of_scope release( [] { fp3d_materials::release(); } );
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [] { ImGui::DestroyContext(); } );
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = ImVec2( 512, 256 );
+
+    test( surface, renderer, set, pack, udp );
+}
+
+static void check_character_tiles( const SDL_Surface_Ptr &surface, const SDL_Renderer_Ptr &renderer,
+                                   const std::shared_ptr<const tileset> &set, const std::string &pack,
+                                   const char *udp )
+{
+    using namespace fp3d_multiplayer;
+    avatar player;
+    npc other;
+    for( Character *who : { static_cast<Character *>( &player ), static_cast<Character *>( &other ) } ) {
+        clear_character( *who );
+        REQUIRE( who->wear_item( item( itype_id( "tshirt" ) ), false ) );
+        REQUIRE( who->wear_item( item( itype_id( "jeans" ) ), false ) );
+    }
+    player.male = false;
+    other.male = true;
+    peer_view view;
+    restore_on_out_of_scope restore_peer( peer_view::presented );
+    view.death_tick = 1; // Suppress input while drawing.
+    view.terrain.version = 1;
+    view.zoom = 48;
+    auto &self = view.players.emplace_back();
+    self.id = 1;
+    self.x = self.y = .5;
+    auto &actor = view.creatures[2];
+    actor.id = 2;
+    actor.x = 1.5;
+    actor.y = .5;
+    actor.layers = { "npc_male" };
+    actor.stance = other.current_movement_mode().str();
+    for( int x : { 0, 1 } ) {
+        auto &floor = view.terrain.cells[{ x, 0 }];
+        floor.first = "t_floor";
+        floor.light = lit_level::LIT;
+    }
+    const auto draw = [&]( bool full_body = false ) {
+        self.outfit = player_outfit::capture( player );
+        actor.outfit = player_outfit::capture( other );
+        view.pose_time = view.creature_time = std::chrono::steady_clock::now();
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        view.draw( "" );
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        std::vector<std::string> pixels( 2 );
+        const int size = tilecontext->get_tile_width() * view.zoom / 16;
+        REQUIRE( size > 0 );
+        REQUIRE( size <= surface->h / 2 );
+        for( int i : { 0, 1 } ) {
+            // Tall sprites extend above their map square.
+            const int x = surface->w / 2 - size / 2 + i * size;
+            const int bottom = surface->h / 2 + ( full_body ? size / 2 : 0 );
+            for( int y = surface->h / 2 - size; y < bottom; ++y ) {
+                pixels[i].append( static_cast<const char *>( surface->pixels ) + y * surface->pitch + x * 4,
+                                  size * 4 );
+            }
+        }
+        return pixels;
+    };
+    const auto bald = draw();
+    const trait_id style( "hair_medium" );
+    player.set_mutation( style, style->variant( "red" ) );
+    other.set_mutation( style, style->variant( "black" ) );
+    const auto styled = draw();
+    CHECK( styled[0].compare( bald[0] ) != 0 );
+    CHECK( styled[1].compare( bald[1] ) != 0 );
+    player.set_mutation( trait_id( "ALBINO" ) );
+    other.set_mutation( trait_id( "FACIAL_HAIR_BEARD_VERY_LONG" ) );
+    const auto changed = draw();
+    CHECK( changed[0].compare( styled[0] ) != 0 );
+    CHECK( changed[1].compare( styled[1] ) != 0 );
+    const trait_id eyes( "eye_color" );
+    if( udp ) {
+        std::string id;
+        REQUIRE( tilecontext->find_overlay_looks_like( true, "mutation_active_bio_blindfold", "", id ) );
+        CHECK( id == "overlay_mutation_active_bio_blindfold" );
+        REQUIRE( tilecontext->find_overlay_looks_like( true, "mutation_bio_blindfold", "", id ) );
+        CHECK( id == "overlay_male_mutation_bio_blindfold" );
+        REQUIRE( tilecontext->find_overlay_looks_like( false, "mutation_FACIAL_HAIR_BEARD_LONG", "", id ) );
+        CHECK( id == "overlay_male_mutation_FACIAL_HAIR_BEARD" );
+        player.set_mutation( eyes, eyes->variant( "green" ) );
+        other.set_mutation( trait_id( "ELFAEYES" ) );
+    } else {
+        player.set_mutation( trait_id( "BIOLUM1_active" ) );
+        other.set_mutation( trait_id( "ELECTRORECEPTORS" ) );
+    }
+    draw();
+    const auto scene = capture_peer_scene( view, view.players, true );
+    REQUIRE( scene.sprites.size() == 2 );
+    for( const auto &image : scene.sprites ) {
+        const Character &who = image.is_avatar ? static_cast<const Character &>( player ) : other;
+        const auto local = tilecontext->peer_layers( who );
+        int mutations = 0;
+        for( const auto &layer : image.overlays ) {
+            if( layer.first.rfind( "mutation_", 0 ) != 0 ) {
+                continue;
+            }
+            ++mutations;
+            CAPTURE( layer.first, layer.second );
+            if( layer.first != "mutation_hair_medium" && layer.first != "mutation_eye_color" ) {
+                CHECK( layer.second.empty() );
+            }
+            const auto *tile = fp3d_materials::resolve_overlay( *set, image.male, layer.first, layer.second );
+            REQUIRE( tile );
+            CHECK( std::any_of( local.begin(), local.end(), [&]( const std::string &id ) {
+                return tile == set->find_tile_type( id );
+            } ) );
+        }
+        CHECK( mutations == 3 );
+    }
+    if( const char *path = std::getenv( "CDDA_TEST_HAIR_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+
+    // Render the same actor sprites through the 3D atlas painter, including
+    // their ordered equipment, even when the camera hasn't moved a tick.
+    fp3d_materials::set_tileset( set, renderer );
+    const auto painted = [&]( const fp3d_snapshot::sprite &image ) {
+        auto texture = fp3d_materials::item_icon( image, false );
+        REQUIRE( texture );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), texture.get() ) );
+        SDL_Surface_Ptr frame( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+        REQUIRE( frame );
+        return std::string( static_cast<const char *>( frame->pixels ), frame->pitch * frame->h );
+    };
+    auto cached = scene;
+    auto before = draw( true );
+    const auto check_change = [&]() {
+        const auto after = draw( true );
+        const auto fresh = capture_peer_scene( view, view.players, true );
+        REQUIRE( fresh.sprites.size() == 2 );
+        for( int i : { 0, 1 } ) {
+            CAPTURE( i, pack );
+            CHECK( before[i].compare( after[i] ) != 0 );
+            const auto &image = fresh.sprites[i];
+            CHECK( painted( cached.sprites[i] ).compare( painted( image ) ) != 0 );
+            const Character &who = image.is_avatar ? static_cast<const Character &>( player ) : other;
+            auto local = image;
+            local.overlays = who.get_overlay_ids();
+            CHECK( painted( local ).compare( painted( image ) ) == 0 );
+        }
+        bool changed = false;
+        CHECK( update_peer_offsets( cached, view, view.players, &changed ) );
+        CHECK( changed );
+        for( int i : { 0, 1 } ) {
+            CHECK( cached.sprites[i].overlays == fresh.sprites[i].overlays );
+        }
+        CHECK_FALSE( update_peer_offsets( cached, view, view.players, &changed ) );
+        CHECK_FALSE( changed );
+        before = after;
+    };
+    REQUIRE( player.wear_item( item( itype_id( "jacket_leather" ) ), false ) );
+    REQUIRE( other.wear_item( item( itype_id( "jacket_jean" ) ), false ) );
+    check_change();
+    REQUIRE( player.wear_item( item( itype_id( "backpack" ) ), false ) );
+    REQUIRE( other.wear_item( item( itype_id( "helmet_army" ) ), false ) );
+    check_change();
+    player.set_wielded_item( item( itype_id( "fire_ax" ) ) );
+    other.set_wielded_item( item( itype_id( "halberd" ) ) );
+    check_change();
+    if( const char *path = std::getenv( "CDDA_TEST_GEAR_BMP" ) ) {
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+    player.set_wielded_item( item( itype_id( "crowbar" ) ) );
+    other.set_wielded_item( item( itype_id( "katana" ) ) );
+    check_change();
+    player.get_wielded_item().remove_item();
+    other.get_wielded_item().remove_item();
+    check_change();
+
+    // The host hides gun brands and has supplied an unusable portrait.
+    // Check both local preferences against the same reliable appearance.
+    item pistol( itype_id( "m1911" ) );
+    pistol.set_itype_variant( "m1911_MEU" );
+    player.set_wielded_item( pistol );
+    std::ostringstream packet;
+    {
+        const override_option hide_on_host( "SHOW_GUN_VARIANTS", "false" );
+        JsonOut out( packet );
+        out.start_object();
+        out.member( "tick", 1 );
+        out.member( "version", 1 );
+        out.member( "players" );
+        out.start_array();
+        out.start_object();
+        out.member( "id", 1 );
+        out.member( "name", "Guest" );
+        out.member( "x", .5 );
+        out.member( "y", .5 );
+        out.member( "z", 0 );
+        out.member( "left", false );
+        player_outfit::capture( player ).write_changes( out, nullptr );
+        out.end_object();
+        out.end_array();
+        out.end_object();
+    }
+    for( bool variants : { false, true } ) {
+        const override_option preference( "SHOW_GUN_VARIANTS", variants ? "true" : "false" );
+        peer_view client;
+        client.inventory = std::make_shared<inventory_snapshot>();
+        client.inventory->portrait_layers = { "unavailable_host_sprite" };
+        REQUIRE( client.apply_poses( packet.str() ) );
+        REQUIRE( client.players.front().outfit );
+        const auto &portrait = client.inventory->portrait_layers;
+        REQUIRE( portrait == tilecontext->peer_layers( player ) );
+        CHECK( portrait.back() == ( variants ? "overlay_wielded_m1911_var_m1911_MEU" :
+                                    "overlay_wielded_m1911" ) );
+        const auto updated = capture_peer_scene( client, client.players, false );
+        REQUIRE( updated.sprites.size() == 1 );
+        const auto &display = updated.sprites.front();
+        REQUIRE_FALSE( display.overlays.empty() );
+        CHECK( display.overlays.back().second == ( variants ? "m1911_MEU" : "" ) );
+        CHECK( fp3d_materials::resolve_overlay( *set, false, "wielded_m1911",
+                display.overlays.back().second ) == set->find_tile_type( portrait.back() ) );
+    }
+}
+
+TEST_CASE( "guest_draws_player_and_npc_hair_from_local_tiles", "[.][mp_hair_tiles][mp_gear_tiles]" )
+{
+    with_guest_tiles( check_character_tiles );
+}
+
+static void check_world_tiles( const SDL_Surface_Ptr &surface, const SDL_Renderer_Ptr &renderer,
+                               const std::shared_ptr<const tileset> &set, const std::string &pack,
+                               const char * )
+{
+    using namespace fp3d_multiplayer;
+    CAPTURE( pack );
+    const override_option styles( "SHOW_GUN_VARIANTS", "true" );
+    restore_on_out_of_scope restore_peer( peer_view::presented );
+    peer_view view;
+    view.death_tick = 1;
+    view.zoom = 48;
+    auto &self = view.players.emplace_back();
+    self.id = 1;
+    self.x = self.y = .5;
+    self.layers = { "player_male" };
+    for( int x : { -1, 0, 1 } ) {
+        auto &cell = view.terrain.cells[{ x, 0 }];
+        cell.first = "t_floor";
+        cell.light = lit_level::LIT;
+    }
+    auto &target = view.terrain.cells.at( { 1, 0 } );
+    const auto draw = [&]() {
+        ++view.terrain.version;
+        view.pose_time = view.creature_time = std::chrono::steady_clock::now();
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui::NewFrame();
+        view.draw( "" );
+        ImGui::Render();
+        ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+        SDL_RenderPresent( renderer.get() );
+        const int size = tilecontext->get_tile_width() * view.zoom / 16;
+        const int x = ( surface->w + size ) / 2;
+        REQUIRE( size > 0 );
+        REQUIRE( x + size <= surface->w );
+        REQUIRE( size <= surface->h / 2 );
+        std::string pixels;
+        for( int y = surface->h / 2 - size; y < ( surface->h + size ) / 2; ++y ) {
+            pixels.append( static_cast<const char *>( surface->pixels ) + y * surface->pitch + x * 4, size * 4 );
+        }
+        return pixels;
+    };
+    const auto empty = draw();
+    target.item = "xs_boots";
+    const auto boots = draw();
+    CHECK( boots.compare( empty ) != 0 );
+    target.item = "boots";
+    CHECK( draw().compare( boots ) == 0 );
+    target.item = "m1911";
+    const auto standard = draw();
+    target.item_variant = "m1911_MEU";
+    const auto variant = draw();
+    CHECK( standard.compare( variant ) != 0 );
+    const auto scene = capture_peer_scene( view, view.players, false );
+    const auto weapon = std::find_if( scene.sprites.begin(), scene.sprites.end(), []( const auto &s ) {
+        return s.kind == fp3d_snapshot::sprite_kind::item;
+    } );
+    REQUIRE( weapon != scene.sprites.end() );
+    const auto *style = set->find_tile_type( "m1911_var_m1911_MEU" );
+    REQUIRE( style );
+    CHECK( fp3d_materials::resolve_sprite( *set, *weapon, SPRING ) == style );
+    target.item_variant.clear();
+    target.item = "m1911_var_m1911_MEU";
+    CHECK( draw().compare( variant ) == 0 );
+    target.item.clear();
+
+    fp3d_materials::set_tileset( set, renderer );
+    const auto icon = [&]( const fp3d_vehicle::part_view &part ) {
+        auto texture = fp3d_materials::vehicle_icon( part );
+        REQUIRE( texture );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), texture.get() ) );
+        SDL_Surface_Ptr frame( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+        REQUIRE( SDL_SetRenderTarget( renderer.get(), nullptr ) );
+        REQUIRE( frame );
+        return std::string( static_cast<const char *>( frame->pixels ), frame->pitch * frame->h );
+    };
+    std::string closed;
+    for( const auto state : { peer_tile::part_state::normal, peer_tile::part_state::open,
+                              peer_tile::part_state::broken } ) {
+        const std::string suffix = state == peer_tile::part_state::normal ? "" :
+                                   state == peer_tile::part_state::open ? "_open" : "_broken";
+        CAPTURE( suffix );
+        target.vehicle = "vp_door#front";
+        target.vehicle_state = state;
+        const auto pixels = draw();
+        CHECK( pixels.compare( empty ) != 0 );
+        target.vehicle_state = peer_tile::part_state::normal;
+        target.vehicle = "vp_door_front" + suffix;
+        CHECK( pixels.compare( draw() ) == 0 );
+        if( suffix.empty() ) {
+            closed = pixels;
+        } else {
+            CHECK( pixels.compare( closed ) != 0 );
+        }
+        fp3d_vehicle::part_view door;
+        door.id = "door";
+        door.variant = "front";
+        door.open = state == peer_tile::part_state::open;
+        door.broken = state == peer_tile::part_state::broken;
+        fp3d_vehicle::part_view reference;
+        reference.id = "door_front" + suffix;
+        CHECK( icon( door ).compare( icon( reference ) ) == 0 );
+    }
+    target.vehicle.clear();
+    auto &mount = view.creatures[5];
+    mount.id = 5;
+    mount.x = 1.5;
+    mount.y = .5;
+    mount.layers = { "mon_horse" };
+    const auto standing = draw();
+    mount.effects = { "ridden" };
+    const auto ridden = draw();
+    CHECK( standing.compare( ridden ) != 0 );
+    mount.effects.clear();
+    mount.layers = { "rid_mon_horse" };
+    CHECK( draw().compare( ridden ) == 0 );
+    if( const char *path = std::getenv( "CDDA_TEST_WORLD_BMP" ) ) {
+        mount.layers = { "mon_horse" };
+        mount.effects = { "ridden" };
+        auto &door = view.terrain.cells.at( { -1, 0 } );
+        door.vehicle = "vp_door#front";
+        door.vehicle_state = peer_tile::part_state::open;
+        auto &floor = view.terrain.cells[{ 0, -1 }];
+        floor.first = "t_floor";
+        floor.light = lit_level::LIT;
+        floor.item = "m1911";
+        floor.item_variant = "m1911_MEU";
+        draw();
+        CHECK( SDL_SaveBMP( surface.get(), path ) );
+    }
+}
+
+TEST_CASE( "guest_world_tiles_match_resolved_styles_and_states", "[.][mp_world_tiles]" )
+{
+    with_guest_tiles( check_world_tiles );
+}
+
 TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tiles]" )
 {
     using namespace fp3d_multiplayer;
@@ -827,10 +1343,10 @@ TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tile
     ImGui::GetIO().DisplaySize = ImVec2( 512, 256 );
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui::NewFrame();
-    const auto art = [&]( const std::string &name ) {
+    const auto art = [&]( const std::string &name, lit_level light = lit_level::LIT ) {
         auto &list = *ImGui::GetBackgroundDrawList();
         const int first = list.VtxBuffer.Size;
-        tilecontext->draw_peer_tile( list, name, 0, 0, 32, false, lit_level::LIT, false );
+        tilecontext->draw_peer_tile( list, name, 0, 0, 32, false, light, false );
         REQUIRE( list.VtxBuffer.Size >= first + 4 );
         int cmd = list.CmdBuffer.Size - 1;
         while( cmd >= 0 && !list.CmdBuffer[cmd].ElemCount ) {
@@ -861,6 +1377,8 @@ TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tile
     std::string bleed_id;
     REQUIRE( tilecontext->find_overlay_looks_like( true, "effect_bleed", "", bleed_id ) );
     const auto bleed = art( bleed_id );
+    // An actor permitted ahead of the map has no current terrain light sample.
+    const auto dim_bleed = art( bleed_id, lit_level::LOW );
     const auto revive = art( "zombie_revival_indicator" );
     ImGui::Render();
     peer_view view;
@@ -891,9 +1409,10 @@ TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tile
     actor.speed = 100;
     actor.max_health = 100;
     actor.hit_bar = true;
-    const auto draw = [&]( bool icons, bool visible ) {
+    const auto draw = [&]( bool icons, bool visible, bool map_behind = false ) {
         show_creature_overlay_icons = icons;
-        floor.remembered = body.remembered = !visible;
+        floor.remembered = !visible || map_behind;
+        body.remembered = !visible;
         view.pose_time = view.creature_time = std::chrono::steady_clock::now();
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui::NewFrame();
@@ -907,17 +1426,17 @@ TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tile
         for( const auto *list : data->CmdLists ) {
             for( const auto &cmd : list->CmdBuffer ) {
                 saw_alert |= cmd.GetTexID() == alert;
-                saw_bleed |= cmd.GetTexID() == bleed;
+                saw_bleed |= cmd.GetTexID() == ( map_behind ? dim_bleed : bleed );
                 saw_revive |= cmd.GetTexID() == revive;
             }
             for( const auto &v : list->VtxBuffer ) {
                 saw_bar |= v.col == IM_COL32( 237, 163, 62, 255 );
             }
         }
-        CHECK( saw_alert == ( icons && visible ) );
+        CHECK( saw_alert == ( icons && visible && !actor.outfit ) );
         CHECK( saw_bleed == ( icons && visible ) );
         CHECK( saw_revive == visible );
-        CHECK( saw_bar == visible );
+        CHECK( saw_bar == ( visible && !actor.outfit ) );
         ImGui_ImplSDLRenderer3_RenderDrawData( data, renderer.get() );
         SDL_RenderPresent( renderer.get() );
         return data->TotalVtxCount;
@@ -944,6 +1463,64 @@ TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tile
     CHECK( draw( false, true ) > still );
     const override_option frozen( "FP3D_CREATURE_ANIMATION", "false" );
     CHECK( draw( false, true ) == still );
+    // A vehicle may carry the viewer beyond the reliable map between updates.
+    const auto rider = [&]( bool visible ) {
+        draw( true, visible, true );
+        const auto scene = capture_peer_scene( view, view.players, true );
+        CHECK( std::any_of( scene.sprites.begin(), scene.sprites.end(), []( const auto &s ) {
+            return s.id == "mon_zombie";
+        } ) == visible );
+        CHECK_FALSE( view.creature_sprite_visible( actor ) );
+        CHECK( floor.remembered );
+    };
+    view.terrain.vehicle_tick = 23;
+    view.creature_tick = 24;
+    rider( false );
+    self.flags = peer_pose::passenger;
+    rider( true );
+    view.terrain.vehicle_tick = 24;
+    rider( false );
+    self.flags = peer_pose::driving;
+    actor.motion_tick = 25;
+    rider( true );
+    actor.z = 1;
+    rider( false );
+    actor.z = 0;
+    self.flags = 0;
+    // A clothed NPC has both an outfit and a separate public effects list.
+    actor.outfit.emplace();
+    actor.outfit->base = "npc_male";
+    actor.outfit->male = true;
+    actor.layers = { "npc_male" };
+    actor.stance = "neutral";
+    actor.sees_player = false;
+    actor.attitude.clear();
+    draw( true, true );
+    draw( false, true );
+    draw( true, false );
+    // An old player sample must disappear along with its overlays, even
+    // before the next roster arrives. It can be drawn again on reacquisition.
+    auto &mate = view.players.emplace_back();
+    mate.id = 42;
+    mate.layers = { "player_female" };
+    mate.x = 1.5;
+    mate.y = .5;
+    mate.attack_progress = .5f;
+    const auto teammate = [&]( bool seen, bool visible ) {
+        draw( false, seen );
+        CHECK( view.players.size() == 2 );
+        CHECK( view.remote_bars.size() == ( visible ? 1u : 0u ) );
+        const auto scene = capture_peer_scene( view, view.players, false );
+        CHECK( std::any_of( scene.sprites.begin(), scene.sprites.end(), []( const auto &s ) {
+            return s.creature_entity_id == 42;
+        } ) == visible );
+    };
+    teammate( true, true );
+    teammate( false, false );
+    mate.z = 1;
+    teammate( true, false );
+    mate.z = 0;
+    teammate( true, true );
 }
 
 TEST_CASE( "guest_pixel_effects_use_visible_host_samples_and_local_options", "[peer_pixels]" )
@@ -2242,6 +2819,59 @@ TEST_CASE( "modern_hud_live_preview_draws_all_panels_on_white", "[.][modern_hud_
         }
     }
     CHECK( accent_found );
+    const auto *effects = find_widget( initial, panel::effects );
+    REQUIRE( effects );
+    const auto &column = effects->bounds;
+    const auto has_ink = [&]( int top, int bottom, world_panel_style::rgb ink ) {
+        for( int y = top; y < bottom; ++y ) {
+            // Skip each icon so a red bleed sprite cannot satisfy the warning check.
+            for( int x = column.x + column.h / 2 + 4; x < column.x + column.w; ++x ) {
+                if( matches( x, y, ink ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const SDL_Color danger = curses_color_to_SDL( c_light_red );
+    const int split = column.y + column.h / 2;
+    CHECK( has_ink( column.y, split, { danger.r, danger.g, danger.b } ) );
+    CHECK( has_ink( split, column.y + column.h, { 235, 232, 224 } ) );
+    // Preview contains a normal message and a warning. Both must bypass
+    // the menu tints even when the same glyphs were just drawn in the HUD.
+    const auto *log = find_widget( initial, panel::log );
+    REQUIRE( log );
+    const auto &log_box = log->bounds;
+    for( const nc_color ink : { c_white, c_yellow } ) {
+        const SDL_Color native = curses_color_to_SDL( ink );
+        bool found = false;
+        for( int y = log_box.y + 1; y < log_box.y + log_box.h - 1 && !found; ++y ) {
+            for( int x = log_box.x + 1; x < log_box.x + log_box.w - 1; ++x ) {
+                if( matches( x, y, { native.r, native.g, native.b } ) ) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        CHECK( found );
+    }
+    for( const int percent : { 0, 100 } ) {
+        const override_option opacity( "FP3D_HUD_TRANSPARENCY", std::to_string( percent ) );
+        const auto view = render_preview( draft );
+        image = capture( view );
+        const auto expected = percent == 0 ? world_panel_style::surface :
+                              world_panel_style::rgb{ 255, 255, 255 };
+        for( panel id : { panel::mission, panel::status, panel::log, panel::hotbar, panel::chat } ) {
+            CAPTURE( percent, fp3d_hud_layout::label( id ) );
+            const auto *widget = find_widget( view, id );
+            REQUIRE( widget );
+            const auto &box = widget->bounds;
+            CHECK( matches( box.x + box.w - 4, box.y + 3, expected ) );
+            if( id == panel::hotbar ) {
+                CHECK( matches( box.x + 2, box.y, world_panel_style::accent ) );
+            }
+        }
+    }
     layout taller;
     taller.set_scale( panel::mission, 150 );
     taller.set_scale( panel::time, 50 );

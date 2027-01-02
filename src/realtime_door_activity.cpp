@@ -71,18 +71,27 @@ bool fixed_pickup_storage( const map &area, const tripoint_bub_ms &tile )
     if( !area.inbounds( tile ) ) {
         return false;
     }
-    const bool furniture = area.has_furn( tile );
-    if( furniture && area.furn( tile )->has_flag( ter_furn_flag::TFLAG_CONTAINER ) ) {
+    return fixed_pickup_storage( area.ter( tile ).obj(),
+                                 area.has_furn( tile ) ? &area.furn( tile ).obj() : nullptr,
+                                 get_creature_tracker().continuous_projection() );
+}
+
+bool fixed_pickup_storage( const ter_t &terrain, const furn_t *furniture, bool continuous )
+{
+    if( furniture && furniture->has_flag( ter_furn_flag::TFLAG_CONTAINER ) ) {
         return true;
     }
-    if( !get_creature_tracker().continuous_projection() || !area.can_put_items_ter_furn( tile ) ) {
+    const auto blocked = []( const map_data_common_t &surface ) {
+        return surface.has_flag( ter_furn_flag::TFLAG_NOITEM ) ||
+               surface.has_flag( ter_furn_flag::TFLAG_SEALED );
+    };
+    if( !continuous || blocked( terrain ) || ( furniture && blocked( *furniture ) ) ) {
         return false;
     }
     // Plain shelves have PLACE_ITEM but no CONTAINER. Terrain must have
     // both flags so ordinary floors and special examine actions stay intact.
     const map_data_common_t &fixture = furniture ?
-                                       static_cast<const map_data_common_t &>( area.furn( tile ).obj() ) :
-                                       area.ter( tile ).obj();
+                                      static_cast<const map_data_common_t &>( *furniture ) : terrain;
     return fixture.has_flag( ter_furn_flag::TFLAG_PLACE_ITEM ) && fixture.max_volume > 0_ml &&
            ( furniture || fixture.has_flag( ter_furn_flag::TFLAG_CONTAINER ) ) &&
            ( fixture.has_examine( iexamine::none ) || fixture.has_examine( iexamine::invalid ) );

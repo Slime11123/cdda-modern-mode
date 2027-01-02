@@ -124,6 +124,8 @@ struct combat_intent {
     std::optional<double> aim_camera_pitch_degrees;
     // A sprite click must never silently retarget to another nearby monster.
     entity_id melee_target;
+    // A single targeted mutation press, never a held weapon or an item supplied by a client.
+    std::string ranged_mutation;
 };
 
 struct player_command {

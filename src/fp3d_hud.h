@@ -144,6 +144,12 @@ struct data {
     struct effect_icon {
         std::string tile_id;
         std::string label;
+        // HUD-only indicator, independent of the selected tileset.
+        static constexpr const char *hostile_id = "hud_hostile_nearby";
+        static effect_icon hostile();
+        bool is_hostile_alert() const {
+            return tile_id == hostile_id;
+        }
     };
     std::vector<effect_icon> effect_icons;
     // Head, torso, left/right arm, left/right leg, in front-view anatomical order.
@@ -152,7 +158,7 @@ struct data {
 };
 data capture( avatar &you );
 data capture_peer( avatar &you );
-std::vector<std::string> warning_rows( const data &hud, int columns );
+std::vector<std::string> warning_rows( const data &hud, int columns, bool effects_hidden = false );
 std::vector<data::message_entry> message_rows( const std::vector<data::message_entry> &messages,
         int columns, int rows );
 std::string area_name( const tripoint_abs_ms &position );

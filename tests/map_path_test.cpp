@@ -33,6 +33,46 @@ static void clear_map_caches( map &m )
 }
 
 #if defined(ENABLE_FP3D)
+TEST_CASE( "shared_windows_follow_doors_and_furniture_in_both_directions",
+           "[mp_objects][mp_region][mp_route_boundary]" )
+{
+    clear_map();
+    map &primary = get_map();
+    const auto where = primary.get_abs( tripoint_bub_ms( 116, 60, 0 ) );
+    const auto region = realtime::region_for( primary, where + point( 40, 0 ) );
+    REQUIRE( region );
+    REQUIRE( region->inbounds( where ) );
+    const auto home = primary.get_bub( where );
+    const auto away = region->get_bub( where );
+    REQUIRE( home != away );
+    for( int dx = -2; dx <= 2; ++dx ) {
+        primary.ter_set( home + point( dx, 0 ), ter_id( "t_pavement" ) );
+        primary.furn_set( home + point( dx, 0 ), furn_id( "f_null" ) );
+    }
+    const auto check = [&]( map &area, bool blocked ) {
+        const auto p = area.get_bub( where );
+        CAPTURE( p, blocked );
+        area.build_map_cache( 0, true );
+        const auto &cache = area.get_pathfinding_cache_ref( 0 );
+        CHECK( cache.special[p.x()][p.y()].is_set( PathfindingFlag::Obstacle ) == blocked );
+        CHECK( area.sees( p + point::west, p + point::east, -1 ) == !blocked );
+    };
+    // Warm both caches. Do not force a refresh or switch the global map.
+    check( primary, false );
+    check( *region, false );
+    region->ter_set( away, ter_id( "t_door_c" ) );
+    check( primary, true );
+    check( *region, true );
+    primary.ter_set( home, ter_id( "t_door_o" ) );
+    check( *region, false );
+    primary.ter_set( home, ter_id( "t_pavement" ) );
+    primary.furn_set( home, furn_id( "f_locker" ) );
+    check( primary, true );
+    check( *region, true );
+    region->furn_set( away, furn_id( "f_null" ) );
+    check( primary, false );
+}
+
 TEST_CASE( "single_storey_region_rejects_unloaded_floors_without_recursion",
            "[pathfinding][mp_region][mp_route_boundary]" )
 {

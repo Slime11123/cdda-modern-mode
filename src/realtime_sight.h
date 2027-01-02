@@ -9,6 +9,8 @@
 class map;
 class Character;
 class Creature;
+struct ter_t;
+struct furn_t;
 
 namespace realtime
 {
@@ -32,6 +34,7 @@ bool sees_tile( const Character &viewer, const map &area, const tripoint_bub_ms 
 bool sees_creature_sprite( const Character &viewer, const map &area, const Creature &actor );
 // Fixed storage has its own pickup panel, including when it is empty.
 bool fixed_pickup_storage( const map &area, const tripoint_bub_ms &tile );
+bool fixed_pickup_storage( const ter_t &terrain, const furn_t *furniture, bool continuous );
 // A nearby storage fixture may be in sight but below the map lighting threshold.
 bool can_inspect_dim_storage( const Character &viewer, const map &area, const tripoint_bub_ms &tile );
 bool sees_interaction_tile( const Character &viewer, const map &area, const tripoint_bub_ms &tile );

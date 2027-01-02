@@ -2,6 +2,47 @@
 // Use a second, migratable lobby. It never supplies game peers, room codes,
 // player IDs for saves, or permissions.
 constexpr char status_key[] = "cdda_status_v1";
+static_assert( EOS_LOBBY_MAX_LOBBY_MEMBERS == directory_pages::page_size );
+
+void finish_directory_scan()
+{
+    if( state.directory_scan ) {
+        state.api.EOS_LobbySearch_Release( std::exchange( state.directory_scan, nullptr ) );
+    }
+    state.scanning_from.clear();
+}
+
+void EOS_CALL directory_scanned( const EOS_LobbySearch_FindCallbackInfo *event )
+{
+    auto &d = state.hall;
+    if( !state.directory_scan || directory_name.empty() || d.id.empty() ||
+        state.scanning_from != d.id ) {
+        finish_directory_scan();
+        return;
+    }
+    directory_pages::cache::pages found;
+    if( event->ResultCode == EOS_EResult::EOS_Success ) {
+        visit_results( state.directory_scan, [&]( EOS_HLobbyDetails details, const auto *info ) {
+            if( !info->LobbyId || !info->BucketId || std::strcmp( info->BucketId, directory_pages::bucket ) != 0 ||
+                d.id == info->LobbyId || !directory_pages::valid_page( info->LobbyId ) ||
+                info->MaxMembers > directory_pages::page_size || info->AvailableSlots >= info->MaxMembers ) {
+                return;
+            }
+            directory_pages::snapshot chunks;
+            for( size_t i = 0; i < chunks.size(); ++i ) {
+                chunks[i] = attribute( details, directory_pages::key( i ).c_str(), nullptr );
+            }
+            found.emplace( info->LobbyId, directory_pages::unpack( chunks,
+                           info->MaxMembers - info->AvailableSlots ) );
+        } );
+    }
+    const auto now = clock_type::now();
+    if( event->ResultCode == EOS_EResult::EOS_Success || event->ResultCode == EOS_EResult::EOS_NotFound ) {
+        d.pages.replace( std::move( found ), now );
+        d.pages.merge( roster, d.id, now );
+    }
+    finish_directory_scan();
+}
 
 void directory_retry( EOS_EResult result )
 {
@@ -26,6 +67,7 @@ void directory_entered( EOS_EResult result, const char *id )
         return;
     }
     d.id = id;
+    state.scanning_from.clear();
     d.busy = false;
     d.next = {};
     d.sent.clear();
@@ -48,7 +90,7 @@ void EOS_CALL directory_joined( const EOS_Lobby_JoinLobbyByIdCallbackInfo *data 
     create.LocalUserId = state.local;
     create.MaxLobbyMembers = EOS_LOBBY_MAX_LOBBY_MEMBERS;
     create.PermissionLevel = EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
-    create.BucketId = "cdda-modern-directory-v1";
+    create.BucketId = directory_pages::bucket;
     create.LobbyId = state.hall.target.c_str();
     create.bEnableJoinById = EOS_TRUE;
     create.bDisableHostMigration = EOS_FALSE;
@@ -58,17 +100,21 @@ void EOS_CALL directory_joined( const EOS_Lobby_JoinLobbyByIdCallbackInfo *data 
 void EOS_CALL directory_updated( const EOS_Lobby_UpdateLobbyCallbackInfo *data )
 {
     auto &d = state.hall;
+    if( d.id.empty() || ( data->LobbyId && *data->LobbyId && d.id != data->LobbyId ) ) {
+        return;
+    }
     if( data->ResultCode != EOS_EResult::EOS_Success && data->ResultCode != EOS_EResult::EOS_NoChange ) {
         directory_retry( data->ResultCode );
         return;
     }
     d.busy = false;
     d.sent = d.sending;
+    d.sent_page = std::move( d.sending_page );
     d.next = {};
     roster.retrying = false;
 }
 
-void publish_directory( const std::string &value )
+void publish_directory( const std::string &value, directory_pages::snapshot page )
 {
     auto &d = state.hall;
     EOS_Lobby_UpdateLobbyModificationOptions options{};
@@ -79,6 +125,7 @@ void publish_directory( const std::string &value )
     auto result = state.api.EOS_Lobby_UpdateLobbyModification( state.lobby, &options, &change );
     if( result == EOS_EResult::EOS_Success ) {
         d.sending = value;
+        d.sending_page = std::move( page );
         EOS_Lobby_AttributeData data{};
         data.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
         data.Key = status_key;
@@ -89,7 +136,24 @@ void publish_directory( const std::string &value )
         add.Attribute = &data;
         // EOS private attributes are only readable by the publishing user.
         add.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC;
-        result = state.api.EOS_LobbyModification_AddMemberAttribute( change, &add );
+        if( d.sent != value ) {
+            result = state.api.EOS_LobbyModification_AddMemberAttribute( change, &add );
+        }
+        if( d.owner ) {
+            EOS_LobbyModification_AddAttributeOptions publish{};
+            publish.ApiVersion = EOS_LOBBYMODIFICATION_ADDATTRIBUTE_API_LATEST;
+            publish.Visibility = EOS_ELobbyAttributeVisibility::EOS_LAT_PUBLIC;
+            publish.Attribute = &data;
+            for( size_t i = 0; i < d.sending_page.size() && result == EOS_EResult::EOS_Success; ++i ) {
+                if( d.sent_page[i] == d.sending_page[i] ) {
+                    continue;
+                }
+                const auto key = directory_pages::key( i );
+                data.Key = key.c_str();
+                data.Value.AsUtf8 = d.sending_page[i].c_str();
+                result = state.api.EOS_LobbyModification_AddAttribute( change, &publish );
+            }
+        }
         if( result == EOS_EResult::EOS_Success ) {
             EOS_Lobby_UpdateLobbyOptions update{};
             update.ApiVersion = EOS_LOBBY_UPDATELOBBY_API_LATEST;
@@ -136,12 +200,15 @@ bool read_directory()
             players.push_back( { fp3d_ui::text( "Player", "玩家" ), activity::syncing, false } );
         }
     }
+    EOS_LobbyDetails_GetLobbyOwnerOptions owner{};
+    owner.ApiVersion = EOS_LOBBYDETAILS_GETLOBBYOWNER_API_LATEST;
+    d.owner = state.api.EOS_LobbyDetails_GetLobbyOwner( details, &owner ) == state.local;
+    if( !d.owner ) {
+        d.sent_page = {};
+    }
     state.api.EOS_LobbyDetails_Release( details );
     if( present ) {
-        std::stable_sort( players.begin(), players.end(), []( const auto &a, const auto &b ) {
-            return a.self != b.self ? a.self : a.name < b.name;
-        } );
-        roster.players = std::move( players );
+        d.pages.update_local( roster, d.id, std::move( players ), clock_type::now() );
     }
     return present;
 }
@@ -175,7 +242,7 @@ void tick_directory( clock_type::time_point now )
     }
     d.next = now + 1s;
     if( d.id.empty() ) {
-        d.target = "cddamodernstatusv1p" + std::to_string( d.page );
+        d.target = directory_pages::prefix + std::to_string( d.page );
         EOS_Lobby_JoinLobbyByIdOptions options{};
         options.ApiVersion = EOS_LOBBY_JOINLOBBYBYID_API_LATEST;
         options.LocalUserId = state.local;
@@ -184,7 +251,7 @@ void tick_directory( clock_type::time_point now )
         state.api.EOS_Lobby_JoinLobbyById( state.lobby, &options, nullptr, directory_joined );
         return;
     }
-    // Copy the SDK's local snapshot, not a remote search. Publish only on change.
+    // Only local membership can be republished. Never feed a merged roster back to EOS.
     if( !read_directory() ) {
         if( ++d.misses >= 3 ) {
             d = {};
@@ -194,8 +261,18 @@ void tick_directory( clock_type::time_point now )
         return;
     }
     d.misses = 0;
+    // Only the title displays remote pages. Keep publishing in every game mode.
+    if( playing == activity::online && !state.directory_scan && now >= d.scan_after ) {
+        d.scan_after = now + 10s;
+        state.scanning_from = d.id;
+        if( !search_bucket( state.directory_scan, directory_pages::bucket, directory_scanned ) ) {
+            finish_directory_scan();
+        }
+    }
     const auto value = encode_status( directory_name, playing );
-    if( d.sent != value ) {
-        publish_directory( value );
+    auto page = d.owner ? directory_pages::pack( d.pages.local, value ) : directory_pages::snapshot{};
+    if( d.sent != value || ( now >= d.publish_after && d.sent_page != page ) ) {
+        d.publish_after = now + 2s;
+        publish_directory( value, std::move( page ) );
     }
 }

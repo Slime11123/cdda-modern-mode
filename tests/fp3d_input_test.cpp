@@ -1,4 +1,6 @@
 #include "fp3d_input.h"
+#include "fp3d_compositor.h"
+#include "fp3d_peer_view.h"
 #include "fp3d_survival_guide.h"
 #include "fp3d_guest.h"
 #include "modern_2d_camera.h"
@@ -7,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include "cached_options.h"
+#include "creature_tracker.h"
 #include "cata_catch.h"
 #include "cata_scope_helpers.h"
 #include "fp3d_performance.h"
@@ -937,6 +940,75 @@ TEST_CASE( "fp3d_hotbar_and_modifier_commands_are_independent", "[fp3d][input]" 
                                 input_event( MouseInput::ScrollWheelDown, input_event_t::mouse ), 0 ) == "FP3D_SLOT_NEXT" );
     CHECK( fp3d_input::resolve( fp3d_input::mode::original_2d,
                                 input_event( '1', input_event_t::keyboard_code ), 0 ).empty() );
+}
+
+TEST_CASE( "modern_turn_inspection_respects_profiles_and_real_time", "[fp3d][turn_inspect]" )
+{
+    restore_on_out_of_scope restore_manager( inp_mngr );
+    inp_mngr = input_manager();
+    inp_mngr.init();
+    using fp3d_input::mode;
+    const input_event look( SDLK_X, input_event_t::keyboard_code );
+    const input_event nearby( SDLK_V, input_event_t::keyboard_code );
+    const input_event shifted( { keymod_t::shift }, SDLK_V, input_event_t::keyboard_code );
+    const input_event insert( { keymod_t::alt }, SDLK_V, input_event_t::keyboard_code );
+    const input_event paste( { keymod_t::ctrl }, SDLK_V, input_event_t::keyboard_code );
+    const auto original = get_default_mode_input_context();
+    CHECK( original.input_to_action( look ) == "look" );
+    CHECK( original.input_to_action( nearby ) == "insert" );
+    CHECK( original.input_to_action( shifted ) == "listitems" );
+    CHECK( fp3d_input::resolve( mode::original_2d, nearby, 0 ).empty() );
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    on_out_of_scope restore_tracker( [&] { tracker.set_continuous_projection( previous ); } );
+    tracker.set_continuous_projection( false );
+    for( const auto profile : { mode::modern_2d, mode::first_person_3d } ) {
+        for( const bool driving : { false, true } ) {
+            CHECK( fp3d_input::resolve( profile, look, 90, driving ) == "look" );
+            CHECK( fp3d_input::resolve( profile, nearby, 90, driving ) == "listitems" );
+            CHECK( fp3d_input::resolve( profile, insert, 90, driving ) == "insert" );
+            CHECK( fp3d_input::resolve( profile, paste, 90, driving ).empty() );
+            CHECK( fp3d_input::resolve( profile, shifted, 90, driving ).empty() );
+        }
+        CHECK( fp3d_input::resolve( profile, input_event( 'v', input_event_t::keyboard_char ), 0 ) ==
+               "listitems" );
+    }
+    if( fp3d_compositor::requested() ) {
+        const auto previous_mode = fp3d_compositor::controls();
+        on_out_of_scope restore_controls( [&]() {
+            fp3d_compositor::apply_modes( previous_mode == mode::first_person_3d,
+                                          previous_mode != mode::original_2d );
+        } );
+        input_context inspection( "LOOK" );
+        inspection.register_action( "LIST_ITEMS" );
+        const input_event inside( 'v', input_event_t::keyboard_char );
+        fp3d_compositor::apply_modes( false, false );
+        CHECK( inspection.input_to_action( inside ) != "LIST_ITEMS" );
+        CHECK( inspection.input_to_action( shifted ) == "LIST_ITEMS" );
+        fp3d_compositor::apply_modes( false, true );
+        CHECK( inspection.input_to_action( inside ) == "LIST_ITEMS" );
+        CHECK( inspection.input_to_action( nearby ) == "LIST_ITEMS" );
+        CHECK( inspection.input_to_action( paste ) != "LIST_ITEMS" );
+        tracker.set_continuous_projection( true );
+        CHECK( inspection.input_to_action( inside ) != "LIST_ITEMS" );
+        tracker.set_continuous_projection( false );
+    }
+    {
+        // A guest renderer must not open a local map from a peer snapshot.
+        using fp3d_multiplayer::peer_view;
+        peer_view client;
+        restore_on_out_of_scope restore_peer( peer_view::presented );
+        peer_view::presented = &client;
+        for( const auto profile : { mode::modern_2d, mode::first_person_3d } ) {
+            CHECK( fp3d_input::resolve( profile, look, 0 ).empty() );
+            CHECK( fp3d_input::resolve( profile, nearby, 0 ).empty() );
+        }
+    }
+    tracker.set_continuous_projection( true );
+    for( const auto profile : { mode::modern_2d, mode::first_person_3d } ) {
+        CHECK( fp3d_input::resolve( profile, look, 0 ).empty() );
+        CHECK( fp3d_input::resolve( profile, nearby, 0 ).empty() );
+    }
 }
 
 TEST_CASE( "fp3d_map_intent_reaches_the_native_world_dispatcher", "[fp3d][input][map_dispatch]" )

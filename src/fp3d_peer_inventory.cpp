@@ -1902,7 +1902,7 @@ static bool start_document( avatar &viewer, const item_location &reader,
     if( offer.action == EF_READ ) {
         auto book = offer.file;
         return readable_ebook( viewer, reader, offer.other, book ) &&
-               viewer.read( book, reader, offer.until_level );
+               realtime::start_reading( viewer, book, reader, offer.goal );
     }
     if( offer.recipe ) {
         viewer.invalidate_crafting_inventory();
@@ -2344,7 +2344,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     // refresh. Page changes and completed actions invalidate the whole offer.
     const bool direct = verb == "wear" || verb == "takeoff" || verb == "pulp" ||
                         verb == "butcher" || verb == "consume" || verb == "drop" ||
-                        verb == "wield" || verb == "use_options";
+                        verb == "wield" || verb == "stow" || verb == "use_options";
     std::vector<std::uint64_t> pickup_ids;
     if( obj.has_member( "pickup_ids" ) && !obj.read( "pickup_ids", pickup_ids ) ) {
         return false;
@@ -3536,7 +3536,7 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         return slot >= 0 && static_cast<size_t>( slot ) < session.item_parts.size() &&
                firstaid_activity_actor::start_realtime( viewer, loc, session.item_parts[slot].id() );
     }
-    if( verb == "consume" || verb == "read" || verb == "study" ) {
+    if( verb == "consume" || verb == "read" || verb == "study" || verb == "study_limit" ) {
         using detail = inventory_snapshot::detail;
         if( !get_creature_tracker().continuous_projection() ) {
             return false;
@@ -3554,10 +3554,12 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
             return consume_activity_actor::is_realtime_consumption( viewer.activity, viewer );
         }
         if( !( actions & ( detail::read | detail::skim ) ) ||
-            ( verb == "study" && !( actions & detail::study ) ) ) {
+            ( verb != "read" && !( actions & detail::study ) ) ) {
             return false;
         }
-        return viewer.read( loc, {}, verb == "study" );
+        const auto goal = verb == "study_limit" ? realtime::reading_goal::book_limit :
+                          verb == "study" ? realtime::reading_goal::next_level : realtime::reading_goal::once;
+        return realtime::start_reading( viewer, loc, {}, goal );
     }
     if( verb == "collect_batch" ) {
         const auto key = obj.get_string( "tanks" );
@@ -3711,6 +3713,14 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
         }
         iuse::change_outfit( &viewer, held.get_item(), viewer.pos_bub( here ) );
         return viewer.activity.id() == activity_id( "ACT_OUTFIT_SWAP" );
+    }
+    if( verb == "stow" ) {
+        if( !loc->realtime_item_id || !obj.has_member( "row_id" ) ||
+            obj.get_member( "row_id" ).get_uint64() != loc->realtime_item_id ) {
+            return false;
+        }
+        op.kind = kind::stow;
+        return fp3d_inventory::execute( op, viewer, here, &feedback );
     }
     if( verb == "wield" ) {
         op.kind = kind::wield;
@@ -4999,9 +5009,10 @@ static void write_documents( JsonOut &out, avatar &viewer, const std::vector<ite
                                        fp3d_ui::text( "Skim book", "浏览书籍" );
                     add_book( offer, std::string( verb ) + " " + title );
                     if( viewer.can_study_until_level( *entry ) ) {
-                        offer.until_level = true;
-                        const char *study = fp3d_ui::text( "Read until you gain a level", "阅读至技能升级" );
-                        add_book( offer, std::string( study ) + " " + title );
+                        for( const auto goal : realtime::study_goals ) {
+                            offer.goal = goal;
+                            add_book( offer, std::string( realtime::study_label( goal ) ) + " " + title );
+                        }
                     }
                 }
             }
@@ -5188,6 +5199,12 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         realtime::corpse_batch &corpses, int turn = 0 )
 {
     std::vector<fp3d_inventory::placement_tile> placements;
+    out.member( "feet", viewer.pos_abs() );
+    const auto ground = focus.value_or( viewer.pos_abs() );
+    if( here.inbounds( ground ) && square_dist( ground, viewer.pos_abs() ) <= 1 &&
+        guest_sees_tile( viewer, ground ) ) {
+        out.member( "ground_sprite", here.ter( here.get_bub( ground ) ).id().str() );
+    }
     out.member( "placements" );
     out.start_array();
     for( const auto &tile : fp3d_inventory::placement_tiles( viewer, here, true ) ) {
@@ -5325,7 +5342,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
         out.write( entry.volume_l );
         out.write( entry.weight_kg );
         out.write( loc->typeId().str() );
-        out.write( loc->has_itype_variant() ? loc->itype_variant().id : std::string() );
+        out.write( loc->has_itype_variant( false ) ? loc->itype_variant().id : std::string() );
         out.write( loc->count() );
         out.write( viewer.is_worn( *loc ) );
         out.write( loc->is_armor() );
@@ -7255,7 +7272,9 @@ static void write_abilities( JsonOut &out, avatar &viewer, const character_profi
             const bool digging = ( id.str() == "BURROW" || id.str() == "BURROWLARGE" ) &&
                                  !viewer.is_mounted() && !viewer.in_vehicle && !viewer.activity &&
                                  !viewer.in_sleep_state() && !viewer.is_underwater();
-            out.write( ( direct || digging ) && fp3d_abilities::mutation_ready( viewer, id ) );
+            const bool aimed = fp3d_abilities::targeted_mutation( id ) && !viewer.is_mounted() &&
+                               !viewer.activity && !viewer.in_sleep_state();
+            out.write( ( direct || digging || aimed ) && fp3d_abilities::mutation_ready( viewer, id ) );
             out.write( direct );
             out.end_array();
         }
@@ -9471,6 +9490,14 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
     if( item_page < 0 || item_page > 1000000 ) {
         return false;
     }
+    feet.reset();
+    if( obj.has_member( "feet" ) && !obj.read( "feet", feet.emplace() ) ) {
+        return false;
+    }
+    ground_sprite = obj.get_string( "ground_sprite", "" );
+    if( ground_sprite.size() > 256 ) {
+        return false;
+    }
     placements.clear();
     if( obj.has_array( "placements" ) ) {
         for( const JsonArray row : obj.get_array( "placements" ) ) {
@@ -9497,6 +9524,7 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
                                   static_cast<float>( row.get_float( 6 ) ) } );
         details.push_back( { row.get_string( 7 ), row.get_string( 8 ), row.get_int( 9 ),
                              row[10].get_bool(), row[11].get_bool(), row.get_int( 12 ), row[14].get_bool(), {}, {} } );
+        apply_item_variant_option( details.back().sprite, details.back().variant );
         if( row.size() >= 24 ) {
             auto &data = details.back();
             data.id = row[15].get_uint64();
@@ -10826,6 +10854,8 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
         stamina = std::move( refreshed->stamina );
     }
     placements = std::move( refreshed->placements );
+    feet = refreshed->feet;
+    ground_sprite = std::move( refreshed->ground_sprite );
     tile_corpses = refreshed->tile_corpses;
     nearby_corpses = refreshed->nearby_corpses;
     details = std::move( refreshed->details );
@@ -11784,7 +11814,7 @@ void inventory_snapshot::request( size_t index, const std::string &verb, int slo
     out.member( "verb", verb );
     if( details[index].id && ( verb == "wear" || verb == "takeoff" || verb == "pulp" ||
                               verb == "butcher" || verb == "consume" || verb == "drop" ||
-                              verb == "wield" || verb == "use_options" ) ) {
+                              verb == "wield" || verb == "stow" || verb == "use_options" ) ) {
         out.member( "row_id", details[index].id );
     }
     if( verb == "place" ) {

@@ -183,7 +183,7 @@ TEST_CASE( "fp3d_wheel_key_is_independent_rebindable_and_registered", "[fp3d][wh
     CHECK( fp3d_input::resolve( fp3d_input::mode::first_person_3d, q, 0 ).empty() );
     CHECK( fp3d_input::resolve( fp3d_input::mode::first_person_3d, v, 0 ) == "FP3D_ACTIONS" );
     CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, q, 0 ) == "FP3D_ACTIONS" );
-    CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, v, 0 ).empty() );
+    CHECK( fp3d_input::resolve( fp3d_input::mode::modern_2d, v, 0 ) == "listitems" );
     CHECK( world.input_to_action( q ) == original_q );
 }
 #endif

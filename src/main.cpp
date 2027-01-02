@@ -77,6 +77,7 @@
 #include "fp3d_compositor.h"
 #include "fp3d_multiplayer.h"
 #include "fp3d_eos_directory.h"
+#include "fp3d_ui_language.h"
 #include "fp3d_menu_demo_worker.inc"
 #include "fp3d_menu_prewarm.h"
 #include "fp3d_menu_startup.h"
@@ -103,6 +104,8 @@ class ui_adaptor;
 
 #if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
 #include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_messagebox.h>
+#include "json_file_path.h"
 #endif
 
 #if defined(__ANDROID__)
@@ -630,6 +633,44 @@ cli_opts parse_commandline( int argc, const char **argv )
     return result;
 }
 
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+// Existing portable profile folders can be readable but protected against
+// writes. Check before play, without touching any real save or settings file.
+static void check_profile_access()
+{
+    for( const cata_path &dir : { PATH_INFO::savedir_path(), PATH_INFO::config_dir_path() } ) {
+        // New profiles may not have a save folder until the first launch.
+        assure_dir_exist( dir );
+        const auto probe = json_file_path( dir.get_unrelative_path() /
+                                         ( ".write-check-" + std::to_string( GetCurrentProcessId() ) ) );
+        const HANDLE file = CreateFileW( probe.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                                       FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr );
+        DWORD written = 0;
+        const bool ok = file != INVALID_HANDLE_VALUE &&
+                        WriteFile( file, "1", 1, &written, nullptr ) && written == 1;
+        const DWORD error = GetLastError();
+        if( file != INVALID_HANDLE_VALUE ) {
+            CloseHandle( file );
+        }
+        if( ok ) {
+            continue;
+        }
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute( dir.get_unrelative_path(), ec );
+        const auto location = ec ? dir.generic_u8string() : absolute.u8string();
+        const std::string message = string_format( fp3d_ui::text(
+                    "Cannot write to %s (Windows error %d). Game progress or settings may not be saved. Copy the full game including the user folder to a writable location and restart.",
+                    "无法写入 %s（Windows 错误 %d）。游戏进度或设置可能无法保存。请将完整游戏连同 user 文件夹复制到可写目录后重新启动。" ),
+                location, error );
+        DebugLog( D_WARNING, DC_ALL ) << message;
+        if( !std::getenv( "CDDA_FP3D_QA_HIDDEN_TITLE" ) ) {
+            SDL_ShowSimpleMessageBox( SDL_MESSAGEBOX_WARNING, "CDDA Modern Mode", message.c_str(), nullptr );
+        }
+        break;
+    }
+}
+#endif
+
 bool assure_essential_dirs_exist()
 {
     using namespace PATH_INFO;
@@ -914,6 +955,11 @@ int main( int argc, const char *argv[] )
 
     set_language_from_options();
 
+#if defined(_WIN32) && defined(TILES) && defined(ENABLE_FP3D)
+    if( !test_mode && cli.menu_demo_worker_output.empty() ) {
+        check_profile_access();
+    }
+#endif
 #if defined(TILES) && defined(ENABLE_FP3D)
     fp3d_menu::timeline_mark( "interface_ready" );
 #endif

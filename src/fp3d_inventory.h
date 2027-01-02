@@ -106,7 +106,7 @@ std::vector<std::pair<std::string, realtime::liquid_pour>> pour_options(
 void append_map_pours( avatar &you, map &here, const model &view, const item_location &selected,
                        std::vector<std::pair<std::string, realtime::liquid_pour>> &containers,
                        std::vector<std::pair<std::string, realtime::liquid_pour>> &ground );
-enum class operation_kind { pickup, drop, wield, wear, takeoff, use, insert, place, native, follower_order, squad_order, craft, completed, disassemble };
+enum class operation_kind { pickup, drop, wield, wear, takeoff, use, insert, place, native, follower_order, squad_order, craft, completed, disassemble, stow };
 bool can_start_disassembly( const item &object );
 bool start_disassembly( avatar &viewer, map &here, const item_location &loc,
                         int requested, int shown );
@@ -172,7 +172,7 @@ void clear_slots();
 void save_slots( const avatar &you, JsonOut &json );
 void load_slots( avatar &you, const JsonObject &data );
 std::vector<std::string> slot_names( avatar &you );
-std::vector<slot_icon> slot_icons( avatar &you );
+std::vector<slot_icon> slot_icons( avatar &you, bool respect_display_options = true );
 bool can_insert( const operation &action, avatar &you, const map &here, std::string &error );
 bool execute( const operation &action, avatar &you, map &here, std::string *error = nullptr );
 void stage( operation action );

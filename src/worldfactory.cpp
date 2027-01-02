@@ -270,7 +270,8 @@ WORLD *worldfactory::make_new_world( const std::string &name, const std::vector<
     return add_world( std::move( retworld ) );
 }
 
-WORLD *worldfactory::make_new_world( bool show_prompt, const std::string &world_to_copy )
+WORLD *worldfactory::make_new_world( bool show_prompt, const std::string &world_to_copy,
+                                     bool realtime_only )
 {
     // World to return after generating
     std::unique_ptr<WORLD> retworld = std::make_unique<WORLD>();
@@ -279,9 +280,12 @@ WORLD *worldfactory::make_new_world( bool show_prompt, const std::string &world_
         retworld->COPY_WORLD( world_generator->get_world( world_to_copy ) );
     }
 
+    if( realtime_only ) {
+        retworld->simulation.mode = world_simulation_mode::modern_realtime;
+    }
     if( show_prompt ) {
         if( world_to_copy.empty() ) {
-            if( show_worldgen_basic( retworld.get() ) < 0 ) {
+            if( show_worldgen_basic( retworld.get(), realtime_only ) < 0 ) {
                 return nullptr;
             }
         } else if( show_worldgen_advanced( retworld.get() ) < 0 ) {
@@ -855,13 +859,18 @@ void worldfactory::load_last_world_info()
 
 void worldfactory::save_last_world_info() const
 {
-    write_to_file( PATH_INFO::lastworld(), [&]( std::ostream & file ) {
+    // This is only the menu's last selection. A read-only configuration
+    // directory should not interrupt loading or a committed save-and-quit.
+    if( !write_to_file( PATH_INFO::lastworld(), [&]( std::ostream & file ) {
         JsonOut jsout( file, true );
         jsout.start_object();
         jsout.member( "world_name", last_world_name );
         jsout.member( "character_name", last_character_name );
         jsout.end_object();
-    }, _( "last world info" ) );
+    }, nullptr ) ) {
+        DebugLog( D_WARNING, DC_ALL ) << "Could not update the last world selection in "
+                                     << PATH_INFO::lastworld().generic_u8string();
+    }
 }
 
 std::string worldfactory::pick_random_name()
@@ -1700,7 +1709,7 @@ struct wg_layout {
 
 } // namespace
 
-int worldfactory::show_worldgen_basic( WORLD *world )
+int worldfactory::show_worldgen_basic( WORLD *world, bool realtime_only )
 {
     catacurses::window w_confirmation;
 
@@ -1862,8 +1871,11 @@ int worldfactory::show_worldgen_basic( WORLD *world )
             wg_row mode_row;
             mode_row.label = fp3d_ui::text( "Modern realtime mode", "现代实时模式" );
             mode_row.value = modern ? _( "On" ) : _( "Off" );
-            mode_row.desc = foldstring( fp3d_ui::text( "Experimental. Playing requires the modern simulation.", "实验功能，使用现代实时模拟。" ),
-                                        left_text_w );
+            mode_row.desc = foldstring( realtime_only ?
+                                        fp3d_ui::text( "Multiplayer requires Modern Real-Time mode.",
+                                                "多人房间仅支持现代实时模式。" ) :
+                                        fp3d_ui::text( "Experimental. Playing requires the modern simulation.",
+                                                "实验功能，使用现代实时模拟。" ), left_text_w );
             mode_row.height = static_cast<int>( mode_row.desc.size() ) + 2;
             mode_row.kind = wg_focus_kind::simulation_mode;
             L.rows.emplace_back( std::move( mode_row ) );
@@ -1999,6 +2011,9 @@ int worldfactory::show_worldgen_basic( WORLD *world )
 
         for( int i = 0; i < row_count; ++i ) {
             const wg_row &row = L.rows[i];
+            if( realtime_only && row.kind == wg_focus_kind::simulation_mode ) {
+                continue; // Informational in a multiplayer room.
+            }
             if( i < top_row || row.top > L.content_bottom ) {
                 // Off screen rows keep their place in the keyboard order but cannot be clicked.
                 focus_entries.push_back( wg_focus_entry{ row.kind, row.index,
@@ -2136,8 +2151,10 @@ int worldfactory::show_worldgen_basic( WORLD *world )
 
             const int right_arrow_x = L.right_x + L.right_w - 1;
             const nc_color arrow_color = row_sel ? c_yellow : c_light_gray;
-            mvwprintz( w_confirmation, point( L.right_x, row.top ), arrow_color, "[<]" );
-            mvwprintz( w_confirmation, point( right_arrow_x - 2, row.top ), arrow_color, "[>]" );
+            if( !realtime_only || row.kind != wg_focus_kind::simulation_mode ) {
+                mvwprintz( w_confirmation, point( L.right_x, row.top ), arrow_color, "[<]" );
+                mvwprintz( w_confirmation, point( right_arrow_x - 2, row.top ), arrow_color, "[>]" );
+            }
             const int box_left = L.right_x + 3;
             const int box_right = right_arrow_x - 3;
             if( box_right > box_left ) {
@@ -2250,8 +2267,10 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                 change_world_option( index, delta );
                 break;
             case wg_focus_kind::simulation_mode:
-                world->simulation.mode = world->simulation.mode == world_simulation_mode::classic ?
-                                         world_simulation_mode::modern_realtime : world_simulation_mode::classic;
+                if( !realtime_only ) {
+                    world->simulation.mode = world->simulation.mode == world_simulation_mode::classic ?
+                                             world_simulation_mode::modern_realtime : world_simulation_mode::classic;
+                }
                 break;
             case wg_focus_kind::keep_inventory:
                 world->simulation.keep_inventory_on_death = !world->simulation.keep_inventory_on_death;
@@ -2445,6 +2464,9 @@ int worldfactory::show_worldgen_basic( WORLD *world )
                     if( query_yn( _( "Are you sure you want to reset this world?" ) ) ) {
                         world->WORLD_OPTIONS = get_options().get_world_defaults();
                         world->simulation = new_world_settings();
+                        if( realtime_only ) {
+                            world->simulation.mode = world_simulation_mode::modern_realtime;
+                        }
                         world->world_saves.clear();
                         world->active_mod_order = world_generator->get_mod_manager().get_default_mods();
                         wg_slevels = wg_slvl_default;

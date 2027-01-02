@@ -9,8 +9,13 @@
 #include "monster.h"
 #include "player_helpers.h"
 #include "type_id.h"
+#include "avatar.h"
+#include "veh_appliance.h"
+#include "vehicle.h"
+#include "vpart_position.h"
 #include "fp3d_fling.h"
 #include "realtime_collision.h"
+#include "realtime_creature_progress.h"
 #include "realtime_fling.h"
 #include "realtime_monster_motion.h"
 #include "realtime_session.h"
@@ -130,6 +135,83 @@ TEST_CASE( "guest_pose_disables_prediction_for_ground_motion_with_zero_lift",
     CHECK( fp3d_fling::lift( fp3d_fling::ground_motion | 512 ) == 0.f );
     CHECK( fp3d_fling::encode( 1.12f ) != fp3d_fling::ground_motion );
     CHECK( fp3d_fling::lift( fp3d_fling::encode( 1.12f ) ) == Approx( 1.12f ) );
+}
+
+TEST_CASE( "obstacle_strikes_keep_native_strength_and_do_not_retarget", "[monster_bash]" )
+{
+    clear_map();
+    clear_avatar();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    const on_out_of_scope reset( [&] { tracker.set_continuous_projection( previous ); } );
+    auto &area = get_map();
+    const tripoint_bub_ms tile( 58, 55, 0 );
+    area.ter_set( tile, ter_str_id( "t_floor" ) );
+    area.furn_set( tile, furn_str_id( "f_bookcase" ) );
+    auto &bear = spawn_test_monster( "mon_bear", tile + tripoint::west );
+    auto &hulk = spawn_test_monster( "mon_zombie_hulk", tile + tripoint::east );
+    const auto prepare = [&]( monster &who ) {
+        who.set_moves( who.get_speed() );
+        const realtime::creature_progress::decision action( who );
+        REQUIRE( who.bash_at( tile ) );
+        REQUIRE( action.bash() );
+        CHECK( who.get_moves() == 0 );
+        CHECK( area.furn( tile ) == furn_str_id( "f_bookcase" ).id() );
+        return *action.bash();
+    };
+    SECTION( "a second attacker cannot hit a new object on the same square" ) {
+        const auto claw = prepare( bear );
+        const auto smash = prepare( hulk );
+        smash.resolve( hulk );
+        REQUIRE_FALSE( area.has_furn( tile ) );
+        area.ter_set( tile, ter_str_id( "t_wall_glass" ) );
+        claw.resolve( bear );
+        CHECK( area.ter( tile ) == ter_str_id( "t_wall_glass" ).id() );
+    }
+    SECTION( "repeated hits use accumulated map damage, one hit per action" ) {
+        const auto first = prepare( bear );
+        first.resolve( bear );
+        CHECK( area.get_map_damage( tile ) > 0 );
+        CHECK( area.has_furn( tile ) );
+        area.set_map_damage( tile, 30 );
+        const auto second = prepare( bear );
+        second.resolve( bear );
+        CHECK_FALSE( area.has_furn( tile ) );
+    }
+    SECTION( "an installed device uses its own identity even when replaced in place" ) {
+        area.furn_set( tile, furn_str_id::NULL_ID() );
+        const auto install = [&] {
+            REQUIRE( place_appliance( area, tile, vpart_id( "ap_arcade_machine" ), get_avatar(),
+                                      std::nullopt, 0 ) );
+            const auto vp = area.veh_at( tile );
+            REQUIRE( vp );
+            auto &machine = vp->vehicle();
+            machine.set_hp( machine.part( vp->part_index() ), 1, false );
+        };
+        install();
+        const bool replace = GENERATE( false, true );
+        hulk.set_moves( hulk.get_speed() );
+        const realtime::creature_progress::decision action( hulk );
+        REQUIRE( hulk.bash_at( tile ) );
+        REQUIRE( action.bash() );
+        REQUIRE( action.bash()->part >= 0 );
+        if( replace ) {
+            area.destroy_vehicle( &area.veh_at( tile )->vehicle() );
+            install();
+        }
+        action.bash()->resolve( hulk );
+        const auto current = area.veh_at( tile );
+        const bool survives = current && !current->vehicle().part( current->part_index() ).is_broken();
+        CHECK( survives == replace );
+        CHECK( area.ter( tile ) == ter_str_id( "t_floor" ).id() );
+    }
+    SECTION( "a classic bash is still immediate" ) {
+        tracker.set_continuous_projection( false );
+        hulk.set_moves( hulk.get_speed() );
+        REQUIRE( hulk.bash_at( tile ) );
+        CHECK_FALSE( area.has_furn( tile ) );
+    }
 }
 
 TEST_CASE( "heavy_bash_commits_once_after_spending_the_attackers_moves", "[monster_motion]" )

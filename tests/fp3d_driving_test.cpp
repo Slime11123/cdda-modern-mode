@@ -352,8 +352,25 @@ TEST_CASE( "hand_cart_and_angled_bicycle_for_each_player", "[realtime_handcart]"
             rider.grab( object_type::VEHICLE, tripoint_rel_ms::east );
         }
         REQUIRE( rider.get_grab_type() == object_type::VEHICLE );
+        const auto check_cart = [&] {
+            const auto pose = ground_vehicle_pose( *car );
+            CHECK( pose.x == Approx( rider.pos_abs().x() + rider.realtime_tile_position()[0] + 1.0 ) );
+            CHECK( pose.y == Approx( rider.pos_abs().y() + rider.realtime_tile_position()[1] ) );
+            CHECK( car->pos_abs() == rider.pos_abs() + tripoint_rel_ms::east );
+        };
+        const auto initial = ground_vehicle_pose( *car );
+        move( 0, -1 );
+        check_cart();
+        const auto sideways = ground_vehicle_pose( *car );
+        CHECK( sideways.y < initial.y );
+        CHECK( sideways.y >= initial.y - 0.5 );
+        move( 0, 0 );
+        CHECK( ground_vehicle_pose( *car ).y == Approx( sideways.y ) );
+        move( 0, 1 );
+        check_cart();
         for( int i = 0; i < 20 && rider.pos_abs() != pos; ++i ) {
             move( 1, 0 );
+            check_cart();
         }
         REQUIRE( rider.pos_abs() == pos );
         REQUIRE( car->pos_abs() == pos + tripoint_rel_ms::east );

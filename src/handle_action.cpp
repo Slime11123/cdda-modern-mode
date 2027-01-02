@@ -66,6 +66,7 @@
 #include "realtime_bash.h"
 #include "realtime_spell_cast.h"
 #include "realtime_modal_input.h"
+#include "realtime_reading.h"
 #include "realtime_wait.h"
 #include "cursesdef.h"
 #include "damage.h"
@@ -2076,7 +2077,23 @@ static void read()
         // Keep the selected source and its reader. A copy of the book cannot
         // be checked for removal or loss of power once the menu closes.
         if( loc && !realtime::modal_input_interrupted() && !player_character.activity ) {
-            player_character.read( loc, loc.is_efile() ? loc.parent_item() : item_location() );
+            auto goal = realtime::reading_goal::once;
+            if( player_character.can_study_until_level( *loc ) ) {
+                uilist choice;
+                choice.title = loc->tname();
+                choice.addentry( 1, true, '1', realtime::study_label( realtime::reading_goal::next_level ) );
+                choice.addentry( 2, true, '2', realtime::study_label( realtime::reading_goal::book_limit ) );
+                choice.addentry( 0, true, '0', player_character.has_identified( loc->typeId() ) ?
+                                 _( "Read once" ) : fp3d_ui::text( "Skim book", "浏览书籍" ) );
+                choice.query();
+                if( choice.ret < 0 || realtime::modal_input_interrupted() || !loc ||
+                    player_character.activity || player_character.is_dead_state() ) {
+                    return;
+                }
+                goal = choice.ret == 2 ? realtime::reading_goal::book_limit :
+                       choice.ret == 1 ? realtime::reading_goal::next_level : realtime::reading_goal::once;
+            }
+            realtime::start_reading( player_character, loc, loc.is_efile() ? loc.parent_item() : item_location(), goal );
         }
         return;
     }

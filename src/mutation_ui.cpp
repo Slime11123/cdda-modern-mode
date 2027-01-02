@@ -7,6 +7,8 @@
 #include <unordered_map>
 
 #include "avatar.h"
+#include "creature_tracker.h"
+#include "fp3d_abilities.h"
 #include "color.h"
 #include "cursesdef.h"
 #include "enums.h"
@@ -104,6 +106,15 @@ static void show_mutations_titlebar( const catacurses::window &window,
 
 void avatar::power_mutations()
 {
+    const auto activate = [&]( const trait_id &id ) {
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( get_creature_tracker().continuous_projection() &&
+            fp3d_abilities::select_targeted_mutation( id, mutation_name( id ) ) ) {
+            return;
+        }
+#endif
+        activate_mutation( id );
+    };
     std::vector<trait_id> passive;
     std::vector<trait_id> active;
     for( std::pair<const trait_id, trait_data> &mut : cached_mutations ) {
@@ -579,7 +590,7 @@ void avatar::power_mutations()
                                 simple_panel.reset();
 #endif
                                 ui.reset();
-                                activate_mutation( mut_id );
+                                activate( mut_id );
                                 // Action done, leave screen
                                 exit = true;
                             } else {
@@ -760,7 +771,7 @@ void avatar::power_mutations()
                                     simple_panel.reset();
 #endif
                                     ui.reset();
-                                    activate_mutation( mut_id );
+                                    activate( mut_id );
                                     // Action done, leave screen
                                     exit = true;
                                 } else {

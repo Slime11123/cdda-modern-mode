@@ -22,6 +22,7 @@
 #include "debug.h"
 #include "filesystem.h"
 #include "json.h"
+#include "json_file_path.h"
 #include "json_loader.h"
 #include "path_info.h"
 #include "realtime_checkpoint.h"
@@ -480,7 +481,8 @@ bool recover_publication( const fs::path &world )
 bool recover_multiplayer_save( const fs::path &world )
 {
     try {
-        return recover_publication( world );
+        // Allow space for the staging directory, its files and the room lock.
+        return recover_publication( json_file_path( world, 64 ) );
     } catch( const std::exception &err ) {
         DebugLog( D_WARNING, DC_ALL ) << "Multiplayer save recovery: " << err.what();
         return false;
@@ -493,14 +495,20 @@ bool pending_game_save::prepare( const writer &character, const writer &master )
         return false;
     }
     const auto stamp = static_cast<std::uint64_t>( std::chrono::steady_clock::now().time_since_epoch().count() );
-    std::error_code check;
-    if( fs::exists( master_path.parent_path() / "multiplayer" / ".publishing", check ) || check ) {
+    // A successful commit or rollback can leave its journal behind when
+    // cleanup is blocked. Retry under the same lock and integrity checks as
+    // world discovery, without requiring the player to quit and reload.
+    if( !recover_multiplayer_save( master_path.parent_path() ) ) {
+        DebugLog( D_WARNING, DC_ALL ) << "Cannot recover previous realtime save in "
+                                     << master_path.parent_path().u8string();
         return false;
     }
-    const fs::path staging = character_path.parent_path() /
+    const fs::path staging = json_file_path( character_path.parent_path(), 64 ) /
                              ( ".realtime-pending-" + std::to_string( stamp ) );
     std::error_code error;
     if( !fs::create_directory( staging, error ) ) {
+        DebugLog( D_WARNING, DC_ALL ) << "Cannot create save staging directory " << staging.u8string()
+                                     << ": " << error.value() << " " << error.message();
         return false;
     }
     directory = staging;
@@ -539,13 +547,15 @@ bool pending_game_save::stage_multiplayer( const fs::path &path, const writer &w
         !multiplayer_name( path.filename().u8string() ) || records.size() >= 4095 ) {
         return false;
     }
+    const auto target = json_file_path( path );
     for( const auto &entry : records ) {
-        if( entry.target == path ) {
+        if( entry.target == target ) {
             return false;
         }
     }
     const auto index = std::to_string( records.size() );
-    records.push_back( { path, directory / ( "next-" + index ), directory / ( "old-" + index ) } );
+    records.push_back( { target, directory / ( "next-" + index ),
+                         directory / ( "old-" + index ) } );
     ready = write_record( records.back().staged, write );
     return ready;
 }
@@ -556,17 +566,20 @@ bool pending_game_save::commit()
         return false;
     }
     ready = false;
-    const auto folder = master_path.parent_path() / "multiplayer";
+    const auto folder = directory.parent_path() / "multiplayer";
     const auto marker = folder / ".publishing";
     // A solo save also replaces two live files. Share the host's publication
     // lock and journal so recovery never exposes a new master with an old player.
     std::error_code error;
     fs::create_directory( folder, error );
     if( error || !fs::is_directory( fs::symlink_status( folder, error ) ) || error ) {
+        DebugLog( D_WARNING, DC_ALL ) << "Cannot use save journal directory " << folder.u8string()
+                                     << ": " << error.value() << " " << error.message();
         return false;
     }
     const publication_lock guard( folder );
     if( !guard.locked() || fs::exists( marker, error ) || error ) {
+        DebugLog( D_WARNING, DC_ALL ) << "Cannot acquire save publication lock in " << folder.u8string();
         return false;
     }
     records.push_back( { master_path, directory / "master", directory / "previous" } );
@@ -574,6 +587,8 @@ bool pending_game_save::commit()
     for( auto &entry : records ) {
         entry.existed = fs::exists( entry.target, error );
         if( error || ( entry.existed && !fs::copy_file( entry.target, entry.previous, error ) ) ) {
+            DebugLog( D_WARNING, DC_ALL ) << "Cannot back up " << entry.target.u8string()
+                                         << ": " << error.value() << " " << error.message();
             return false;
         }
     }

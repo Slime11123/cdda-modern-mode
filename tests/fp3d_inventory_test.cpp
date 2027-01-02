@@ -1644,6 +1644,147 @@ TEST_CASE( "udp_zombie_attack_returns_to_the_selected_static_tile", "[zombie_att
     }
 }
 
+TEST_CASE( "monster_obstacle_hit_matches_the_pose_and_visible_effects", "[monster_bash]" )
+{
+    using namespace realtime;
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    const int mode = GENERATE( 0, 1, 2 ); // solo, host pursued, guest pursued
+    const int scenario = GENERATE( 0, 1, 2, 3, 4 ); // shake, glass, rack, replacement, stun
+    CAPTURE( mode, scenario );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87353 ) );
+    guest.name = "Observer";
+    const override_option animate( "FP3D_CREATURE_ATTACK_ANIMATION", mode == 2 ? "false" : "true" );
+    const override_option debris( "FP3D_2D_DEBRIS", "true" );
+    const override_option shake( "FP3D_2D_DOOR_SHAKE", "true" );
+    const int dir = mode == 2 ? -1 : 1;
+    const tripoint_bub_ms start( 65, 65, 0 );
+    const auto at = [&]( int dx ) {
+        return start + tripoint_rel_ms( dir * dx, 0, 0 );
+    };
+    for( int i = -1; i <= 5; ++i ) {
+        here.ter_set( at( i ), ter_str_id( "t_floor" ) );
+        here.ter_set( at( i ) + tripoint::north, ter_str_id( "t_rock" ) );
+        here.ter_set( at( i ) + tripoint::south, ter_str_id( "t_rock" ) );
+    }
+    host.setpos( here, at( mode == 2 ? 4 : 3 ) );
+    guest.setpos( here, at( mode == 2 ? 3 : 4 ) );
+    const auto site = at( 1 );
+    const bool rack = scenario == 2;
+    const bool heavy = scenario == 1 || rack;
+    const std::string tile = rack ? "f_rack" : heavy ? "t_wall_glass" : "t_door_glass_c";
+    if( rack ) {
+        here.furn_set( site, furn_str_id( tile ) );
+    } else {
+        here.ter_set( site, ter_str_id( tile ) );
+    }
+    const auto intact = [&]() {
+        return ( rack ? here.furn( site ).id().str() : here.ter( site ).id().str() ) == tile;
+    };
+    auto &attacker = spawn_test_monster( heavy ? "mon_zombie_hulk" : "mon_zombie", start );
+    for( const auto &entry : attacker.type->special_attacks ) {
+        attacker.disable_special( entry.first );
+    }
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    if( mode ) {
+        REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
+    }
+    on_out_of_scope detach( [&] {
+        if( mode ) {
+            sim.detach_guest( player_id{ 2 } );
+        }
+    } );
+    fp3d_debris::reset();
+    peer_view client;
+    creature_frame previous;
+    int windup_tick = 0;
+    for( int tick = 1; tick <= 45; ++tick ) {
+        sim.step( 50ms, {} );
+        const auto id = attacker.realtime_entity_id();
+        const auto pose = monster_attack::pose( id );
+        const bool winding = creature_progress::winding_up( id );
+        CAPTURE( tick, pose, windup_tick, attacker.bash_skill() );
+        if( mode ) {
+            const bool pending = fp3d_debris::pending_after( guest.getID().get_value(), guest.posz(),
+                                 previous.last_impact );
+            const auto frame = creature_frame::capture( guest, tick, &previous );
+            CHECK( pending == !frame.debris.empty() );
+            CHECK_FALSE( fp3d_debris::pending_after( guest.getID().get_value(), guest.posz(), frame.last_impact ) );
+            const override_option remote( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+            REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
+            REQUIRE( client.creatures.count( id ) );
+            const auto &body = client.creatures.at( id );
+            CHECK( body.attack_frame == pose );
+            CHECK( body.melee_windup == winding );
+            previous = frame;
+        }
+        if( winding || !windup_tick ) {
+            if( scenario != 3 || !windup_tick || tick <= windup_tick + 2 ) {
+                REQUIRE( intact() );
+            }
+            REQUIRE( fp3d_debris::local.empty() );
+            REQUIRE( client.debris.empty() );
+            if( winding ) {
+                CHECK( attacker.facing == ( dir < 0 ? FacingDirection::LEFT : FacingDirection::RIGHT ) );
+                CHECK( pose >= monster_attack::first );
+                CHECK( pose < monster_attack::impact );
+                if( !windup_tick ) {
+                    windup_tick = tick;
+                    CHECK( pose == monster_attack::first );
+                    if( scenario == 4 ) {
+                        attacker.add_effect( efftype_id( "stunned" ), 10_turns );
+                    }
+                }
+                if( scenario == 3 && tick == windup_tick + 2 ) {
+                    here.ter_set( site, ter_str_id( "t_window" ) );
+                }
+            }
+            continue;
+        }
+        if( scenario == 4 ) {
+            CHECK( pose == -1 );
+            CHECK( intact() );
+            CHECK( fp3d_debris::local.empty() );
+            return;
+        }
+        REQUIRE( pose == monster_attack::impact );
+        if( scenario == 3 ) {
+            CHECK( here.ter( site ) == ter_str_id( "t_window" ).id() );
+            CHECK( fp3d_debris::local.empty() );
+            CHECK( client.debris.empty() );
+            return;
+        }
+        CHECK( intact() == !heavy );
+        REQUIRE( fp3d_debris::local.size() == 1 );
+        CHECK( fp3d_debris::local.front().shake == !heavy );
+        CHECK( fp3d_debris::local.front().tile == tile );
+        if( mode ) {
+            REQUIRE( client.debris.size() == 1 );
+            CHECK( client.debris.front().pos == here.get_abs( site ) );
+            CHECK( client.debris.front().shake == !heavy );
+            CHECK( client.debris.front().tile == tile );
+        }
+        sim.step( 50ms, {} );
+        CHECK( monster_attack::pose( id ) > monster_attack::impact );
+        return;
+    }
+    FAIL( "Expected a native obstacle strike" );
+}
+
 TEST_CASE( "monster_attacks_telegraph_before_resolving_for_each_player", "[creature_bar]" )
 {
     using namespace realtime;
@@ -3162,6 +3303,45 @@ TEST_CASE( "guest_can_page_documents_without_rebinding_a_file", "[mp_documents][
         REQUIRE( reply.read( server.handle( guest, here, payload ) ) );
         return reply;
     };
+    SECTION( "study a paper book directly from the guest inventory" ) {
+        using namespace std::chrono_literals;
+        const skill_id skill( "fabrication" );
+        const bool to_limit = GENERATE( false, true );
+        const itype_id manual( "manual_fabrication" );
+        auto book = guest.i_add( item( manual ) );
+        REQUIRE( book );
+        guest.clear_identified();
+        host.clear_identified();
+        guest.set_knowledge_level( skill, 0 );
+        host.set_knowledge_level( skill, 3 );
+        sim.set_room_work_clock( true );
+        auto panel = send( "open" );
+        const auto it = std::find( server.items.begin(), server.items.end(), book );
+        REQUIRE( it != server.items.end() );
+        const size_t index = it - server.items.begin();
+        const inventory_menu menu( panel.details[index] );
+        CHECK( menu.enabled & inventory_snapshot::detail::skim );
+        REQUIRE( menu.enabled & inventory_snapshot::detail::study );
+        panel.request( index, to_limit ? "study_limit" : "study" );
+        send( panel.pending );
+        REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
+        guest.activity.moves_left = 1;
+        sim.step( 50ms, {} );
+        REQUIRE( guest.has_identified( manual ) );
+        REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
+        const auto progress = guest.activity.get_progress_message( guest );
+        REQUIRE( progress );
+        CHECK( progress->find( skill.obj().name() ) != std::string::npos );
+        for( int i = 0; i < 300 && guest.activity; ++i ) {
+            guest.activity.moves_left = 1;
+            sim.step( 50ms, {} );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.get_knowledge_level( skill ) == ( to_limit ? 3 : 1 ) );
+        CHECK_FALSE( host.activity );
+        CHECK_FALSE( host.has_identified( manual ) );
+        CHECK( host.get_knowledge_level( skill ) == 3 );
+    }
     SECTION( "load a seventeenth device on demand" ) {
         add_book( *reader, 0 );
         for( int i = 1; i <= 16; ++i ) {
@@ -3206,13 +3386,39 @@ TEST_CASE( "guest_can_page_documents_without_rebinding_a_file", "[mp_documents][
         REQUIRE( next.open_documents == index );
         const auto &second = next.details[index];
         CHECK( second.document_page == 1 );
-        CHECK( second.ebooks.size() == 2 );
+        // 66 books now yield 198 read choices but still only 66 erase slots.
+        REQUIRE( second.ebooks.size() == 64 );
         REQUIRE( second.erase_files.size() == 2 );
-        REQUIRE_FALSE( second.ebooks.empty() );
+        REQUIRE( second.more_documents );
         const int read_slot = second.ebook_slot( 0 );
         auto book = server.documents.at( index )[read_slot].file;
         REQUIRE( book );
         CHECK( first != book );
+        SECTION( "study the final book without a matching erase slot" ) {
+            next.request( index, "document_page", 1 );
+            auto third = send( next.pending );
+            REQUIRE( third.open_documents == index );
+            REQUIRE( third.details[index].more_documents );
+            REQUIRE( third.details[index].ebooks.size() == 64 );
+            third.request( index, "document_page", 1 );
+            auto last = send( third.pending );
+            REQUIRE( last.open_documents == index );
+            const auto &page = last.details[index];
+            CHECK( page.document_page == 3 );
+            REQUIRE( page.ebooks.size() == 6 );
+            CHECK( page.erase_files.empty() );
+            CHECK_FALSE( page.more_documents );
+            const int slot = page.ebook_slot( 5 );
+            const auto offer = server.documents.at( index ).at( slot );
+            REQUIRE( offer.goal == reading_goal::book_limit );
+            REQUIRE( offer.file );
+            last.request( index, "document", slot );
+            send( last.pending );
+            REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
+            REQUIRE_FALSE( guest.activity.targets.empty() );
+            CHECK( guest.activity.targets.front() == offer.file );
+            CHECK( storage->efiles().size() == 66 );
+        }
         SECTION( "read the selected book" ) {
             next.request( index, "document", read_slot );
             send( next.pending );
@@ -7630,12 +7836,31 @@ TEST_CASE( "guest_placement_binds_the_displayed_stack_and_diagonal_tile", "[fp3d
     guest.set_wielded_item( rounds );
     here.build_map_cache( 0, true );
     here.update_visibility_cache( 0 );
+    guest.recalc_sight_limits();
     fp3d_inventory::hotbar bar;
     const fp3d_inventory::scoped_hotbar use( bar );
     inventory_session server;
     inventory_snapshot menu;
     REQUIRE( menu.read( server.handle( guest, here, "open" ) ) );
     REQUIRE( menu.details.size() == 1 );
+    REQUIRE( menu.feet == guest.pos_abs() );
+    CHECK( menu.ground_sprite == here.ter( feet ).id().str() );
+    SECTION( "aggregate ground tab uses the guest's own tile, not the host's" ) {
+        const auto ground = std::find_if( menu.placements.begin(), menu.placements.end(),
+        [&]( const auto &tile ) { return !tile.cargo && tile.position == menu.feet; } );
+        REQUIRE( ground != menu.placements.end() );
+        menu.request( 0, "place", static_cast<int>( ground - menu.placements.begin() ), 3 );
+        REQUIRE_FALSE( menu.pending.empty() );
+        server.next_request = {};
+        inventory_snapshot reply;
+        REQUIRE( reply.read( server.handle( guest, here, menu.pending ) ) );
+        REQUIRE( reply.feedback.empty() );
+        REQUIRE( here.i_at( feet ).size() == 1 );
+        CHECK( here.i_at( feet ).begin()->charges == 3 );
+        REQUIRE( guest.get_wielded_item() );
+        CHECK( guest.get_wielded_item()->charges == 7 );
+        return;
+    }
     const auto found = std::find_if( menu.placements.begin(), menu.placements.end(),
     [&]( const auto &tile ) { return tile.position == here.get_abs( diagonal ); } );
     REQUIRE( found != menu.placements.end() );
@@ -9681,6 +9906,64 @@ TEST_CASE( "fp3d_build_catalogue_is_read_only_and_missing_requirements_do_not_st
     CHECK( calendar::turn == before_time );
     CHECK( you.get_moves() == before_moves );
     CHECK( here.ter( you.pos_bub( here ) ) == ter_str_id( "t_grass" ) );
+}
+
+TEST_CASE( "automatic_stow_only_moves_the_current_hand_into_a_fitting_pocket",
+           "[fp3d][inventory][held_stow][auto_stow]" )
+{
+    clear_avatar();
+    clear_map();
+    avatar &you = get_avatar();
+    map &here = get_map();
+    auto &tracker = get_creature_tracker();
+    const bool old_mode = tracker.continuous_projection();
+    tracker.set_continuous_projection( GENERATE( false, true ) );
+    on_out_of_scope cleanup( [&] {
+        tracker.set_continuous_projection( old_mode );
+        fp3d_inventory::assign_slot( 3, item_location() );
+        clear_avatar();
+    } );
+    const auto floor = you.pos_bub( here );
+    fp3d_inventory::operation op;
+    op.kind = fp3d_inventory::operation_kind::stow;
+    std::string feedback;
+    SECTION( "the entire stack and its hotbar binding follow the new location" ) {
+        REQUIRE( you.wear_item( item( itype_id( "backpack" ) ), false ) );
+        const auto pack = you.top_items_loc().front();
+        you.set_wielded_item( item( itype_id( "9mm" ), calendar::turn, 17 ) );
+        const auto held = you.get_wielded_item();
+        REQUIRE( held->count() == 17 );
+        fp3d_inventory::assign_slot( 3, held );
+        op.items.emplace_back( held, held->count() );
+        REQUIRE( fp3d_inventory::execute( op, you, here, &feedback ) );
+        CHECK( feedback.empty() );
+        CHECK_FALSE( you.get_wielded_item() );
+        const auto slot = fp3d_inventory::select_slot( 3, you, false );
+        REQUIRE( slot );
+        const auto stored = slot->items.front().first;
+        REQUIRE( stored );
+        CHECK( pack->has_item( *stored ) );
+        CHECK( stored->count() == 17 );
+        CHECK_FALSE( fp3d_inventory::execute( op, you, here, &feedback ) );
+    }
+    SECTION( "an empty bag cannot stow itself" ) {
+        you.set_wielded_item( item( itype_id( "backpack" ) ) );
+        const auto held = you.get_wielded_item();
+        op.items.emplace_back( held, 1 );
+        REQUIRE_FALSE( fp3d_inventory::execute( op, you, here, &feedback ) );
+        CHECK( feedback == fp3d_ui::text( "No suitable pocket in your inventory.", "背包无合适位置" ) );
+        CHECK( you.get_wielded_item() == held );
+    }
+    SECTION( "a long weapon stays held when all pockets are too short" ) {
+        REQUIRE( you.wear_item( item( itype_id( "backpack" ) ), false ) );
+        you.set_wielded_item( item( itype_id( "halberd" ) ) );
+        const auto held = you.get_wielded_item();
+        op.items.emplace_back( held, 1 );
+        REQUIRE_FALSE( fp3d_inventory::execute( op, you, here, &feedback ) );
+        CHECK( feedback == fp3d_ui::text( "No suitable pocket in your inventory.", "背包无合适位置" ) );
+        CHECK( you.get_wielded_item() == held );
+    }
+    CHECK( here.i_at( floor ).empty() );
 }
 
 TEST_CASE( "fp3d_stow_wielded_item_in_selected_container", "[fp3d][inventory][held_stow]" )

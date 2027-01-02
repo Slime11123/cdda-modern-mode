@@ -1017,7 +1017,10 @@ void Character::activate_cached_mutation( const trait_id &mut )
         return;
     } else if( !mdata.ranged_mutation.is_empty() ) {
         add_msg_if_player( mdata.ranged_mutation_message() );
-        avatar_action::fire_ranged_mutation( *this, item( mdata.ranged_mutation ) );
+        // Realtime has already fired the pseudo-weapon before committing the cost.
+        if( !get_creature_tracker().continuous_projection() ) {
+            avatar_action::fire_ranged_mutation( *this, item( mdata.ranged_mutation ) );
+        }
         tdata.powered = false;
         return;
     }

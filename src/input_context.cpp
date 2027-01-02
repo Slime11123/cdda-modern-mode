@@ -227,6 +227,17 @@ const std::string &input_context::input_to_action( const input_event &inp ) cons
         }
     }
 #if defined(ENABLE_FP3D)
+    // The native LOOK window uses character input even in a key-code world.
+    // Keep its explicit bindings first, then allow the modern nearby shortcut.
+    if( category == "LOOK" && is_registered_action( "LIST_ITEMS" ) &&
+        ( inp.type == input_event_t::keyboard_char || inp.type == input_event_t::keyboard_code ) ) {
+        const auto mode = fp3d_compositor::controls();
+        if( mode != fp3d_input::mode::original_2d &&
+            fp3d_input::resolve( mode, inp, 0.f ) == "listitems" ) {
+            static const std::string nearby = "LIST_ITEMS";
+            return nearby;
+        }
+    }
     // Preserve simple custom character shortcuts while gameplay bypasses IMEs.
     // Explicit key-code bindings above always take precedence.
     if( category == "DEFAULTMODE" && ( fp3d_compositor::captures_game_input() || fp3d_compositor::modern_2d_input() ) &&

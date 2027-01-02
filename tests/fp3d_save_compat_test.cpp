@@ -16,6 +16,7 @@
 #include "cata_imgui.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
+#include "color_loader.h"
 #include "sdl_geometry.h"
 #include "sdltiles.h"
 #include "fp3d_compositor.h"
@@ -53,6 +54,27 @@
 TEST_CASE( "modern_realtime_worlds_are_playable_by_default", "[simulation_mode]" )
 {
     CHECK( modern_realtime_preview_available() );
+}
+
+TEST_CASE( "room_world_is_selectable_before_creating_a_character", "[room_preview][simulation_mode]" )
+{
+    const WORLD *active = world_generator->active_world;
+    WORLD *created = world_generator->make_new_world( false, {}, true );
+    REQUIRE( created );
+    const std::string name = created->world_name;
+    const on_out_of_scope cleanup( [&] {
+        world_generator->delete_world( name, true );
+    } );
+    CHECK( world_generator->active_world == active );
+    CHECK( world_generator->get_world( name ) == created );
+    CHECK( created->simulation_settings().mode == world_simulation_mode::modern_realtime );
+    CHECK( created->world_saves.empty() );
+    const auto preview = fp3d_save_preview::for_room( *created, std::nullopt );
+    const auto guest = fp3d_save_preview::room_preview::decode( preview.encode() );
+    REQUIRE( guest );
+    CHECK( guest->world == name );
+    CHECK( guest->character == preview.character );
+    CHECK( WORLD( "regular world" ).simulation_settings().mode == world_simulation_mode::classic );
 }
 
 TEST_CASE( "room_preview_uses_save_browser_details_and_bounded_pixels", "[room_preview]" )
@@ -129,6 +151,31 @@ TEST_CASE( "load_world_badge_and_filters_follow_world_mode_even_without_characte
     CHECK( matches_save_mode( world_simulation_mode::modern_realtime, world ) == live );
 }
 
+TEST_CASE( "missing_user_palettes_use_packaged_defaults_and_preserve_overrides", "[profile_colors]" )
+{
+    WORLD *const world = world_generator->make_new_world( std::vector<mod_id>{} );
+    REQUIRE( world );
+    on_out_of_scope cleanup( [world]() {
+        world_generator->delete_world( world->world_name, true );
+    } );
+    REQUIRE( world->save() );
+    const cata_path root = world->folder_path();
+    const cata_path blocked = root / "blocked";
+    std::ofstream( blocked.get_unrelative_path() ) << "not a directory";
+    for( const auto &bundled : { PATH_INFO::colors(), PATH_INFO::datadir_path() / "raw" /
+                                "imgui_styles" / "default_style.json" } ) {
+        const auto name = bundled.get_unrelative_path().filename();
+        const auto custom = root / "config" / name;
+        CHECK( user_color_file_or_default( blocked / name, bundled ) == bundled );
+        REQUIRE( user_color_file_or_default( custom, bundled ) == custom );
+        CHECK( std::filesystem::file_size( custom.get_unrelative_path() ) ==
+               std::filesystem::file_size( bundled.get_unrelative_path() ) );
+        std::ofstream( custom.get_unrelative_path() ) << "[]";
+        REQUIRE( user_color_file_or_default( custom, bundled ) == custom );
+        CHECK( std::filesystem::file_size( custom.get_unrelative_path() ) == 2 );
+    }
+}
+
 TEST_CASE( "modern_realtime_quicksave_writes_and_registers_character_without_legacy_moves",
            "[realtime_quicksave]" )
 {
@@ -169,7 +216,17 @@ TEST_CASE( "modern_realtime_quicksave_writes_and_registers_character_without_leg
     ])" ).get_array() );
     REQUIRE( world->save() );
     REQUIRE( world->has_compression_enabled() == compressed );
+    // A blocked map-memory directory must not publish a partial first save.
+    const auto memory = path.parent_path() / ( entry.base_path() + ".mm1" );
+    std::ofstream( memory ) << "blocked";
+    REQUIRE( std::filesystem::is_regular_file( memory ) );
+    CHECK_FALSE( g->quicksave() );
+    CHECK_FALSE( world->save_exists( entry ) );
+    REQUIRE( std::filesystem::remove( memory ) );
+    const auto playtime = path.parent_path() / ( entry.base_path() + ".pt" );
+    REQUIRE( std::filesystem::create_directory( playtime ) );
     REQUIRE( g->quicksave() );
+    REQUIRE( std::filesystem::remove( playtime ) );
     REQUIRE( world->save_exists( entry ) );
     CHECK( realtime::can_quickload( path, compressed ) );
     for( const auto &suffix : { ".apu.json", ".ano.json" } ) {
@@ -196,13 +253,36 @@ TEST_CASE( "modern_realtime_quicksave_writes_and_registers_character_without_leg
     };
     CHECK( read_disk().find( "RealtimeQuickSaveFirstName" ) != std::string::npos );
 
+    // Simulate a completed publication with a journal that could not be
+    // removed (e.g. a virus scanner still had the file open). Do not reload.
+    const auto previous_stage = path.parent_path() / ".realtime-pending-4567";
+    const auto journal = path.parent_path() / "multiplayer" / ".publishing";
+    REQUIRE( std::filesystem::create_directory( previous_stage ) );
+    std::ofstream( journal ) << "MP1 .realtime-pending-4567 1\nMASTER 1 0 0\n";
+    REQUIRE( std::filesystem::is_regular_file( journal ) );
     you.name = "RealtimeQuickSaveSecondName";
     REQUIRE( g->get_moves_since_last_save() == 0 );
     REQUIRE( g->quicksave() );
+    CHECK_FALSE( std::filesystem::exists( journal ) );
+    CHECK_FALSE( std::filesystem::exists( previous_stage ) );
     CHECK( world_generator->last_character_name == you.get_save_id() );
     CHECK( realtime::can_quickload( path, compressed ) );
     CHECK( read_disk().find( "RealtimeQuickSaveSecondName" ) != std::string::npos );
     CHECK( world->world_saves.size() == initial_saves + 1 );
+
+    // Save-and-quit calls save() directly. An unrecognised journal must
+    // block publication, preserve the previous generation and allow retry.
+    const auto last_good = read_disk();
+    const auto quit_before = g->uquit;
+    std::ofstream( journal ) << "incomplete";
+    you.name = "RealtimeSaveQuitFixture";
+    CHECK_FALSE( g->save() );
+    CHECK( g->uquit == quit_before );
+    CHECK( read_disk() == last_good );
+    REQUIRE( std::filesystem::remove( journal ) );
+    REQUIRE( g->save() );
+    CHECK( read_disk().find( "RealtimeSaveQuitFixture" ) != std::string::npos );
+    CHECK( realtime::can_quickload( path, compressed ) );
 
     restore_on_out_of_scope restore_world_queue( main_menu::queued_world_to_load );
     restore_on_out_of_scope restore_character_queue( main_menu::queued_save_id_to_load );

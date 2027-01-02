@@ -22,6 +22,7 @@
 #include "activity_actor_definitions.h"
 #include "realtime_corpse_work.h"
 #include "realtime_item_work.h"
+#include "realtime_reading.h"
 #include "realtime_npc_work.h"
 #include "realtime_workbench.h"
 #include "realtime_craft_output.h"
@@ -2367,7 +2368,10 @@ bool read_activity_actor::player_read( avatar &you )
 {
     if( !you.has_identified( book->typeId() ) ) {
         you.identify( *book );
-        return true;
+        // finish() recalculates the full chapter duration on the same activity.
+        // Keep the reader, battery timer and study target through the transition.
+        return !continuous || !get_creature_tracker().continuous_projection() ||
+               !you.can_study_until_level( *book );
     }
 
     std::vector<std::string> fail_messages;
@@ -2463,7 +2467,9 @@ bool read_activity_actor::player_read( avatar &you )
                 }
 
                 if( learner->getID().get_value() == learner_id ) {
-                    continuous = false;
+                    continuous = continuous && learner == &you && is_realtime( you.activity ) &&
+                                 you.activity.name == realtime::study_to_limit &&
+                                 you.can_study_until_level( *book );
                 }
 
             } else {

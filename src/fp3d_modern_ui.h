@@ -5,6 +5,7 @@
 #include "fp3d_abilities.h"
 #include "fp3d_inventory.h"
 #include "realtime_item_work.h"
+#include "realtime_reading.h"
 #include "realtime_gunmod.h"
 #include <cstdint>
 #include <memory>
@@ -39,7 +40,7 @@ struct browse_device {
 struct study_book {
     item_location book;
     item_location device;
-    bool until_level;
+    realtime::reading_goal goal = realtime::reading_goal::once;
 };
 struct gunmod_install {
     item_location mod;

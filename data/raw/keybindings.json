@@ -5039,6 +5039,12 @@
     "name": "Rotate furniture preview",
     "bindings": [ { "input_method": "mouse", "key": "MOUSE_RIGHT_PRESSED" } ]
   },
+  { "type": "keybinding", "id": "look", "category": "MODERN_2D", "name": "Look around / check time", "bindings": [ { "input_method": "keyboard_code", "key": "x" } ] },
+  { "type": "keybinding", "id": "listitems", "category": "MODERN_2D", "name": "Nearby items and creatures", "bindings": [ { "input_method": "keyboard_any", "key": "v" } ] },
+  { "type": "keybinding", "id": "insert", "category": "MODERN_2D", "name": "Insert item", "bindings": [ { "input_method": "keyboard_code", "key": "v", "mod": [ "alt" ] } ] },
+  { "type": "keybinding", "id": "look", "category": "FP3D", "name": "Look around / check time", "bindings": [ { "input_method": "keyboard_code", "key": "x" } ] },
+  { "type": "keybinding", "id": "listitems", "category": "FP3D", "name": "Nearby items and creatures", "bindings": [ { "input_method": "keyboard_any", "key": "v" } ] },
+  { "type": "keybinding", "id": "insert", "category": "FP3D", "name": "Insert item", "bindings": [ { "input_method": "keyboard_code", "key": "v", "mod": [ "alt" ] } ] },
   { "type": "keybinding", "id": "FP3D_PANEL", "category": "MODERN_2D", "name": "2D modern survival panel", "bindings": [ { "input_method": "keyboard_code", "key": "TAB" } ] },
   { "type": "keybinding", "id": "FP3D_INTERACT", "category": "MODERN_2D", "name": "2D interact", "bindings": [ { "input_method": "keyboard_code", "key": "e" } ] },
   { "type": "keybinding", "id": "FP3D_HIGHLIGHT", "name": "Highlight nearby interactions", "bindings": [ { "input_method": "keyboard_code", "key": "LEFT_ALT" }, { "input_method": "keyboard_code", "key": "RIGHT_ALT" } ] },

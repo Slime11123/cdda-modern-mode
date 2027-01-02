@@ -2,6 +2,7 @@
 #include "realtime_fling.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_peer_scene.h"
+#include "fp3d_peer_view.h"
 #include "fp3d_udp_plants.h"
 #include "fp3d_peer_vehicles.h"
 #include "fp3d_scene.h"
@@ -59,6 +60,7 @@
 #include "mapgen.h"
 #include "monster.h"
 #include "fp3d_zombie_speed.h"
+#include "fp3d_sprite_geometry.h"
 #include "tile_variation.h"
 #include "mtype.h"
 #include "mutation.h"
@@ -964,22 +966,7 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
         active_effects.insert( active.get().get_id().str() );
     }
     image.bleeding = active_effects.count( "bleed" ) != 0;
-    switch( critter.get_size() ) {
-        case creature_size::tiny:
-            image.height = .35f;
-            break;
-        case creature_size::small:
-            image.height = .8f;
-            break;
-        case creature_size::large:
-            image.height = 2.4f;
-            break;
-        case creature_size::huge:
-            image.height = 3.2f;
-            break;
-        default:
-            break;
-    }
+    image.height = body_height( critter.get_size() );
     std::vector<std::string> character_status_icons;
     if( const monster *mon = critter.as_monster() ) {
         // Also identifies the visible actor for turn-based damage feedback.
@@ -1071,6 +1058,10 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
         image.height = you.is_crouching() ? 1.2f : 1.8f;
     } else {
         image.display_scale = actor_scale( image.kind == sprite_kind::character );
+    }
+    if( realtime && image.kind == sprite_kind::character ) {
+        image.height = fp3d_multiplayer::player_sprite_height(
+                           fp3d_multiplayer::peer_pose::posture( *critter.as_character(), here ) );
     }
     return image;
 }
@@ -1203,12 +1194,7 @@ void capture_sprites( scene_snapshot &scene, const avatar &you, const map &here,
             image.elevation = fp3d_scene::water_surface_height;
         }
         if( const auto &furniture = furniture_model( here.furn( p ).id().str() ) ) {
-            image.elevation += fp3d_furniture::item_surface( furniture->shape );
-            if( furniture->shape == fp3d_furniture::kind::udp_glass_cabinet ) {
-                // Fit the cutout inside the upper glass compartment at every
-                // camera pitch, including a fully camera-facing overhead quad.
-                image.height = .48f;
-            }
+            place_on_furniture( image, furniture->shape );
         }
         scene.sprites.push_back( std::move( image ) );
     }
@@ -2262,6 +2248,7 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
     result.origin = you.pos_abs();
     const bool realtime = g && get_creature_tracker().continuous_projection();
     if( realtime ) {
+        result.dragged_furniture = ::realtime::local_furniture_offsets();
         const auto &fraction = you.realtime_tile_position();
         result.player_offset = { static_cast<float>( fraction[0] - 0.5 ),
                                  static_cast<float>( fraction[1] - 0.5 ) };
@@ -3738,8 +3725,6 @@ static scene_snapshot capture_impl( avatar &you, const map &here, int above, int
                 // Only the camera owner gets is_avatar. Remote characters keep
                 // the local tileset body and overlays even when VRM is enabled.
                 auto image = describe_creature( guest, you, here, true );
-                image.height = fp3d_multiplayer::player_sprite_height(
-                                   fp3d_multiplayer::peer_pose::posture( guest, here ) );
                 image.display_scale = 1.f;
                 result.sprites.push_back( std::move( image ) );
             }

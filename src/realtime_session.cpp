@@ -581,6 +581,7 @@ combat_intent local_simulation::take_combat_input( player_id player )
         // then fall back to the latest held state (which may already be up).
         pending.aim_held = pressed->second.aim_held;
         pending.aim_point = pressed->second.aim_point;
+        pending.ranged_mutation = pressed->second.ranged_mutation;
         pending.melee_target = pressed->second.melee_target;
         pending.heading_degrees = pressed->second.heading_degrees;
         pending.aim_camera_pitch_degrees = pressed->second.aim_camera_pitch_degrees;
@@ -589,6 +590,7 @@ combat_intent local_simulation::take_combat_input( player_id player )
     if( pending.primary_pressed || pending.reload_pressed || pending.cancel_pressed ||
         pending.cycle_fire_mode ) {
         input.primary_pressed = false;
+        input.ranged_mutation.clear();
         input.reload_pressed = false;
         input.cancel_pressed = false;
         input.cycle_fire_mode = false;

@@ -4,6 +4,7 @@
 #include "cata_tiles.h"
 #include "tile_variation.h"
 #include "fp3d_vehicle_tile.h"
+#include "fp3d_vehicle_art.h"
 #if defined(ENABLE_FP3D)
 #include "fp3d_materials.h"
 #include "fp3d_player_hit.h"
@@ -23,6 +24,8 @@
 #include "fp3d_reload_ring.h"
 #include "fp3d_realtime_range.h"
 #include "fp3d_realtime_2d_pose.h"
+#include "realtime_furniture.h"
+#include "realtime_regions.h"
 #include "realtime_sight.h"
 #include "fp3d_admission.h"
 #include "fp3d_peer_inventory.h"
@@ -1660,6 +1663,10 @@ bool cata_tiles::sprite_walk_redraw_due( uint64_t now ) const
 }
 #endif
 
+#if defined(ENABLE_FP3D)
+static thread_local point dragged_sprite_pixels;
+#endif
+
 void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int width, int height,
                        std::multimap<point, formatted_text> &overlay_strings,
                        color_block_overlay_container &color_blocks, const point &pixel_offset )
@@ -2240,6 +2247,22 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
     };
 
 #if defined(ENABLE_FP3D)
+    std::vector<realtime::furniture_offset> dragged;
+    if( drawing_realtime_vehicles ) {
+        // Interpolate on the very same clock as the walker and the camera.
+        const auto add_drag = [&]( const avatar &walker ) {
+            if( const auto grip = realtime::dragging_furniture( walker ) ) {
+                const auto offset = fp3d_realtime_2d_pose::offset( walker );
+                dragged.push_back( grip->at( walker.pos_abs().x() + offset[0],
+                                             walker.pos_abs().y() + offset[1] ) );
+            }
+        };
+        add_drag( you );
+        for( const auto &remote : realtime::online_guests() ) {
+            add_drag( *remote.second );
+        }
+    }
+    std::vector<std::pair<tile_render_info *, point>> moving_fixtures;
     std::optional<pixel_water> water;
     if( !skip_covered_map && !fp3d_compositor::view_3d() &&
         ( title_demo || get_option<bool>( "FP3D_2D_WATER" ) ) && !you.is_underwater() && tileset_ptr ) {
@@ -2284,6 +2307,24 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
                         lit_level ll = var->ll;
                         std::array<bool, 5> invisible = var->invisible;
 
+#if defined(ENABLE_FP3D)
+                        // Defer just the moving fixture until the rows underneath are complete.
+                        if( !dragged.empty() && !invisible[0] &&
+                            ( f == &cata_tiles::draw_furniture || f == &cata_tiles::draw_field_or_item ) ) {
+                            const auto pos = here.get_abs( p.com.pos );
+                            const auto drag = std::find_if( dragged.begin(), dragged.end(), [&]( const auto &d ) {
+                                return d.tile == pos;
+                            } );
+                            if( drag != dragged.end() ) {
+                                if( f == &cata_tiles::draw_furniture ) {
+                                    moving_fixtures.emplace_back( &p, point(
+                                            std::lround( tile_width * drag->shift[0] ),
+                                            std::lround( tile_height * drag->shift[1] ) ) );
+                                }
+                                continue;
+                            }
+                        }
+#endif
                         if( f == &cata_tiles::draw_vpart_no_roof || f == &cata_tiles::draw_vpart_roof ) {
                             int temp_height_3d = p.com.height_3d;
                             // Reset height_3d to base when drawing vehicles
@@ -2321,6 +2362,16 @@ void cata_tiles::draw( const point &dest, const tripoint_bub_ms &center, int wid
 #endif
             }
         }
+#if defined(ENABLE_FP3D)
+        for( const auto &[entry, shift] : moving_fixtures ) {
+            const auto &sprite = std::get<tile_render_info::sprite>( entry->var );
+            dragged_sprite_pixels = shift;
+            draw_furniture( entry->com.pos, sprite.ll, entry->com.height_3d, sprite.invisible, false );
+            draw_field_or_item( entry->com.pos, sprite.ll, entry->com.height_3d, sprite.invisible, false );
+            dragged_sprite_pixels = point::zero;
+        }
+        moving_fixtures.clear();
+#endif
         if( drawing_realtime_vehicles ) {
             draw_realtime_vehicles( here, cur_zlevel, center.z() );
             for( int row = cur_any_tile_range.p_min.y; row < cur_any_tile_range.p_max.y; ++row ) {
@@ -3399,7 +3450,7 @@ cata_tiles::find_tile_looks_like( const std::string &id, TILE_CATEGORY category,
                 return std::nullopt;
             }
             const itype *new_it = item::find_type( itype_id( id ) );
-            return find_tile_looks_like( new_it->looks_like.str(), category, "",
+            return find_tile_looks_like( new_it->looks_like.str(), category, variant,
                                          looks_like_jumps_limit - 1 );
         }
 
@@ -3408,70 +3459,88 @@ cata_tiles::find_tile_looks_like( const std::string &id, TILE_CATEGORY category,
     }
 }
 
+const tile_type *resolve_character_overlay( const tileset &set, bool male, const std::string &overlay,
+        const std::string &variant, std::string &draw_id )
+{
+    const auto lookup = [&]( const std::string &key ) -> const tile_type * {
+        draw_id.clear();
+        str_append( draw_id, male ? "overlay_male_" : "overlay_female_", key );
+        if( const auto *tile = set.find_tile_type( draw_id ) ) {
+            return tile;
+        }
+        draw_id.clear();
+        str_append( draw_id, "overlay_", key );
+        if( const auto *tile = set.find_tile_type( draw_id ) ) {
+            return tile;
+        }
+        // Some packs only supply facial hair for one body sprite.
+        if( string_starts_with( key, "mutation_FACIAL_HAIR_" ) ) {
+            draw_id.clear();
+            str_append( draw_id, male ? "overlay_female_" : "overlay_male_", key );
+            return set.find_tile_type( draw_id );
+        }
+        return nullptr;
+    };
+
+    const bool active = string_starts_with( overlay, "mutation_active_" );
+    if( !variant.empty() ) {
+        if( const auto *tile = lookup( overlay + "_var_" + variant ) ) {
+            return tile;
+        }
+        if( active ) {
+            if( const auto *tile = lookup( "mutation_" + overlay.substr( 16 ) + "_var_" + variant ) ) {
+                return tile;
+            }
+        }
+    }
+    // A failed variant lookup must not strip the active state from the base lookup.
+    if( const auto *tile = lookup( overlay ) ) {
+        return tile;
+    }
+    if( string_starts_with( overlay, "mutation_" ) ) {
+        const std::string id = active ? "mutation_" + overlay.substr( 16 ) : overlay;
+        if( active ) {
+            if( const auto *tile = lookup( id ) ) {
+                return tile;
+            }
+        }
+        if( id == "mutation_FACIAL_HAIR_BEARD_VERY_LONG" ) {
+            if( const auto *tile = lookup( "mutation_FACIAL_HAIR_BEARD_LONG" ) ) {
+                return tile;
+            }
+        }
+        if( id == "mutation_FACIAL_HAIR_BEARD_VERY_LONG" || id == "mutation_FACIAL_HAIR_BEARD_LONG" ) {
+            return lookup( "mutation_FACIAL_HAIR_BEARD" );
+        }
+        return nullptr;
+    }
+
+    const std::string prefix = string_starts_with( overlay, "worn_" ) ? "worn_" :
+                               string_starts_with( overlay, "wielded_" ) ? "wielded_" : "";
+    std::string id = overlay.substr( prefix.size() );
+    for( int cnt = 1; cnt < 10 && !id.empty() && item::type_is_defined( itype_id( id ) ); ++cnt ) {
+        id = item::find_type( itype_id( id ) )->looks_like.str();
+        if( id.empty() ) {
+            break;
+        }
+        // Inherited equipment often shares its parent's art, including
+        // variants. Keep the worn/wielded prefix throughout the chain.
+        if( !variant.empty() ) {
+            if( const auto *tile = lookup( prefix + id + "_var_" + variant ) ) {
+                return tile;
+            }
+        }
+        if( const auto *tile = lookup( prefix + id ) ) {
+            return tile;
+        }
+    }
+    return nullptr;
+}
+
 bool cata_tiles::find_overlay_looks_like( const bool male, const std::string &overlay,
         const std::string &variant, std::string &draw_id )
 {
-    bool exists = false;
-
-    std::string looks_like;
-    std::string over_type;
-
-    if( string_starts_with( overlay, "worn_" ) ) {
-        looks_like = overlay.substr( 5 );
-        over_type = "worn_";
-    } else if( string_starts_with( overlay, "wielded_" ) ) {
-        looks_like = overlay.substr( 8 );
-        over_type = "wielded_";
-    } else {
-        looks_like = overlay;
-    }
-
-    // Try to draw variants, then fall back to drawing the base
-    // We can potentially do this twice for a variant of an active mutation
-    for( int i = 0; i < 2; ++i ) {
-        draw_id.clear();
-        str_append( draw_id,
-                    ( male ? "overlay_male_" : "overlay_female_" ), over_type, looks_like, "_var_",
-                    variant );
-        if( tileset_ptr->find_tile_type( draw_id ) ) {
-            return true;
-        }
-        draw_id.clear();
-        str_append( draw_id, "overlay_", over_type, looks_like, "_var_", variant );
-        if( tileset_ptr->find_tile_type( draw_id ) ) {
-            return true;
-        }
-        if( string_starts_with( looks_like, "mutation_active_" ) ) {
-            looks_like = "mutation_" + looks_like.substr( 16 );
-            continue;
-        }
-        break;
-    }
-    for( int cnt = 0; cnt < 10 && !looks_like.empty(); cnt++ ) {
-        draw_id.clear();
-        str_append( draw_id,
-                    ( male ? "overlay_male_" : "overlay_female_" ), over_type, looks_like );
-        if( tileset_ptr->find_tile_type( draw_id ) ) {
-            exists = true;
-            break;
-        }
-        draw_id.clear();
-        str_append( draw_id, "overlay_", over_type, looks_like );
-        if( tileset_ptr->find_tile_type( draw_id ) ) {
-            exists = true;
-            break;
-        }
-        if( string_starts_with( looks_like, "mutation_active_" ) ) {
-            looks_like = "mutation_" + looks_like.substr( 16 );
-            continue;
-        }
-        if( !item::type_is_defined( itype_id( looks_like ) ) ) {
-            break;
-        }
-        const itype *new_it = item::find_type( itype_id( looks_like ) );
-        looks_like = new_it->looks_like.str();
-    }
-    return exists;
+    return resolve_character_overlay( *tileset_ptr, male, overlay, variant, draw_id ) != nullptr;
 }
 
 void cata_tiles::set_disable_occlusion( const bool val )
@@ -3969,6 +4038,9 @@ bool cata_tiles::draw_from_id_string_internal( const std::string &id, TILE_CATEG
                                     category == TILE_CATEGORY::VEHICLE_PART &&
                                     ll != lit_level::MEMORIZED;
 #if defined(ENABLE_FP3D)
+    if( category == TILE_CATEGORY::FURNITURE || category == TILE_CATEGORY::ITEM ) {
+        screen_pos += dragged_sprite_pixels;
+    }
     if( !shaking_doors.empty() && ll != lit_level::MEMORIZED &&
         ( category == TILE_CATEGORY::TERRAIN || category == TILE_CATEGORY::FURNITURE ) ) {
         // A connected door may be drawn via a sub-tile or a looks_like alias.
@@ -6035,9 +6107,13 @@ std::vector<std::string> cata_tiles::peer_layers( const Character &who )
     for( const auto &overlay : overrides.empty() ? who.get_overlay_ids() :
          who.get_overlay_ids_when_override_look() ) {
         std::string id;
-        if( result.size() < 64 && find_overlay_looks_like( who.male, overlay.first, overlay.second, id ) ) {
+        if( find_overlay_looks_like( who.male, overlay.first, overlay.second, id ) ) {
             result.push_back( id );
         }
+    }
+    // Legacy inventory portraits include the base in the 64-entry limit.
+    if( result.size() > 64 ) {
+        result.erase( result.begin() + 1, result.end() - 63 );
     }
     return result;
 }
@@ -6089,7 +6165,8 @@ void cata_tiles::draw_debris( const std::string &id, float x, float y, float siz
                            metal ? SDL_Color{ 156, 161, 171, 255 } :
                            wood ? SDL_Color{ 173, 122, 76, 255 } : SDL_Color{ 157, 149, 136, 255 };
     // Resolve on the displaying client, never send host atlas indices.
-    const auto category = furn_str_id( id ).is_valid() ? TILE_CATEGORY::FURNITURE : TILE_CATEGORY::TERRAIN;
+    const auto category = string_starts_with( id, "vp_" ) ? TILE_CATEGORY::VEHICLE_PART :
+                          furn_str_id( id ).is_valid() ? TILE_CATEGORY::FURNITURE : TILE_CATEGORY::TERRAIN;
     auto found = find_tile_looks_like( id, category, "" );
     if( found && found->tile().multitile ) {
         for( const auto *suffix : { "_center", "_unconnected", "_edge" } ) {
@@ -6217,6 +6294,12 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
     if( !tileset_ptr ) {
         return false;
     }
+    if( category == TILE_CATEGORY::MONSTER && string_starts_with( id, "rid_" ) &&
+        !tileset_ptr->find_tile_type( id ) && !mtype_id( id ).is_valid() &&
+        mtype_id( id.substr( 4 ) ).is_valid() ) {
+        return draw_peer_tile( list, id.substr( 4 ), x, y, size, left, light, night_vision, cursor,
+                               category, entity_id, connections, rotation_override, walk_frame, evolving_from, growth );
+    }
     if( category == TILE_CATEGORY::MONSTER && !growth && !evolving_from.empty() &&
         realtime::evolution::layer( walk_frame ) ) {
         const unsigned seed = tile_variation::mix_seed( tile_variation::entity_seed( entity_id ) );
@@ -6259,10 +6342,44 @@ bool cata_tiles::draw_peer_tile( ImDrawList &list, const std::string &id, float 
             }
             return find_tile_with_season( "unknown" );
         }
-        if( string_starts_with( id, "vp_" ) ) {
+        if( category == TILE_CATEGORY::ITEM ) {
             const auto split = id.find( vehicles::variant_separator );
-            return find_tile_looks_like( id.substr( 0, split ), TILE_CATEGORY::VEHICLE_PART,
-                                         split == std::string::npos ? "" : id.substr( split + 1 ) );
+            const auto &base = split == std::string::npos ? id : id.substr( 0, split );
+            const auto variant = split == std::string::npos ? "" : id.substr( split + 1 );
+            if( auto art = find_tile_looks_like( base, category, variant ) ) {
+                return art;
+            }
+            // Resolve a missing mod sprite without constructing a random item on every frame.
+            const itype_id type( base );
+            if( item::type_is_defined( type ) ) {
+                const itype *definition = item::find_type( type );
+                const auto sym = UTF8_getch( definition->sym );
+                if( sym != 0 && sym < 256 ) {
+                    for( const int fg : { ascii_foreground( definition->color ), -1 } ) {
+                        if( auto glyph = find_tile_with_season( get_ascii_tile_id( sym, fg, -1 ) ) ) {
+                            return glyph;
+                        }
+                    }
+                }
+                if( auto art = find_tile_with_season( "unknown_item_" + definition->get_item_type_string() ) ) {
+                    return art;
+                }
+            }
+            if( auto art = find_tile_with_season( "unknown_item" ) ) {
+                return art;
+            }
+            return find_tile_with_season( "unknown" );
+        }
+        if( category == TILE_CATEGORY::VEHICLE_PART || string_starts_with( id, "vp_" ) ) {
+            const auto split = id.find( vehicles::variant_separator );
+            const auto end = split == std::string::npos ? split : id.find( vehicles::variant_separator, split + 1 );
+            const auto variant = split == std::string::npos ? "" : id.substr( split + 1, end - split - 1 );
+            const auto state = end == std::string::npos ? "" : id.substr( end + 1 );
+            auto art = find_tile_looks_like( id.substr( 0, split ), TILE_CATEGORY::VEHICLE_PART, variant );
+            return fp3d_vehicle::state_tile( art, state == "open", state == "broken",
+            [&]( const std::string &key ) {
+                return find_tile_with_season( key );
+            } );
         }
         if( category == TILE_CATEGORY::TERRAIN || string_starts_with( id, "t_" ) ) {
             return find_tile_looks_like( id, TILE_CATEGORY::TERRAIN, "" );

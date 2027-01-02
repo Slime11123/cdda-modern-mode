@@ -21,6 +21,8 @@
 #include "debug.h"
 
 #if defined(_WIN32)
+#   include <chrono>
+#   include <thread>
 #   include "platform_win.h"
 
 static const std::array invalid_names = {
@@ -177,11 +179,32 @@ bool rename_file( const std::filesystem::path &old_path, const std::filesystem::
 {
     setFsNeedsSync();
     std::error_code ec;
-    int attempts = 0;
-    do {
+    for( int attempt = 0; ; ++attempt ) {
         std::filesystem::rename( old_path, new_path, ec );
-    } while( ec && ++attempts < 3 );
-    return !ec;
+        if( !ec ) {
+            return true;
+        }
+#if defined(_WIN32)
+        // Brief readers (indexers, sync clients) often do not share DELETE.
+        // Retry the atomic replacement, never unlink the last good file.
+        const bool transient = ec == std::errc::permission_denied ||
+                               ec == std::errc::device_or_resource_busy ||
+                               ( ec.category() == std::system_category() &&
+                                 ( ec.value() == ERROR_SHARING_VIOLATION ||
+                                   ec.value() == ERROR_LOCK_VIOLATION || ec.value() == ERROR_ACCESS_DENIED ) );
+        if( !transient || attempt >= 5 ) {
+            break;
+        }
+        std::this_thread::sleep_for( std::chrono::milliseconds( 16 << attempt ) );
+#else
+        if( attempt >= 2 ) {
+            break;
+        }
+#endif
+    }
+    DebugLog( D_WARNING, DC_ALL ) << "Cannot rename " << old_path.u8string() << " to "
+                                 << new_path.u8string() << ": " << ec.value() << " " << ec.message();
+    return false;
 }
 
 std::string abs_path( const std::string &path )

@@ -793,7 +793,8 @@ bool Creature::sees( const map &here, const tripoint_bub_ms &t, bool is_avatar,
         const double dx = t.x() - pos.x() + tx - eye[0];
         const double dy = t.y() - pos.y() + ty - eye[1];
         const double distance = std::hypot( dx, dy );
-        if( distance > MAX_VIEW_DISTANCE || ( this->is_avatar() && player.outside_realtime_view( dx, dy ) ) ) {
+        const avatar *observer = as_avatar();
+        if( distance > MAX_VIEW_DISTANCE || ( observer && observer->outside_realtime_view( dx, dy ) ) ) {
             return false;
         }
         const int range = vision_range_at( *this, here, t, distance, range_mod );

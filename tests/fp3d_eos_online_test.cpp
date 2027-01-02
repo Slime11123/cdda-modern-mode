@@ -3,6 +3,7 @@
 #include "fp3d_eos_directory.h"
 #include "fp3d_eos_lobby.h"
 #include "fp3d_eos_rooms.h"
+#include "fp3d_eos_roster.h"
 #include "fp3d_room_link.h"
 
 TEST_CASE( "eos_directory_status_is_separate_from_room_membership", "[eos_lobby]" )
@@ -22,6 +23,78 @@ TEST_CASE( "eos_directory_status_is_separate_from_room_membership", "[eos_lobby]
     CHECK_FALSE( decode_status( "M:", false ) );
     CHECK_FALSE( decode_status( "O:Name\nOther", false ) );
     CHECK_FALSE( decode_status( "S:" + std::string( 97, 'A' ), false ) );
+}
+
+TEST_CASE( "eos_manual_refresh_blocks_repeated_requests_for_three_seconds", "[eos_lobby][mp_rooms]" )
+{
+    using namespace std::chrono_literals;
+    fp3d_eos::room_browser list;
+    const auto now = fp3d_eos::room_browser::clock::now();
+    list.busy = true;
+    CHECK_FALSE( list.request_refresh( now ) );
+    list.busy = false;
+    CHECK( list.request_refresh( now ) );
+    CHECK( list.refresh_seconds( now ) == 3 );
+    CHECK( list.refresh_seconds( now + 1s ) == 2 );
+    CHECK_FALSE( list.request_refresh( now + 2999ms ) );
+    CHECK( list.refresh_seconds( now + 2999ms ) == 1 );
+    CHECK( list.refresh_seconds( now + 3s ) == 0 );
+    CHECK( list.request_refresh( now + 3s ) );
+}
+
+TEST_CASE( "eos_public_directory_combines_full_pages_and_expires_old_names", "[eos_lobby]" )
+{
+    using namespace fp3d_eos;
+    using namespace directory_pages;
+    using namespace std::chrono_literals;
+    const std::string home = std::string( prefix ) + "1";
+    const std::string away = std::string( prefix ) + "2";
+    CHECK( valid_page( home ) );
+    CHECK_FALSE( valid_page( std::string( prefix ) + "01" ) );
+    CHECK_FALSE( valid_page( away + "x" ) );
+    CHECK_FALSE( valid_page( "cddamodernroomv1ABCDE23456" ) );
+
+    std::vector<player_status> guests( 63, { std::string( 96, 'x' ), activity::multiplayer, false } );
+    guests.push_back( { "old name", activity::online, true } );
+    const auto full = pack( guests, encode_status( "同名:QA", activity::solo ) );
+    const auto remote = unpack( full, 64 );
+    REQUIRE( remote.size() == 64 );
+    CHECK( remote.front().name == "同名:QA" );
+    CHECK( remote.front().playing == activity::solo );
+    CHECK_FALSE( remote.front().self );
+    CHECK( remote.back().playing == activity::multiplayer );
+    CHECK( unpack( full, 63 ).empty() );
+    auto broken = full;
+    broken.back() = "1\nX:invalid";
+    CHECK( unpack( broken, 64 ).empty() );
+    broken.back() = "1\nO:" + std::string( 97, 'y' );
+    CHECK( unpack( broken, 64 ).empty() );
+
+    cache pages;
+    const auto now = cache::clock::now();
+    directory_view view;
+    pages.local = { { "同名:QA", activity::online, true }, { "Guest", activity::multiplayer, false } };
+    pages.replace( { { home, remote }, { away, remote }, { away, remote } }, now );
+    pages.merge( view, home, now );
+    REQUIRE( view.players.size() == 66 );
+    CHECK( view.players.front().self );
+    CHECK( view.players.back().name == "同名:QA" );
+    CHECK_FALSE( view.players.back().self );
+    CHECK( view.players.back().playing == activity::solo );
+
+    const auto renamed = pack( { { "Pending", activity::syncing, false } },
+                               encode_status( "Renamed", activity::multiplayer ) );
+    pages.replace( { { away, unpack( renamed, 1 ) } }, now + 10s );
+    pages.merge( view, home, now + 20s );
+    REQUIRE( view.players.size() == 3 );
+    CHECK( view.players.back().name == "Renamed" );
+    CHECK( view.players.back().playing == activity::multiplayer );
+    pages.update_local( view, home, pages.local, now + 40s );
+    CHECK( view.players.size() == 2 );
+    pages.replace( { { away, remote } }, now + 41s );
+    pages.replace( {}, now + 42s );
+    pages.merge( view, home, now + 42s );
+    CHECK( view.players.size() == 2 );
 }
 
 TEST_CASE( "eos_and_direct_motion_use_the_same_delivery_rules", "[eos_lobby][mp_hybrid]" )

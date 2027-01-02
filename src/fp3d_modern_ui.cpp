@@ -933,6 +933,7 @@ class panel : public cataimgui::window
                 switch( kind ) {
                     case op::disassemble: peer->request( index, "disassemble", quantity ); break;
                     case op::wield: peer->request( index, "wield" ); break;
+                    case op::stow: peer->request( index, "stow" ); break;
                     case op::wear: peer->request( index, "wear" ); break;
                     case op::takeoff: peer->request( index, "takeoff" ); break;
                     case op::pickup:
@@ -1074,6 +1075,7 @@ class panel : public cataimgui::window
                                    kind == fp3d_inventory::operation_kind::place ||
                                    kind == fp3d_inventory::operation_kind::pickup ||
                                    kind == fp3d_inventory::operation_kind::wield ||
+                                   kind == fp3d_inventory::operation_kind::stow ||
                                    kind == fp3d_inventory::operation_kind::wear ||
                                    kind == fp3d_inventory::operation_kind::takeoff;
             result = std::move( action );
@@ -2161,6 +2163,10 @@ class panel : public cataimgui::window
                                        you.can_takeoff( *loc ).success() );
                 const char *remove_hint = fp3d_ui::text( "This equipment cannot currently be removed.",
                                           "当前无法脱下这件装备，请先检查依赖它的其他装备。" );
+                if( wielded && ImGui::MenuItem( fp3d_ui::text( "Stow in a suitable pocket",
+                                                "放到背包合适位置" ) ) ) {
+                    submit( kind::stow, index, {}, count );
+                }
                 if( !liquid && ( remote ? !entry.nearby : loc.held_by( you ) ) &&
                     command( fp3d_ui::text( "Drop at your feet", "放到脚下" ), removable, remove_hint ) ) {
                     submit( kind::drop, index, {}, popup_quantity );
@@ -2304,9 +2310,11 @@ class panel : public cataimgui::window
                                 fp3d_ui::text( "Check access to this book.", "请检查书籍归属和能否取到这本书。" ) ) ) {
                         peer->request( index, "read" );
                     }
-                    if( option( detail::study, fp3d_ui::text( "Read until you gain a level", "阅读至技能升级" ),
-                                fp3d_ui::text( "Check identification and skill level.", "请检查书籍鉴定状态和技能等级。" ) ) ) {
-                        peer->request( index, "study" );
+                    for( const auto goal : realtime::study_goals ) {
+                        if( option( detail::study, realtime::study_label( goal ),
+                                    fp3d_ui::text( "Check skill requirements and the training limit.", "请检查技能要求及本书的教学上限。" ) ) ) {
+                            peer->request( index, goal == realtime::reading_goal::book_limit ? "study_limit" : "study" );
+                        }
                     }
                     if( remote->deferred_actions &&
                         ImGui::MenuItem( fp3d_ui::text( "Show more options for this item", "显示此物品的更多选项" ) ) ) {
@@ -2879,9 +2887,12 @@ class panel : public cataimgui::window
                                      fp3d_ui::text( "Skim book", "浏览书籍" ) ) ) {
                     submit( kind::use, index, {}, 1 );
                 }
-                if( live_world && you.can_study_until_level( *loc ) &&
-                    ImGui::MenuItem( fp3d_ui::text( "Read until you gain a level", "阅读至技能升级" ) ) ) {
-                    pending_study = study_book{ loc, {}, true };
+                if( live_world && you.can_study_until_level( *loc ) ) {
+                    for( const auto goal : realtime::study_goals ) {
+                        if( ImGui::MenuItem( realtime::study_label( goal ) ) ) {
+                            pending_study = study_book{ loc, {}, goal };
+                        }
+                    }
                 }
                 draw_local_gunmod_options( loc );
                 if( live_world && loc->is_craft() && !resume ) {
@@ -3034,10 +3045,10 @@ class panel : public cataimgui::window
             }
             const pickup_source old = pickup_sources.empty() ? pickup_source{} :
                                       pickup_sources[pickup_source_index];
-            const auto ground = peer ? std::string() :
+            const auto ground = peer ? peer->ground_sprite :
                                 here.ter( pickup_target ? here.get_bub( *pickup_target ) :
                                           you.pos_bub( here ) ).id().str();
-            pickup_sources = { { fp3d_ui::text( "Ground", "地面" ), ground, std::nullopt, std::nullopt } };
+            pickup_sources = { { fp3d_ui::text( "Ground", "地面" ), ground, std::nullopt, std::nullopt, std::nullopt } };
             for( size_t i = 0; i < view.groups.size(); ++i ) {
                 const auto &group = view.groups[i];
                 if( ( peer ? !group.nearby : !group.tile ) || ( pickup_target && group.tile != pickup_target ) ) {
@@ -3420,11 +3431,14 @@ class panel : public cataimgui::window
                                          you.has_identified( book->typeId() ) ?
                                          fp3d_ui::text( "Read once", "阅读一次" ) :
                                          fp3d_ui::text( "Skim book", "浏览书籍" ) ) ) {
-                        pending_study = study_book{ source, reader, false };
+                        pending_study = study_book{ source, reader };
                     }
-                    if( you.can_study_until_level( *book ) &&
-                        ImGui::MenuItem( fp3d_ui::text( "Read until you gain a level", "阅读至技能升级" ) ) ) {
-                        pending_study = study_book{ source, reader, true };
+                    if( you.can_study_until_level( *book ) ) {
+                        for( const auto goal : realtime::study_goals ) {
+                            if( ImGui::MenuItem( realtime::study_label( goal ) ) ) {
+                                pending_study = study_book{ source, reader, goal };
+                            }
+                        }
                     }
                     ImGui::EndDisabled();
                     ImGui::EndMenu();
@@ -3542,9 +3556,10 @@ class panel : public cataimgui::window
                 const auto *group = source.group ? &view.groups[*source.group] : nullptr;
                 // The Ground tab aggregates nearby ground piles. Even when it
                 // has no specific group, dropping on it targets the player's tile.
-                const bool container = group && !source.sprite.empty() && group->tile;
-                if( ( group && group->tile ) || !peer ) {
-                    const auto destination = group && group->tile ? *group->tile : you.pos_abs();
+                const bool container = group && !group->source_sprite.empty() && group->tile;
+                const auto destination = group && group->tile ? group->tile :
+                                         peer ? peer->feet : std::make_optional( you.pos_abs() );
+                if( destination ) {
                     ImGui::PushStyleColor( ImGuiCol_DragDropTarget, palette::color( palette::accent ) );
                     target( fp3d_inventory::operation_kind::place, {}, destination,
                             group && group->vehicle, -1, true, -1, container );
@@ -4097,7 +4112,9 @@ class panel : public cataimgui::window
                 }
             }
             const auto targets = peer ? peer->placements : fp3d_inventory::placement_tiles( you, here );
-            if( targets.empty() ) {
+            if( std::none_of( targets.begin(), targets.end(), [&]( const auto &tile ) {
+                return !peer || tile.position != peer->feet;
+            } ) ) {
                 action_message = fp3d_ui::text( "No adjacent tile is available.", "周围没有可放置的地块。" );
                 return;
             }
@@ -4126,6 +4143,9 @@ class panel : public cataimgui::window
                 return true;
             }
             const auto &tile = tiles[index];
+            if( tile.position == peer->feet ) {
+                return false;
+            }
             // Icon targets can include both a fixture and cargo on one tile.
             // The map picker keeps one target per tile, preferring cargo.
             return std::none_of( tiles.begin(), tiles.begin() + index, [&]( const auto &other ) {
@@ -6867,12 +6887,19 @@ class panel : public cataimgui::window
                     if( id->activated ) {
                         const bool ready = peer ? peer->ready.count( id ) != 0 : fp3d_abilities::mutation_ready( you, id );
                         const bool dig = peer && !active && ( id.str() == "BURROW" || id.str() == "BURROWLARGE" );
-                        const auto label = dig ? fp3d_ui::text( "Activate · Choose a digging site", "启用 · 选择挖掘地点" ) :
+                        const bool aim = ( live_world || peer ) && !active && fp3d_abilities::targeted_mutation( id );
+                        const auto label = aim ? fp3d_ui::text( "Activate · Aim", "启用 · 瞄准" ) :
+                                           dig ? fp3d_ui::text( "Activate · Choose a digging site", "启用 · 选择挖掘地点" ) :
                                            active ? fp3d_ui::text( "Deactivate", "停用" ) :
                                            fp3d_ui::text( "Activate", "启用" );
                         ImGui::BeginDisabled( !ready );
                         if( yellow_button( label ) ) {
-                            if( dig ) {
+                            if( aim ) {
+                                const auto name = peer ? peer->profile.mutations.at( id ).first : you.mutation_name( id );
+                                if( fp3d_abilities::select_targeted_mutation( id, name ) ) {
+                                    is_open = false;
+                                }
+                            } else if( dig ) {
                                 peer_build_jump = true;
                                 remembered_page = 3;
                                 peer->build_project = -1;
@@ -6891,7 +6918,7 @@ class panel : public cataimgui::window
                                 "Requires 50 mana. Return to human form before changing forms.",
                                 "化形需要 50 点法力。切换形态前，请先停用当前形态，恢复人形。" ) );
                         } else if( !ready ) {
-                            ImGui::TextDisabled( "%s", peer && !dig && peer->needs_local_target.count( id ) ?
+                            ImGui::TextDisabled( "%s", peer && !dig && !aim && peer->needs_local_target.count( id ) ?
                                 fp3d_ui::text( "This effect requires a local target or script interface.",
                                                "此能力需要尚未同步的目标或脚本界面。" ) :
                                 fp3d_ui::text( "Activation requires more resources or a different condition.", "当前资源或状态不足以启用。" ) );
@@ -7710,9 +7737,12 @@ class panel : public cataimgui::window
                                        fp3d_ui::text( "Skim book", "浏览书籍" ) ) ) {
                         peer->request( i, "read" );
                     }
-                    if( ( flags & detail::study ) &&
-                        yellow_button( fp3d_ui::text( "Read until you gain a level", "阅读至技能升级" ) ) ) {
-                        peer->request( i, "study" );
+                    if( flags & detail::study ) {
+                        for( const auto goal : realtime::study_goals ) {
+                            if( yellow_button( realtime::study_label( goal ) ) ) {
+                                peer->request( i, goal == realtime::reading_goal::book_limit ? "study_limit" : "study" );
+                            }
+                        }
                     }
                     ImGui::PopID();
                 }
@@ -8004,7 +8034,7 @@ class panel : public cataimgui::window
                 ImGui::Separator();
                 palette::title( fp3d_ui::text( "Recent Messages", "最近消息" ) );
                 for( const auto &message : hud.messages ) {
-                    ImGui::TextWrapped( "%s", message.text.c_str() );
+                    cataimgui::draw_colored_text( message.text, message.color, ImGui::GetContentRegionAvail().x );
                 }
             } else if( peer && more_section == 1 && peer->editing_zone ) {
                 guest_zone_editor();
@@ -8261,6 +8291,7 @@ class panel : public cataimgui::window
                     ImGui::SameLine();
                     if( ImGui::Selectable( label.c_str(), fp3d_spell_mode::selected &&
                                            fp3d_spell_mode::selected->id == row.id && fp3d_spell_mode::selected->wand == row.wand ) ) {
+                        fp3d_abilities::aimed_mutation.reset();
                         fp3d_spell_mode::selected = fp3d_spell_mode::selection{ row, name, price };
                         is_open = false;
                     }
@@ -9985,7 +10016,7 @@ class panel : public cataimgui::window
                 const auto &source = request->items.front().first;
                 if( source && source->type->can_use( "learn_spell" ) ) {
                     is_open = true;
-                    return study_book{ source, {}, false };
+                    return study_book{ source, {} };
                 }
             }
             if( request && ( fp3d_inventory::is_deployment( *request ) ||
@@ -10037,6 +10068,7 @@ class panel : public cataimgui::window
                 request->kind != fp3d_inventory::operation_kind::insert &&
                 request->kind != fp3d_inventory::operation_kind::place &&
                 request->kind != fp3d_inventory::operation_kind::wield &&
+                request->kind != fp3d_inventory::operation_kind::stow &&
                 request->kind != fp3d_inventory::operation_kind::wear &&
                 request->kind != fp3d_inventory::operation_kind::takeoff &&
                 request->kind != fp3d_inventory::operation_kind::follower_order &&
@@ -10199,6 +10231,7 @@ class panel : public cataimgui::window
                                 result->kind == fp3d_inventory::operation_kind::insert ||
                                 result->kind == fp3d_inventory::operation_kind::pickup ||
                                 result->kind == fp3d_inventory::operation_kind::wield ||
+                                result->kind == fp3d_inventory::operation_kind::stow ||
                                 result->kind == fp3d_inventory::operation_kind::wear ||
                                 result->kind == fp3d_inventory::operation_kind::takeoff ||
                                 result->kind == fp3d_inventory::operation_kind::follower_order ||

@@ -16,4 +16,12 @@ void load_overlay_ordering_into_array( const JsonObject &jsobj,
 int get_overlay_order_of_mutation( const std::string &mutation_id_string );
 void reset_overlay_ordering();
 
+#if defined(TILES)
+class tileset;
+struct tile_type;
+// Resolve the same character layer for the 2D renderer and 3D sprite compositor.
+const tile_type *resolve_character_overlay( const tileset &set, bool male, const std::string &overlay,
+        const std::string &variant, std::string &draw_id );
+#endif
+
 #endif // CATA_SRC_OVERLAY_ORDERING_H

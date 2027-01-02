@@ -2751,6 +2751,13 @@ std::string interaction_prompt()
 }
 bool draw_menu_background( int x, int y, int width, int height )
 {
+    // The inspection cursor and list trails live on the native map. A frozen
+    // camera view would cover both the highlighted square and view_offset.
+    if( !peer_session && !curtain_peek && controls() == fp3d_input::mode::first_person_3d &&
+        ( active_input_category == "LOOK" || active_input_category == "LIST_ITEMS" ||
+          active_input_category == "LIST_MONSTERS" ) && !get_creature_tracker().continuous_projection() ) {
+        return false;
+    }
     SDL_Texture *native_view = gpu_live_world && enabled && in_world ? gpu_live_world->texture() :
                                nullptr;
     if( curtain_peek ) {
@@ -3118,6 +3125,7 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
     static std::uint64_t last_tick = 0;
     static std::uint64_t terrain_revision = 0;
     static std::uint64_t actor_revision = 0;
+    static std::vector<std::uint64_t> visible_players;
     static bool cut = false;
     const auto &self = display.front();
     peer_monster_tethers = view.monster_tethers( display, std::chrono::steady_clock::now() );
@@ -3137,10 +3145,21 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
                                   self.flags & ( pose::crouching | pose::prone ) );
     const auto actors = std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ?
                         view.creature_tick : 0;
-    if( !latest_scene || last_tick != view.tick || terrain_revision != view.terrain.version ||
+    // A teammate can enter or leave the visible set during interpolation or
+    // a same-tick update. Updating offsets alone cannot add or remove sprites.
+    const bool same_players = std::equal( display.begin(), display.end(),
+                                        visible_players.begin(), visible_players.end(),
+    []( const auto &p, std::uint64_t id ) {
+        return p.id == id;
+    } );
+    if( !latest_scene || !same_players || last_tick != view.tick || terrain_revision != view.terrain.version ||
         latest_scene->peer_terrain_serial != view.terrain.received_map_serial ||
         actor_revision != actors || cut != visual_overhead() || latest_scene->origin.z() != self.z ) {
         actor_revision = actors;
+        visible_players.clear();
+        for( const auto &p : display ) {
+            visible_players.push_back( p.id );
+        }
         cut = visual_overhead();
         last_tick = view.tick;
         terrain_revision = view.terrain.version;
@@ -3149,8 +3168,16 @@ bool present_peer_scene( const fp3d_multiplayer::peer_view &view,
         peer_scene_turn = view.environment ? view.environment->turn : 0;
         publish( fp3d_multiplayer::capture_peer_scene( view, display, cut,
                  latest_scene ? &*latest_scene : nullptr ) );
-    } else if( fp3d_multiplayer::update_peer_offsets( *latest_scene, view, display ) ) {
-        latest_scene->render_generation = ++published_generation;
+    } else {
+        bool appearance_changed = false;
+        if( fp3d_multiplayer::update_peer_offsets( *latest_scene, view, display, &appearance_changed ) ) {
+            latest_scene->render_generation = ++published_generation;
+            // A same-tick equipment change can require a new atlas slot.
+            // Pure interpolation still reuses the resident materials.
+            if( appearance_changed ) {
+                contents_generation = latest_scene->render_generation;
+            }
+        }
     }
     return gpu_live_world->texture() != nullptr;
 }
@@ -5243,7 +5270,7 @@ static void draw_monster_bars( const gpu_view_state &frame, const SDL_FRect &vie
             }
             const auto it = peer->creatures.find( image.creature_entity_id );
             if( it == peer->creatures.end() || it->second.health <= 0 ||
-                !peer->creature_sprite_visible( it->second ) ) {
+                !fp3d_multiplayer::draw_creature_in_view( *peer, it->second ) ) {
                 continue;
             }
             action = it->second.action_progress;

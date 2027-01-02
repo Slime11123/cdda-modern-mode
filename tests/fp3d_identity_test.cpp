@@ -63,6 +63,7 @@
 #include "veh_appliance.h"
 #include "veh_type.h"
 #include "fp3d_peer_inventory.h"
+#include "fp3d_abilities.h"
 #include "cata_imgui.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_hud.h"
@@ -912,6 +913,10 @@ TEST_CASE( "multiplayer_npc_appearance_uses_viewer_tiles_and_visibility", "[dire
     viewer.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
     npc &ally = spawn_npc( point_bub_ms( 64, 65 ), "test_talker" );
     ally.set_realtime_entity_id( 351 );
+    const trait_id hair( "hair_messy" );
+    ally.set_mutation( hair );
+    ally.set_mut_variant( hair, hair->variant( "red" ) );
+    ally.set_mutation( trait_id( "ELECTRORECEPTORS" ) );
     ally.set_wielded_item( item( itype_id( "rock" ) ) );
     here.build_map_cache( 0, true );
     here.update_visibility_cache( 0 );
@@ -942,6 +947,12 @@ TEST_CASE( "multiplayer_npc_appearance_uses_viewer_tiles_and_visibility", "[dire
     CHECK_FALSE( image.is_avatar );
     CHECK( image.creature_entity_id == 351 );
     CHECK( image.overlays == actor.outfit->overlays );
+    CHECK( std::any_of( image.overlays.begin(), image.overlays.end(), []( const auto &layer ) {
+        return layer.first == "mutation_hair_messy" && layer.second == "red";
+    } ) );
+    CHECK( std::any_of( image.overlays.begin(), image.overlays.end(), []( const auto &layer ) {
+        return layer.first == "mutation_ELECTRORECEPTORS" && layer.second.empty();
+    } ) );
     tile.remembered = true;
     CHECK( capture_peer_scene( peer, { self }, true ).sprites.size() == 1 );
 }
@@ -1922,6 +1933,220 @@ TEST_CASE( "multiplayer_3d_scene_uses_visible_layers_and_one_local_model", "[dir
     CHECK( capture_peer_scene( view, view.players, false ).cells.empty() );
 }
 
+TEST_CASE( "multiplayer_keeps_character_appearance_and_colors", "[direct_lobby][mp_outfit]" )
+{
+    avatar who;
+    who.set_body();
+    who.normalize();
+    const auto check_style = [&]( const trait_and_var &style ) {
+        CAPTURE( style.trait.str(), style.variant );
+        who.set_mutation( style.trait, style.trait->variant( style.variant ) );
+        const auto look = fp3d_multiplayer::player_outfit::capture( who );
+        CHECK( std::any_of( look.overlays.begin(), look.overlays.end(), [&]( const auto &layer ) {
+            return layer.first == "mutation_" + style.trait.str() && layer.second == style.variant;
+        } ) );
+        who.unset_mutation( style.trait );
+    };
+    for( const std::string type : { "hair_style", "facial_hair", "eye_color", "skin_tone" } ) {
+        const auto styles = mutations_var_in_type( type );
+        REQUIRE_FALSE( styles.empty() );
+        for( const auto &style : styles ) {
+            check_style( style );
+        }
+    }
+    for( const std::string id : { "ELFAEYES", "ELECTRORECEPTORS", "BIOLUM0", "BIOLUM1", "BIOLUM1_active",
+                                 "BIOLUM2", "BIOLUM2_active", "CLAWS_RETRACT", "CLAWS_RETRACT_active",
+                                 "TROGLO", "TROGLO2", "THRESH_FELINE", "RADIOACTIVE2", "HORNS", "TAIL_LONG" } ) {
+        check_style( { trait_id( id ), "" } );
+    }
+}
+
+TEST_CASE( "realtime_hud_warns_the_exposed_player_only", "[mp_visual_parity]" )
+{
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    const on_out_of_scope cleanup( [&] {
+        tracker.set_continuous_projection( previous );
+        clear_map();
+        clear_avatar();
+    } );
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 87351 ) );
+    const bool expose_guest = GENERATE( false, true );
+    const tripoint_bub_ms danger( 65, 65, 0 );
+    const auto safe = danger + point( -12, 0 );
+    host.setpos( here, expose_guest ? safe : danger );
+    guest.setpos( here, expose_guest ? danger : safe );
+    spawn_test_monster( "mon_zombie", danger + tripoint::east );
+    here.add_field( danger, field_type_str_id( "fd_fire" ).id(), 2 );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    guest.recalc_sight_limits();
+    host.add_effect( efftype_id( "wet" ), 2_minutes );
+    guest.add_effect( efftype_id( "wet" ), 2_minutes );
+    const auto local = fp3d_hud::capture( host );
+    const auto remote = fp3d_hud::capture_peer( guest );
+    const auto check = []( const fp3d_hud::data &hud, bool exposed ) {
+        // Fire stays in warnings. The hostile leads the effect list exactly once.
+        CHECK( hud.warnings.size() == ( exposed ? 1 : 0 ) );
+        REQUIRE_FALSE( hud.effect_icons.empty() );
+        CHECK( hud.effect_icons.front().is_hostile_alert() == exposed );
+        CHECK( std::count_if( hud.effect_icons.begin(), hud.effect_icons.end(),
+        []( const auto &entry ) { return entry.is_hostile_alert(); } ) == ( exposed ? 1 : 0 ) );
+        CHECK( std::any_of( hud.effect_icons.begin(), hud.effect_icons.end(),
+        []( const auto &entry ) { return entry.tile_id == "overlay_effect_wet"; } ) );
+        if( exposed ) {
+            const auto &label = hud.effect_icons.front().label;
+            CHECK( hud.warnings.front().find( label ) == std::string::npos );
+            const auto menu = fp3d_hud::warning_rows( hud, 80, true );
+            REQUIRE_FALSE( menu.empty() );
+            CHECK( menu.front().find( label ) == 0 );
+        }
+    };
+    check( local, !expose_guest );
+    check( remote, expose_guest );
+    check( fp3d_hud::capture_peer( host ), !expose_guest );
+    clear_creatures();
+    here.remove_field( danger, field_type_str_id( "fd_fire" ).id() );
+    check( fp3d_hud::capture( host ), false );
+    check( fp3d_hud::capture_peer( guest ), false );
+}
+
+TEST_CASE( "item_style_is_local_and_not_a_hotbar_identity_switch", "[mp_visual_parity]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    set_time_to_day();
+    auto &here = get_map();
+    avatar guest;
+    clear_character( guest );
+    guest.setID( character_id( 87352 ) );
+    guest.setpos( here, tripoint_bub_ms( 64, 65, 0 ) );
+    guest.recalc_sight_limits();
+    const bool drug = GENERATE( false, true );
+    const bool host = GENERATE( false, true );
+    const std::string type = drug ? "adderall" : "m1911";
+    const std::string variant = drug ? "adderall" : "m1911_MEU";
+    const std::string option = drug ? "SHOW_DRUG_VARIANTS" : "SHOW_GUN_VARIANTS";
+    item object{ itype_id( type ) };
+    object.set_itype_variant( variant );
+    guest.set_wielded_item( object );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    fp3d_inventory::hotbar bar;
+    const fp3d_inventory::scoped_hotbar use( bar );
+    inventory_session server;
+    std::string wire;
+    {
+        const override_option setting( option, host ? "true" : "false" );
+        fp3d_inventory::assign_slot( 0, guest.get_wielded_item() );
+        CHECK( fp3d_inventory::slot_icons( guest ).front().variant == ( host ? variant : "" ) );
+        CHECK( fp3d_inventory::slot_icons( guest, false ).front().variant == variant );
+        wire = server.handle( guest, here, "open" );
+    }
+    const override_option setting( option, host ? "false" : "true" );
+    inventory_snapshot panel;
+    REQUIRE( panel.read( wire ) );
+    REQUIRE( panel.details.size() == 1 );
+    CHECK( panel.details.front().variant == ( host ? "" : variant ) );
+    const auto after = fp3d_inventory::slot_icons( guest );
+    CHECK( after.front().id == type );
+    CHECK( after.front().variant == panel.details.front().variant );
+    peer_view view;
+    const auto packet = std::string( R"({"tick":1,"version":1,"players":[{"id":3,"x":64,"y":65,
+        "z":0,"name":"QA","left":false,"layers":["player_male"]}],"hud":{"ping":12,"time":"",
+        "temp":"","mission":"","movement":"","noise":"","held":"","variant":"","weapon":"",
+        "empty":true,"warnings":[],"effects":[],"body":[[1,1,"white"],[1,1,"white"],[1,1,"white"],
+        [1,1,"white"],[1,1,"white"],[1,1,"white"]],"status":[["","",0,0],["","",0,0],
+        ["","",0,0],["","",0,0],["","",0,0]],"sounds":[],"active":0,"bar":[[")" ) +
+        type + "\",\"" + variant + R"("],["",""],["",""],["",""],["",""],["",""],["",""],["",""]]}})";
+    REQUIRE( view.apply_poses( packet ) );
+    REQUIRE( view.hud.hotbar_icons.size() == 8 );
+    CHECK( view.hud.hotbar_icons.front().variant == panel.details.front().variant );
+}
+
+TEST_CASE( "realtime_character_pose_and_effects_match_the_peer_scene", "[mp_visual_parity]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &tracker = get_creature_tracker();
+    const bool previous = tracker.continuous_projection();
+    tracker.set_continuous_projection( true );
+    restore_on_out_of_scope icons( show_creature_overlay_icons );
+    show_creature_overlay_icons = true;
+    const on_out_of_scope cleanup( [&] {
+        tracker.set_continuous_projection( previous );
+        clear_npcs();
+        clear_map();
+        clear_avatar();
+    } );
+    auto &here = get_map();
+    auto &you = get_avatar();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    const bool player = GENERATE( true, false );
+    const std::string mode = GENERATE( "run", "crouch", "prone", "walk" );
+    CAPTURE( player, mode );
+    Character &who = player ? static_cast<Character &>( you ) :
+                     static_cast<Character &>( spawn_npc( point_bub_ms( 64, 65 ), "test_talker" ) );
+    if( !player ) {
+        who.set_realtime_entity_id( 351 );
+    }
+    who.set_movement_mode( move_mode_id( mode ) );
+    if( mode == "walk" ) {
+        who.add_effect( efftype_id( "bleed" ), 10_minutes, bodypart_id( "arm_l" ) );
+        who.add_effect( efftype_id( "stunned" ), 10_minutes );
+    }
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const auto local = fp3d_snapshot::capture( you, here );
+    peer_view view;
+    peer_pose self;
+    self.id = 1;
+    self.outfit = player_outfit::capture( you );
+    self.flags = peer_pose::posture( you, here );
+    self.x = you.pos_abs().x() + .5;
+    self.y = you.pos_abs().y() + .5;
+    view.terrain.cells[{who.pos_abs().x(), who.pos_abs().y()}].first = "t_floor";
+    if( !player ) {
+        REQUIRE( view.apply_creatures( capture_creatures( you, 51 ) ) );
+    }
+    auto remote = capture_peer_scene( view, { self }, true );
+    const auto relevant = [&]( const auto &s ) {
+        return s.kind == fp3d_snapshot::sprite_kind::character && s.is_avatar == player;
+    };
+    const auto a = std::find_if( local.sprites.begin(), local.sprites.end(), relevant );
+    const auto b = std::find_if( remote.sprites.begin(), remote.sprites.end(), relevant );
+    REQUIRE( a != local.sprites.end() );
+    REQUIRE( b != remote.sprites.end() );
+    CHECK( a->bleeding == ( mode == "walk" ) );
+    CHECK( a->bleeding == b->bleeding );
+    CHECK_FALSE( a->status_icons.empty() );
+    CHECK( a->status_icons == b->status_icons );
+    CHECK( a->height == b->height );
+    if( player ) {
+        self.flags = 0;
+        self.outfit->badges.clear();
+        bool changed = false;
+        REQUIRE( update_peer_offsets( remote, view, { self }, &changed ) );
+        CHECK( changed );
+        CHECK_FALSE( b->bleeding );
+        CHECK( b->status_icons.empty() );
+        CHECK( b->height == 1.8f );
+        CHECK_FALSE( update_peer_offsets( remote, view, { self } ) );
+    }
+}
+
 TEST_CASE( "multiplayer_players_resolve_equipment_locally", "[direct_lobby][mp_outfit]" )
 {
     using namespace fp3d_multiplayer;
@@ -1934,7 +2159,11 @@ TEST_CASE( "multiplayer_players_resolve_equipment_locally", "[direct_lobby][mp_o
     guest.set_wielded_item( item( itype_id( "rock" ) ) );
     guest.set_mutation( trait_id( "personality_brave" ) );
     guest.set_mutation( trait_id( "NPC_STATIC_NPC" ) );
+    guest.set_mutation( trait_id( "NPC_BRANDY" ) );
+    guest.set_mutation( trait_id( "ADDICTIVE" ) );
     guest.set_mutation( trait_id( "SKIN_LIGHT" ) );
+    const trait_id hair( "hair_crewcut" );
+    guest.set_mutation( hair, hair->variant( "red" ) );
     auto look = player_outfit::capture( guest );
     CHECK( look.base == "player_female" );
     CHECK_FALSE( look.male );
@@ -1947,8 +2176,10 @@ TEST_CASE( "multiplayer_players_resolve_equipment_locally", "[direct_lobby][mp_o
     CHECK( has( "wielded_rock" ) );
     CHECK_FALSE( has( "mutation_personality_brave" ) );
     CHECK_FALSE( has( "mutation_NPC_STATIC_NPC" ) );
+    CHECK_FALSE( has( "mutation_NPC_BRANDY" ) );
+    CHECK_FALSE( has( "mutation_ADDICTIVE" ) );
     CHECK( has( "mutation_SKIN_LIGHT" ) );
-    look.overlays.emplace_back( "mutation_HAIR", "red" );
+    CHECK( has( "mutation_hair_crewcut" ) );
     const auto pose = [&]( int tick, int actor, int posture, const player_outfit *old ) {
         std::ostringstream buffer;
         JsonOut out( buffer );
@@ -1989,9 +2220,28 @@ TEST_CASE( "multiplayer_players_resolve_equipment_locally", "[direct_lobby][mp_o
     REQUIRE( view.apply_poses( pose( 3, 18, peer_pose::sleeping, &old ) ) );
     CHECK( view.players.front().outfit->overlays.empty() );
     CHECK( view.players.front().flags == peer_pose::sleeping );
-    look.overlays.resize( 65, { "worn_backpack", "" } );
-    CHECK_FALSE( view.apply_poses( pose( 4, 18, 0, nullptr ) ) );
-    CHECK( view.tick == 3 );
+    SECTION( "visible effects survive deltas and clear on recovery" ) {
+        const auto healthy = look;
+        guest.add_effect( efftype_id( "stunned" ), 1_minutes );
+        guest.add_effect( efftype_id( "bleed" ), 1_minutes, bodypart_id( "arm_l" ) );
+        guest.add_effect( efftype_id( "flu" ), 1_minutes );
+        look = player_outfit::capture( guest );
+        REQUIRE( view.apply_poses( pose( 4, 18, 0, &healthy ) ) );
+        const std::vector<std::string> expected{ "stunned", "bleed" };
+        REQUIRE( view.players.front().outfit->badges == expected );
+        REQUIRE( view.apply_poses( pose( 5, 18, peer_pose::running, &look ) ) );
+        CHECK( view.players.front().outfit->badges == expected );
+        const auto affected = look;
+        look.badges.clear();
+        REQUIRE( view.apply_poses( pose( 6, 18, 0, &affected ) ) );
+        CHECK( view.players.front().outfit->badges.empty() );
+        return;
+    }
+    SECTION( "outfit layer limit" ) {
+        look.overlays.resize( 65, { "worn_backpack", "" } );
+        CHECK_FALSE( view.apply_poses( pose( 4, 18, 0, nullptr ) ) );
+        CHECK( view.tick == 3 );
+    }
 }
 
 TEST_CASE( "multiplayer_player_postures_use_authoritative_body", "[direct_lobby][mp_outfit]" )
@@ -6768,7 +7018,7 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
     const on_out_of_scope detach( [&] { sim.detach_guest( remote ); } );
     inventory_session server;
     inventory_snapshot panel;
-    const auto select = [&]( bool study ) {
+    const auto select = [&]( reading_goal goal ) {
         panel = inventory_snapshot();
         server.next_request = {};
         REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
@@ -6778,7 +7028,7 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
         REQUIRE( server.documents.count( index ) );
         const auto &options = server.documents.at( index );
         const auto offer = std::find_if( options.begin(), options.end(), [&]( const auto &o ) {
-            return o.action == EF_READ && o.other == storage && o.until_level == study;
+            return o.action == EF_READ && o.other == storage && o.goal == goal;
         } );
         REQUIRE( offer != options.end() );
         REQUIRE( offer->file.get_item() == entry );
@@ -6796,7 +7046,7 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
         server.next_request = {};
         server.handle( guest, here, panel.pending );
     };
-    select( false );
+    select( reading_goal::once );
     SECTION( "two identical cards remain distinguishable even for the same title" ) {
         if( external ) {
             auto second = guest.i_add( item( itype_id( "memory_card" ) ) );
@@ -6805,12 +7055,17 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
             second->set_browsed( true );
             REQUIRE( second->put_in( item( type ), pocket_type::E_FILE_STORAGE ).success() );
             second->efiles().front()->set_browsed( true );
-            select( false );
+            select( reading_goal::once );
             const auto it = std::find( server.items.begin(), server.items.end(), reader );
             REQUIRE( it != server.items.end() );
             const auto &row = panel.details[it - server.items.begin()];
-            REQUIRE( row.ebooks.size() == 2 );
+            // Each card offers a skim and both continuous study goals.
+            REQUIRE( row.ebooks.size() == 6 );
+            for( size_t i = 0; i < 3; ++i ) {
+                CHECK( row.ebooks[i] != row.ebooks[i + 3] );
+            }
             CHECK( row.ebooks[0] != row.ebooks[1] );
+            CHECK( row.ebooks[1] != row.ebooks[2] );
             REQUIRE( row.erase_files.size() == 2 );
             CHECK( row.erase_files[0] != row.erase_files[1] );
             submit();
@@ -6846,7 +7101,7 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
         const auto storage_id = storage->realtime_item_id;
         const auto file_id = entry->realtime_item_id;
         REQUIRE( file_id != 0 );
-        select( true );
+        select( reading_goal::next_level );
         submit();
         // Save two fixed steps before the first five-minute battery charge.
         constexpr int work_ms_per_step = 14400;
@@ -6955,6 +7210,56 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
         submit();
         CHECK_FALSE( guest.activity );
     }
+    SECTION( "study the same file through multiple levels or stop when power is lost" ) {
+        item_location( storage, entry ).remove_item();
+        const itype_id manual( "manual_fabrication" );
+        REQUIRE( storage->put_in( item( manual ), pocket_type::E_FILE_STORAGE ).success() );
+        entry = storage->efiles().front();
+        entry->set_browsed( true );
+        const skill_id skill( "fabrication" );
+        const bool power_loss = GENERATE( false, true );
+        CAPTURE( external, power_loss );
+        host.set_knowledge_level( skill, 5 );
+        guest.set_knowledge_level( skill, 0 );
+        guest.clear_identified();
+        select( reading_goal::book_limit );
+        submit();
+        REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
+        const int charge = reader->ammo_remaining();
+        for( int i = 0; i < 300 && guest.activity; ++i ) {
+            if( power_loss && guest.get_knowledge_level( skill ) == 1 ) {
+                reader->ammo_unset();
+            }
+            guest.activity.moves_left = 1;
+            sim.step( 50ms, {} );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.get_knowledge_level( skill ) == ( power_loss ? 1 : 3 ) );
+        CHECK( host.get_knowledge_level( skill ) == 5 );
+        CHECK( reader->ammo_remaining() <= charge );
+    }
+    SECTION( "study from an unknown ebook without selecting it a second time" ) {
+        select( reading_goal::next_level );
+        const skill_id skill( "fabrication" );
+        const int host_knowledge = host.get_knowledge_level( skill );
+        REQUIRE_FALSE( guest.has_identified( type ) );
+        submit();
+        REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
+        const int charges = reader->ammo_remaining( &guest );
+        guest.activity.moves_left = 1;
+        sim.step( 50ms, {} );
+        REQUIRE( guest.has_identified( type ) );
+        REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
+        CHECK( reader->ammo_remaining( &guest ) == charges );
+        REQUIRE( guest.get_knowledge_level( skill ) == 0 );
+        for( int i = 0; i < 120 && guest.activity; ++i ) {
+            guest.activity.moves_left = 1;
+            sim.step( 50ms, {} );
+        }
+        CHECK_FALSE( guest.activity );
+        CHECK( guest.get_knowledge_level( skill ) == 1 );
+        CHECK( host.get_knowledge_level( skill ) == host_knowledge );
+    }
     SECTION( "skim and then study from the original storage" ) {
         submit();
         REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
@@ -6971,7 +7276,7 @@ TEST_CASE( "guest_reads_the_offered_ebook_on_their_own_device", "[mp_documents][
             guest.get_skill_level_object( skill ).readBook( 99, 99, 20 );
             REQUIRE( guest.get_knowledge_level( skill ) == 0 );
         }
-        select( true );
+        select( reading_goal::next_level );
         submit();
         REQUIRE( guest.activity.id() == activity_id( "ACT_READ" ) );
         if( lose_power ) {
@@ -9515,11 +9820,20 @@ TEST_CASE( "guest_furniture_moves_use_the_grabbing_player", "[mp_job][mp_furnitu
         CHECK( here.furn( tile ) == wooden.id() );
         CHECK( guest.pos_bub( here ) == tile + tripoint::west );
     }
-    SECTION( "shift" ) {
+    SECTION( "hold sideways and turn with the chair" ) {
         begin( 0, -1 );
+        const auto north = tile + tripoint::north;
+        for( int i = 0; i < 50 && guest.pos_bub( here ) != north + tripoint::north; ++i ) {
+            send( 0, -1 );
+        }
         finish();
-        CHECK( here.furn( chair + tripoint::north ) == wooden.id() );
-        CHECK( guest.pos_bub( here ) == tile );
+        REQUIRE( guest.pos_bub( here ) == north + tripoint::north );
+        REQUIRE( guest.grab_point == tripoint_rel_ms::east );
+        REQUIRE( here.furn( guest.pos_bub( here ) + tripoint::east ) == wooden.id() );
+        begin( 1, 0 );
+        finish();
+        CHECK( guest.pos_bub( here ) == north + tripoint::north + tripoint::east );
+        CHECK( here.furn( guest.pos_bub( here ) + tripoint::east ) == wooden.id() );
     }
     SECTION( "disappears" ) {
         begin( 1, 0 );
@@ -9537,6 +9851,7 @@ TEST_CASE( "guest_furniture_moves_use_the_grabbing_player", "[mp_job][mp_furnitu
         finish();
         CHECK_FALSE( here.has_furn( beyond ) );
         CHECK( here.furn( chair ) == wooden.id() );
+        CHECK( guest.get_grab_type() == object_type::FURNITURE );
         return;
     }
     SECTION( "disconnect" ) {
@@ -14333,6 +14648,113 @@ TEST_CASE( "multiplayer_style_and_hands_follow_the_guest", "[direct_lobby][mp_vi
     CHECK( guest.martial_arts_data->keep_hands_free == !hands );
     CHECK( host.selected_style() == style );
     CHECK( host.keep_hands_free == hands );
+}
+
+TEST_CASE( "realtime_barbs_fire_once_for_the_selected_player", "[mp_barbs][realtime_ranged]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    const int role = GENERATE( 0, 1, 2 );
+    CAPTURE( role );
+    const tripoint_bub_ms site( 65, 65, 0 );
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 81296 ) );
+    host.setpos( here, role == 2 ? site + point::north * 3 : site );
+    guest.setpos( here, role == 2 ? site : site + point::north * 3 );
+    avatar &shooter = role == 2 ? guest : host;
+    avatar &other = role == 2 ? host : guest;
+    const trait_id barbs( "BARBS" );
+    shooter.set_mutation( barbs );
+    shooter.set_stored_kcal( shooter.get_healthy_kcal() );
+    shooter.recalc_sight_limits();
+    other.recalc_sight_limits();
+    item gun( itype_id( "glock_19" ) );
+    gun.ammo_set( itype_id( "9mm" ), 10 );
+    shooter.set_wielded_item( gun );
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    const player_id remote{ 2 };
+    if( role ) {
+        sim.set_room_work_clock( true );
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    const on_out_of_scope clean( [&] {
+        fp3d_abilities::aimed_mutation.reset();
+        if( role ) {
+            sim.detach_guest( remote );
+        }
+    } );
+    const int kcal = shooter.get_stored_kcal();
+    const int other_kcal = other.get_stored_kcal();
+    if( role == 2 ) {
+        inventory_snapshot panel;
+        inventory_session server;
+        REQUIRE( panel.read( server.handle( guest, here, "open" ) ) );
+        REQUIRE( panel.ready.count( barbs ) );
+        REQUIRE( panel.needs_local_target.count( barbs ) );
+        REQUIRE( fp3d_abilities::select_targeted_mutation( barbs, panel.profile.mutations.at( barbs ).first ) );
+    } else {
+        bool close = false;
+        REQUIRE( fp3d_abilities::execute( shooter, barbs, close ) );
+        CHECK( close );
+    }
+    REQUIRE( fp3d_abilities::aimed_mutation );
+    CHECK( fp3d_abilities::aimed_mutation->range == 4 );
+    REQUIRE_FALSE( shooter.activity );
+    CHECK( shooter.get_stored_kcal() == kcal );
+    const auto start = shooter.pos_abs();
+    std::uint64_t sequence = 0;
+    player_command shot;
+    shot.combat.ranged_mutation = fp3d_abilities::aimed_mutation->id.str();
+    shot.combat.primary_pressed = shot.combat.aim_held = true;
+    const auto fire = [&]( player_id player, int distance ) {
+        shot.combat.aim_point = world_position{ start.x() + distance + .5, start.y() + .5, start.z() };
+        shot.sequence = ++sequence;
+        player_command release;
+        release.sequence = ++sequence;
+        sim.step( 50ms, { { player, shot }, { player, release } } );
+    };
+    const player_id player = role == 2 ? remote : player_id{ 1 };
+    if( role ) {
+        fire( role == 2 ? player_id{ 1 } : remote, 2 );
+    }
+    shot.combat.cancel_pressed = true;
+    fire( player, 2 );
+    shot.combat.cancel_pressed = false;
+    fire( player, 5 );
+    fire( player, 0 );
+    REQUIRE( shooter.get_stored_kcal() == kcal );
+    REQUIRE_FALSE( shooter.activity );
+    const auto before = creature_frame::capture( guest, 1 );
+    fire( player, 3 );
+    REQUIRE( shooter.get_stored_kcal() == kcal - barbs->cost );
+    CHECK_FALSE( shooter.activity );
+    CHECK_FALSE( shooter.has_active_mutation( barbs ) );
+    CHECK( shooter.get_wielded_item()->ammo_remaining() == 10 );
+    if( role ) {
+        const auto after = creature_frame::capture( guest, 2, &before );
+        peer_view client;
+        REQUIRE( client.apply_creatures( before.encode( {} ) ) );
+        REQUIRE( client.apply_creatures( after.encode( before ) ) );
+        REQUIRE_FALSE( client.projectiles.empty() );
+        REQUIRE_FALSE( client.projectiles.back().path.empty() );
+        CHECK( client.projectiles.back().path.front() == start );
+    }
+    sim.step( 50ms, {} );
+    CHECK( shooter.get_stored_kcal() == kcal - barbs->cost );
+    CHECK( other.get_stored_kcal() == other_kcal );
+    CHECK_FALSE( other.activity );
 }
 
 TEST_CASE( "multiplayer_mutations_and_bionics_follow_the_guest", "[direct_lobby][mp_view]" )

@@ -61,6 +61,7 @@
 #include "realtime_modal_input.h"
 #include "realtime_collision.h"
 #include "realtime_session.h"
+#include "realtime_regions.h"
 #include "realtime_vehicle.h"
 #include "line.h"
 #include "vehicle_selector.h"
@@ -1587,13 +1588,22 @@ void vehicle::open_or_close( map &here, const int part_index, const bool opening
         } else if( prt.has_fake ) {
             parts.at( prt.fake_part_at ).open = opening;
         }
+        // A multipart door can cross a window boundary. A route or ray
+        // cached on either side must observe the new state of every panel.
+        const auto pos = mount_to_tripoint_abs( prt.mount );
+        const auto invalidate = []( map &area, const tripoint_bub_ms &at ) {
+            area.set_transparency_cache_dirty( at.z() );
+            area.set_seen_cache_dirty( at.z() );
+            area.set_pathfinding_cache_dirty( at.z() );
+            area.invalidate_visibility_cache();
+        };
+        invalidate( here, here.get_bub( pos ) );
+        realtime::for_each_shared_view( here, pos, invalidate );
     };
     //find_lines_of_parts() doesn't return the part_index we passed, so we set it on its own
     part_open_or_close( part_index, opening );
     insides_dirty = true;
-    here.set_transparency_cache_dirty( sm_pos.z() );
     const tripoint_abs_ms part_location = mount_to_tripoint_abs( parts[part_index].mount );
-    here.set_seen_cache_dirty( here.get_bub( part_location ) );
     const int dist = rl_dist( get_player_character().pos_abs(), part_location );
     if( dist < 20 ) {
         sfx::play_variant_sound( opening ? "vehicle_open" : "vehicle_close",

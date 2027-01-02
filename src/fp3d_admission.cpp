@@ -19,6 +19,8 @@
 #include "bodypart.h"
 #include "gun_mode.h"
 #include "item.h"
+#include "itype.h"
+#include "fp3d_snapshot.h"
 #include "item_location.h"
 #include "effect.h"
 #include "fp3d_hotbar.h"
@@ -30,6 +32,7 @@
 #include "character_id.h"
 #include "fp3d_guest.h"
 #include "fp3d_ui_language.h"
+#include "fp3d_abilities.h"
 #include "cata_tiles.h"
 #include "sdltiles.h"
 #include "calendar.h"
@@ -306,6 +309,7 @@ struct admission_server::active_guest {
     inventory_session inventory;
     std::uint64_t interaction_inventory_revision = 0;
     realtime::player_id endpoint;
+    peer_sight sight = peer_sight::all;
     clock_type::time_point next_command{};
     bool leaving = false;
     std::uint64_t death_tick = 0;
@@ -336,6 +340,7 @@ struct admission_server::active_guest {
     std::uint64_t audio_sequence = 0;
     std::optional<peer_environment> environment;
     clock_type::time_point next_hud{};
+    fp3d_inventory::slot_icon last_held;
     std::uint64_t last_speed_offer = 0;
     bool announced = false;
     std::string last_roster;
@@ -418,6 +423,21 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     const realtime::scoped_player_messages personal( viewer.player.get() );
     map &area = authority.guest_map( viewer.endpoint );
     const swap_map context( area );
+    // The host's camera option and yaw belong only to the host. Keep the
+    // observer's cone on their own avatar, including in a detached region.
+    std::optional<int> heading;
+    if( viewer.sight != peer_sight::all ) {
+        if( const auto input = authority.player_input( viewer.endpoint ) ) {
+            double degrees = input->view_heading_degrees;
+            if( viewer.sight == peer_sight::planar && viewer.player->controlling_vehicle ) {
+                if( const vehicle *car = realtime::passenger_vehicle( area, *viewer.player ) ) {
+                    degrees = to_degrees( car->face.dir() ) + 90.0;
+                }
+            }
+            heading = static_cast<int>( std::lround( std::remainder( degrees, 360.0 ) ) );
+        }
+    }
+    viewer.player->set_realtime_view_heading( heading );
     // A newer panel owns its own offers and revisions. Do not overwrite them
     // even if the client would discard the delayed pickup response.
     if( const auto pickup = authority.take_guest_pickup( viewer.endpoint );
@@ -585,19 +605,30 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     }
     // Send transforms for known entities before building/compressing a map update.
     publish_map();
-    // Release or recapture everyone's pointer on the next reliable update.
-    if( viewer.last_speed_offer != authority.work_speed_offer() ) {
+    // Keep first-person art and grip in the same reliable update as the
+    // character's weapon, including swaps and returning to empty hands.
+    const auto held = viewer.player->get_wielded_item();
+    const fp3d_inventory::slot_icon hand{
+        held ? fp3d_snapshot::item_sprite_id( *held ) : std::string(),
+        held && held->has_itype_variant( false ) ? held->itype_variant().id : std::string()
+    };
+    if( viewer.last_speed_offer != authority.work_speed_offer() ||
+        hand.id != viewer.last_held.id || hand.variant != viewer.last_held.variant ) {
         viewer.next_hud = {};
     }
     const bool hit = realtime::guest_hit_pending( *viewer.player );
-    if( hybrid && !hit && !viewer.resend_creatures && !realtime::guest_notice( *viewer.player ) &&
+    // Keep the striking pose and its visible map effect in the same reliable
+    // update, even when ordinary actor updates are throttled.
+    const bool impact = fp3d_debris::pending_after( viewer.player->getID().get_value(),
+                        viewer.player->posz(), viewer.sent_creatures.last_impact );
+    if( hybrid && !hit && !impact && !viewer.resend_creatures && !realtime::guest_notice( *viewer.player ) &&
         viewer.terrain.payment_warning == realtime::spell_refusal::none &&
         now < viewer.next_hud && now < viewer.next_reliable &&
         viewer.player->is_dead_state() == ( viewer.death_tick != 0 ) ) {
         return;
     }
     viewer.next_reliable = now + std::chrono::milliseconds( 200 );
-    if( now >= viewer.next_creatures && tick > viewer.sent_creatures.tick ) {
+    if( ( impact || now >= viewer.next_creatures ) && tick > viewer.sent_creatures.tick ) {
         viewer.next_creatures = now + std::chrono::milliseconds( 100 );
         const auto &sent = viewer.sent_creatures;
         const creature_frame empty;
@@ -616,6 +647,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
               ( !frame.impacts.empty() && frame.impacts.back().serial > base.last_impact ) ||
               ( !frame.projectiles.empty() && frame.projectiles.back().serial > base.last_impact ) ||
               ( !frame.spell_effects.empty() && frame.spell_effects.back().serial > base.last_impact ) ||
+              ( !frame.debris.empty() && frame.debris.back().serial > base.last_impact ) ||
               now >= viewer.actor_keepalive ) &&
             send_message( key, kind::creatures, frame.encode( base ) ) ) {
             viewer.resend_creatures = false;
@@ -663,7 +695,6 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     if( const auto progress = authority.guest_attack_progress( viewer.endpoint ) ) {
         out.member( "attack_progress", *progress );
     }
-    const auto held = viewer.player->get_wielded_item();
     const int reach = modern_reach::range( *viewer.player, held );
     if( reach && !viewer.player->is_dead_state() ) {
         out.member( "aim_range", std::min( 64, reach ) );
@@ -820,11 +851,14 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             out.end_array();
         }
         out.end_array();
-        out.member( "variant", hud.held_item_icon.variant );
+        if( hand.id != hud.held_item_icon.id ) {
+            out.member( "held_sprite", hand.id );
+        }
+        out.member( "variant", hand.variant );
         out.member( "active", fp3d_inventory::active_slot() );
         out.member( "bar" );
         out.start_array();
-        for( const auto &icon : fp3d_inventory::slot_icons( *viewer.player ) ) {
+        for( const auto &icon : fp3d_inventory::slot_icons( *viewer.player, false ) ) {
             out.start_array();
             out.write( icon.id );
             out.write( icon.variant );
@@ -894,6 +928,13 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         if( &who != viewer.player.get() ) {
             if( const auto progress = player_progress( who ) ) {
                 out.member( "attack_progress", *progress );
+            }
+        }
+        if( const auto drag = realtime::dragging_furniture( who ) ) {
+            // Send only a visible fixture's anchor, never off-screen terrain.
+            if( guest_sees_tile( *viewer.player, drag->tile ) ) {
+                out.member( "drag", std::array<int, 4>{ drag->tile.x(), drag->tile.y(),
+                            drag->grip.x, drag->grip.y } );
             }
         }
         out.member( "posture", peer_pose::posture( who, area ) );
@@ -980,6 +1021,7 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
             realtime::consume_guest_notice( *viewer.player );
         }
         viewer.environment = std::move( next_environment );
+        viewer.last_held = hand;
         viewer.outfits = std::move( visible_outfits );
     }
 }
@@ -1712,6 +1754,26 @@ void admission_server::publish_roster()
     }
 }
 
+// Match the solo camera, aim and movement priority. Stopping in overhead
+// view keeps the last heading. Both input transports must do the same.
+static void update_sight_heading( realtime::player_command &command, peer_sight sight )
+{
+    if( sight == peer_sight::all ) {
+        return;
+    }
+    const auto &move = command.movement;
+    if( sight == peer_sight::camera ) {
+        command.view_heading_degrees = move.heading_degrees;
+    } else if( command.combat.aim_point ) {
+        command.view_heading_degrees = command.combat.heading_degrees;
+    } else if( move.x || move.y ) {
+        command.view_heading_degrees = move.heading_degrees +
+                                       std::atan2( move.x, -move.y ) * 57.295779513;
+    } else {
+        command.view_heading_degrees.reset();
+    }
+}
+
 void admission_server::submit_input( active_guest &guest, const std::string &payload )
 {
     const auto now = clock_type::now();
@@ -1796,7 +1858,26 @@ void admission_server::submit_input( active_guest &guest, const std::string &pay
                 command.combat.aim_held = true;
                 command.combat.aim_point = realtime::world_position{ x + .5, y + .5, z };
             }
+            if( obj.has_member( "ranged_mutation" ) ) {
+                const std::string id = obj.get_string( "ranged_mutation" );
+                if( id.empty() || id.size() > 128 || !command.combat.primary_pressed ||
+                    command.combat.primary_held || !command.combat.aim_point ||
+                    !fp3d_abilities::targeted_mutation( trait_id( id ) ) ) {
+                    return;
+                }
+                command.combat.ranged_mutation = id;
+            }
+            const int mode = obj.get_int( "sight", static_cast<int>( guest.sight ) );
+            if( mode < 0 || mode > static_cast<int>( peer_sight::camera ) ) {
+                return;
+            }
+            const auto sight = static_cast<peer_sight>( mode );
+            update_sight_heading( command, sight );
             if( session.submit( guest.endpoint, command ) ) {
+                if( guest.sight != sight ) {
+                    guest.terrain.next_storeys = {};
+                }
+                guest.sight = sight;
                 authority.set_guest_active( guest.endpoint, true );
             }
         }
@@ -1843,6 +1924,7 @@ void admission_server::collect_motion()
         command.movement.heading_degrees = held->camera;
         command.view_heading_degrees = std::remainder(
             std::atan2( held->y, held->x ) * 57.295779513 + held->camera, 360. );
+        update_sight_heading( command, guest.sight );
         if( session.submit( guest.endpoint, command ) ) {
             authority.set_guest_active( guest.endpoint, true );
         }
@@ -2204,6 +2286,7 @@ void admission_client::cancel_reconnect()
 
 void admission_client::lost_transport()
 {
+    fp3d_abilities::aimed_mutation.reset();
     fp3d_spell_mode::selected.reset();
     fp3d_spell_mode::shortcuts = {};
     fp3d_spell_mode::buttons = {};
@@ -2562,6 +2645,7 @@ join_check admission_client::configure( WORLD &world, const std::function<bool()
 {
     accepted_rules.clear();
     world_view.room_mods.clear();
+    fp3d_abilities::aimed_mutation.reset();
     fp3d_spell_mode::selected.reset();
     fp3d_spell_mode::shortcuts = {};
     fp3d_spell_mode::buttons = {};

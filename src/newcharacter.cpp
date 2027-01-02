@@ -89,6 +89,7 @@
 #include "units_utility.h"
 #include "veh_type.h"
 #include "worldfactory.h"
+#include "chargen_background.h"
 #include "chargen_sidebar_layout.h"
 #include "fp3d_ui_language.h"
 #include "world_panel_style.h"
@@ -207,6 +208,7 @@ class tab_manager
         };
         std::vector<scroll_target> scroll_targets;
     public:
+        chargen_backgrounds backgrounds;
         bool complete = false;
         bool quit = false;
         tab_list position;
@@ -594,16 +596,19 @@ static int trait_point_pool()
 {
     return get_option<int>( "INITIAL_TRAIT_POINTS" );
 }
+static bool background_grants( const Character &u, const trait_id &trait )
+{
+    return std::any_of( u.hobbies.begin(), u.hobbies.end(), [&]( const profession *hobby ) {
+        return hobby->is_locked_trait( trait );
+    } );
+}
+
 static int trait_points_used( const Character &u )
 {
     int used = 0;
     for( trait_id cur_trait : u.get_mutations( true ) ) {
-        bool locked = get_scenario()->is_locked_trait( cur_trait )
-                      || u.prof->is_locked_trait( cur_trait );
-        for( const profession *hobby : u.hobbies ) {
-            locked = locked || hobby->is_locked_trait( cur_trait );
-        }
-        if( locked ) {
+        if( get_scenario()->is_locked_trait( cur_trait ) || u.prof->is_locked_trait( cur_trait ) ||
+            background_grants( u, cur_trait ) ) {
             // The starting traits granted by scenarios, professions and hobbies cost nothing
             continue;
         }
@@ -2225,10 +2230,7 @@ void set_traits( tab_manager &tabs, avatar &u, pool_type pool )
         const bool is_proftrait = std::find_if( proftraits.begin(), proftraits.end(),
                                                 pred ) != proftraits.end();
 
-        bool is_hobby_locked_trait = false;
-        for( const profession *hobby : u.hobbies ) {
-            is_hobby_locked_trait = is_hobby_locked_trait || hobby->is_locked_trait( traits_iter.id );
-        }
+        const bool is_hobby_locked_trait = background_grants( u, traits_iter.id );
 
         // We show all starting traits, even if we can't pick them, to keep the interface consistent.
         if( traits_iter.startingtrait || get_scenario()->traitquery( traits_iter.id ) || is_proftrait ||
@@ -3223,7 +3225,9 @@ void set_profession( tab_manager &tabs, avatar &u, pool_type pool )
 
             // Remove traits from the previous profession
             for( const trait_and_var &old : u.prof->get_locked_traits() ) {
-                u.toggle_trait_deps( old.trait );
+                if( !background_grants( u, old.trait ) && u.has_permanent_trait( old.trait ) ) {
+                    u.toggle_trait_deps( old.trait );
+                }
             }
 
             u.prof = &sorted_profs[cur_id].obj();
@@ -3392,6 +3396,65 @@ static std::string assemble_hobby_details( const avatar &u, const input_context 
     return assembled;
 }
 
+ret_val<void> chargen_backgrounds::toggle( avatar &u, const profession &background )
+{
+    const auto grants = background.get_locked_traits();
+    // A conflicting or incomplete template must always allow removal. Check
+    // remaining sources after erasing, before changing the character's traits.
+    if( u.hobbies.erase( &background ) != 0 ) {
+        for( const trait_and_var &grant : grants ) {
+            const trait_id &trait = grant.trait;
+            if( background_grants( u, trait ) ) {
+                continue;
+            }
+            if( preexisting.erase( trait ) != 0 || u.prof->is_locked_trait( trait ) ||
+                get_scenario()->is_locked_trait( trait ) || !u.has_permanent_trait( trait ) ) {
+                continue;
+            }
+            // Older drafts may store a grant as a mutation without a base
+            // trait. Toggling that as a starting trait would add it back.
+            if( !u.has_base_trait( trait ) &&
+                ( trait->startingtrait || trait->category.empty() || !u.has_trait( trait ) ) ) {
+                u.unset_mutation( trait );
+                u.calc_mutation_levels();
+            } else {
+                u.toggle_trait_deps( trait );
+            }
+        }
+        return ret_val<void>::make_success();
+    }
+
+    // Validate the whole choice before granting any of its traits.
+    for( const trait_and_var &grant : grants ) {
+        if( !u.has_conflicting_trait( grant.trait ) ) {
+            continue;
+        }
+        for( const profession *other : u.hobbies ) {
+            for( const trait_and_var &existing : other->get_locked_traits() ) {
+                if( grant.trait != existing.trait && are_conflicting_traits( grant.trait, existing.trait ) ) {
+                    return ret_val<void>::make_failure(
+                               _( "The trait [%1$s] conflicts with background [%2$s]'s trait [%3$s]." ),
+                               grant.name(), other->gender_appropriate_name( u.male ), existing.name() );
+                }
+            }
+        }
+    }
+    // Remember prior choices before any new grant can add prerequisites.
+    for( const trait_and_var &grant : grants ) {
+        if( u.has_permanent_trait( grant.trait ) && !background_grants( u, grant.trait ) &&
+            !u.prof->is_locked_trait( grant.trait ) && !get_scenario()->is_locked_trait( grant.trait ) ) {
+            preexisting.insert( grant.trait );
+        }
+    }
+    for( const trait_and_var &grant : grants ) {
+        if( !u.has_permanent_trait( grant.trait ) ) {
+            u.toggle_trait_deps( grant.trait, grant.variant );
+        }
+    }
+    u.hobbies.insert( &background );
+    return ret_val<void>::make_success();
+}
+
 /** Handle the hobbies tab of the character generation menu */
 void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
 {
@@ -3487,26 +3550,21 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
         const int end_pos = iStartPos + std::min( { iContentHeight, hobbies_length, sorted_hobbies.size() } );
         std::string cur_hob_notes;
         for( int i = iStartPos; i < end_pos; i++ ) {
-            nc_color col;
-            if( u.hobbies.count( &sorted_hobbies[i].obj() ) != 0 ) {
-                col = ( cur_id_is_valid &&
-                        sorted_hobbies[i] == sorted_hobbies[cur_id] ? c_yellow : COL_SKILL_USED );
-                if( i == cur_id ) {
-                    cur_hob_notes = _( "active" );
-                }
-            } else {
-                col = ( cur_id_is_valid &&
-                        sorted_hobbies[i] == sorted_hobbies[cur_id] ? COL_SELECT : c_light_gray );
+            const bool active = u.hobbies.count( &sorted_hobbies[i].obj() ) != 0;
+            const nc_color col = i == cur_id ? COL_SELECT : active ? COL_SKILL_USED : c_light_gray;
+            if( active && i == cur_id ) {
+                cur_hob_notes = _( "active" );
             }
-
-            const point opt_pos( 2, iHeaderHeight + i - iStartPos );
-            if( screen_reader_mode ) {
-                // This list only clutters up the screen in screen reader mode
-            } else {
-                mvwprintz( w, opt_pos, col,
-                           sorted_hobbies[i]->gender_appropriate_name( u.male ) );
-                tabs.add_click( w, opt_pos, point( tabs.content_width() / 2 - 1, opt_pos.y ),
-                "CONFIRM", [&, i]() { cur_id = i; details_recalc = true; } );
+            if( !screen_reader_mode ) {
+                const point opt_pos( 2, iHeaderHeight + i - iStartPos );
+                const int right = tabs.content_width() / 2 - 1;
+                // The cursor is yellow for both states. Keep the check visible even
+                // when the mouse stays on the same row after a click.
+                mvwprintz( w, opt_pos, col, "%s %s", active ? "[x]" : "[ ]",
+                           trim_by_length( sorted_hobbies[i]->gender_appropriate_name( u.male ),
+                                           right - opt_pos.x - 3 ) );
+                tabs.add_click( w, opt_pos, point( right, opt_pos.y ),
+                                "CONFIRM", [&, i]() { cur_id = i; details_recalc = true; } );
             }
         }
 
@@ -3546,6 +3604,13 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
                 debugmsg( "Why would you blacklist all hobbies?" );
                 new_hobbies = profession::get_all_hobbies();
             }
+            // A profession change or an old template may leave a selected
+            // background outside the available choices. Keep it removable.
+            for( const profession *chosen : u.hobbies ) {
+                if( std::find( new_hobbies.begin(), new_hobbies.end(), chosen->ident() ) == new_hobbies.end() ) {
+                    new_hobbies.push_back( chosen->ident() );
+                }
+            }
             profession_sorter.male = u.male;
             if( ( hobbies_length = filter_entries( u, cur_id, sorted_hobbies, new_hobbies,
                                                    u.hobbies.empty() ? string_id<profession>() : ( *u.hobbies.begin() )->ident(), filterstring,
@@ -3575,61 +3640,14 @@ void set_hobbies( tab_manager &tabs, avatar &u, pool_type pool )
                 cur_id = iStartPos + ( iContentHeight - 1 ) / 2;
             }
         } else if( action == "CONFIRM" ) {
-            // Do not allow selection of hobby if there's a trait conflict
-            const profession *hobb = &sorted_hobbies[cur_id].obj();
-            bool conflict_found = false;
-            for( const trait_and_var &new_trait : hobb->get_locked_traits() ) {
-                if( u.has_conflicting_trait( new_trait.trait ) ) {
-                    for( const profession *hobby : u.hobbies ) {
-                        for( const trait_and_var &suspect : hobby->get_locked_traits() ) {
-                            if( are_conflicting_traits( new_trait.trait, suspect.trait ) ) {
-                                conflict_found = true;
-                                popup( _( "The trait [%1$s] conflicts with background [%2$s]'s trait [%3$s]." ), new_trait.name(),
-                                       hobby->gender_appropriate_name( u.male ), suspect.name() );
-                            }
-                        }
-                    }
-                }
+            const profession &background = sorted_hobbies[cur_id].obj();
+            const auto result = tabs.backgrounds.toggle( u, background );
+            if( !result.success() ) {
+                popup( "%s", result.str() );
+            } else if( !u.hobbies.count( &background ) ) {
+                recalc_hobbies = true;
             }
-            if( conflict_found ) {
-                continue;
-            }
-
-            // Toggle hobby
-            bool enabling = false;
-            if( u.hobbies.count( hobb ) == 0 ) {
-                // Add hobby, and decrement point cost
-                u.hobbies.insert( hobb );
-                enabling = true;
-            } else {
-                // Remove hobby and refund point cost
-                u.hobbies.erase( hobb );
-            }
-
-            // Selecting a hobby will, under certain circumstances, change the detail text
             details_recalc = true;
-
-            // Add or remove traits from hobby
-            for( const trait_and_var &cur : hobb->get_locked_traits() ) {
-                const trait_id &trait = cur.trait;
-                if( enabling ) {
-                    if( !u.has_trait( trait ) ) {
-                        u.toggle_trait_deps( trait );
-                    }
-                    continue;
-                }
-                int from_other_hobbies = u.prof->is_locked_trait( trait ) ? 1 : 0;
-                for( const profession *hby : u.hobbies ) {
-                    if( hby->ident() != hobb->ident() && hby->is_locked_trait( trait ) ) {
-                        from_other_hobbies++;
-                    }
-                }
-                if( from_other_hobbies > 0 ) {
-                    continue;
-                }
-                u.toggle_trait_deps( trait );
-            }
-
         } else if( action == "CHANGE_OUTFIT" ) {
             outfit = !outfit;
             recalc_hobbies = true;
@@ -4349,6 +4367,7 @@ void set_scenario( tab_manager &tabs, avatar &u, pool_type pool )
             if( sorted_scens[cur_id]->has_flag( "CITY_START" ) && !scenario_sorter.cities_enabled ) {
                 continue;
             }
+            tabs.backgrounds = {};
             reset_scenario( u, sorted_scens[cur_id] );
             details_recalc = true;
         } else if( action == "CHANGE_OUTFIT" ) {
@@ -5393,10 +5412,12 @@ void set_description( tab_manager &tabs, avatar &you, const bool allow_reroll,
                     break;
             }
         } else if( action == "REROLL_CHARACTER" && allow_reroll ) {
+            tabs.backgrounds = {};
             you.randomize( false );
             // Re-enter this tab again, but it forces a complete redrawing of it.
             break;
         } else if( action == "REROLL_CHARACTER_WITH_SCENARIO" && allow_reroll ) {
+            tabs.backgrounds = {};
             you.randomize( true );
             // Re-enter this tab again, but it forces a complete redrawing of it.
             break;

@@ -9,6 +9,8 @@
 #include <string>
 #include <unordered_map>
 
+#include "realtime_monster_motion.h"
+
 class Creature;
 class monster;
 class mattack_actor;
@@ -26,6 +28,7 @@ class decision
         const Creature *actor;
         bool performed = false;
         Creature *pending = nullptr;
+        std::optional<monster_bash> obstacle;
         const std::string *candidate = nullptr;
         std::string special;
         std::string released;
@@ -44,6 +47,17 @@ class decision
             if( current && current->actor == &who ) {
                 current->performed = true;
             }
+        }
+        static bool prepare_bash( const Creature &who, const monster_bash &strike ) {
+            if( !current || current->actor != &who || current->performed || current->pending ) {
+                return false;
+            }
+            current->obstacle = strike;
+            current->performed = true;
+            return true;
+        }
+        const std::optional<monster_bash> &bash() const {
+            return obstacle;
         }
         static bool prepare( const Creature &who, Creature &target ) {
             if( !current || current->actor != &who || current->performed ) {

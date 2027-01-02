@@ -1866,6 +1866,55 @@ static std::vector<tripoint_bub_ms> get_bashing_zone( const tripoint_bub_ms &bas
     return zone;
 }
 
+bool realtime::monster_bash::interrupted( const monster &who ) const
+{
+    // The attacker already paid its moves, so a negative balance is valid.
+    return who.is_dead_state() || who.is_hallucination() || who.pos_abs() != origin ||
+           who.has_effect( effect_stunned ) || who.has_effect( effect_psi_stunned ) ||
+           who.has_effect( effect_downed ) || who.has_effect( efftype_id( "webbed" ) ) ||
+           who.has_effect( effect_pacified ) || who.has_flag( json_flag_CANNOT_ATTACK );
+}
+
+void realtime::monster_bash::resolve( monster &who ) const
+{
+    map &area = get_map();
+    if( interrupted( who ) || site.z() != origin.z() || square_dist( origin, site ) != 1 ||
+        !area.inbounds( site ) ) {
+        return;
+    }
+    const auto pos = area.get_bub( site );
+    const auto vp = area.veh_at( pos );
+    if( area.ter( pos ) != terrain || area.furn( pos ) != furniture ) {
+        return;
+    }
+    if( part >= 0 ) {
+        if( !vp || appliance.get() != &vp->vehicle() || static_cast<int>( vp->part_index() ) != part ||
+            !vp->vehicle().is_appliance() || vp->vehicle().part( part ).is_broken() ) {
+            return;
+        }
+    } else if( vp || !area.is_bashable_ter_furn( pos ) ) {
+        return;
+    }
+    const monster *occupant = get_creature_tracker().creature_at<monster>( pos );
+    if( occupant && who.attitude_to( *occupant ) == Creature::Attitude::FRIENDLY ) {
+        return;
+    }
+    // Count only helpers still in place. This single native hit also emits
+    // door shake or destruction particles on the same tick as the contact pose.
+    area.bash( pos, who.group_bash_skill( pos ) );
+#if defined(TILES) && defined(ENABLE_FP3D)
+    if( heavy ) {
+        using fx = fp3d_projectile_fx::kind;
+        fp3d_multiplayer::render_native_strike( area, who.pos_bub(), pos, fx::impact );
+        if( area.ter( pos ) != terrain ) {
+            const bool metal = terrain.id().str().find( "metal" ) != std::string::npos;
+            fp3d_multiplayer::render_native_strike( area, pos, who.pos_bub(),
+                    metal ? fx::death_fragment : fx::debris );
+        }
+    }
+#endif
+}
+
 bool monster::bash_at( const tripoint_bub_ms &p )
 {
     map &here = get_map();
@@ -1909,50 +1958,37 @@ bool monster::bash_at( const tripoint_bub_ms &p )
     static const mon_flag_id bores( "BORES" );
     const int bashskill = group_bash_skill( p );
     using effect = realtime::audited_monster_effect;
-    if( get_creature_tracker().continuous_projection() && !is_hallucination() &&
-        ( ( ( type->has_flag( destroys ) || type->has_flag( bores ) ) &&
-            realtime::original_monster_effect( *type, effect::heavy_bash ) ) ||
-          ( has_flag( mon_flag_GROUP_BASH ) && bashskill > bash_skill() &&
-            realtime::original_monster_effect( *type, effect::group_bash ) ) ) &&
-        here.impassable( p ) && here.is_bashable_ter( p ) && !here.is_bashable_furn( p ) &&
-        !here.veh_at( p ).obstacle_at_part() ) {
+    const auto vp = here.veh_at( p );
+    if( get_creature_tracker().continuous_projection() &&
+        ( vp ? vp->vehicle().is_appliance() : here.is_bashable_ter_furn( p ) ) ) {
+        const bool heavy = !vp && here.impassable( p ) && !here.is_bashable_furn( p ) &&
+                           ( ( ( type->has_flag( destroys ) || type->has_flag( bores ) ) &&
+                               realtime::original_monster_effect( *type, effect::heavy_bash ) ) ||
+                             ( has_flag( mon_flag_GROUP_BASH ) && bashskill > bash_skill() &&
+                               realtime::original_monster_effect( *type, effect::group_bash ) ) );
+        const realtime::monster_bash strike{ pos_abs(), here.get_abs( p ), here.ter( p ), here.furn( p ),
+                                           heavy, vp ? vp->vehicle().get_safe_reference() : safe_reference<vehicle>{},
+                                           vp ? static_cast<int>( vp->part_index() ) : -1 };
+        if( realtime::creature_progress::decision::prepare_bash( *this, strike ) ) {
+            const auto delta = p - pos_bub( here );
+            const int horizontal = delta.x() + ( g->is_tileset_isometric() ? delta.y() : 0 );
+            if( horizontal != 0 ) {
+                facing = horizontal < 0 ? FacingDirection::LEFT : FacingDirection::RIGHT;
+            }
+            mod_moves( -get_speed() );
+            return true;
+        }
+        // A direct native heavy bash outside the realtime decision loop still
+        // uses its original ground queue. Never enqueue a scheduled hit twice.
         auto *queue = realtime::fling_queue::active();
         const auto id = realtime_entity_id();
-        const auto site = here.get_abs( p );
-        const ter_id expected = here.ter( p );
-        if( queue && id ) {
-            if( !queue->launch_ground( id, pos_abs(), .45,
-            [site, expected]( Creature &body, double progress ) {
+        if( heavy && queue && id ) {
+            if( !queue->launch_ground( id, pos_abs(), .45, [strike]( Creature &body, double progress ) {
                 if( progress < 1 ) {
                     return false;
                 }
-                map &area = get_map();
-                monster *const attacker = body.as_monster();
-                // Moves were spent when winding up. Only incapacitation cancels
-                // the committed blow, even if its move balance is still negative.
-                if( !attacker || attacker->is_dead_state() || attacker->is_hallucination() ||
-                    attacker->has_effect( effect_stunned ) || attacker->has_effect( effect_psi_stunned ) ||
-                    attacker->has_effect( effect_downed ) || attacker->has_effect( efftype_id( "webbed" ) ) ||
-                    body.posz() != site.z() ||
-                    rl_dist( body.pos_abs(), site ) > 1 || !area.inbounds( site ) ) {
-                    return true;
-                }
-                const auto pos = area.get_bub( site );
-                if( area.ter( pos ) == expected && area.impassable( pos ) &&
-                    area.is_bashable_ter( pos ) && !area.is_bashable_furn( pos ) &&
-                    !area.veh_at( pos ).obstacle_at_part() ) {
-                    // Recompute the native strength at impact, including only
-                    // current helpers. No increased damage and no second bash.
-                    area.bash( pos, attacker->group_bash_skill( pos ) );
-#if defined(TILES) && defined(ENABLE_FP3D)
-                    using fx = fp3d_projectile_fx::kind;
-                    fp3d_multiplayer::render_native_strike( area, body.pos_bub(), pos, fx::impact );
-                    if( area.ter( pos ) != expected ) {
-                        const bool metal = expected.id().str().find( "metal" ) != std::string::npos;
-                        fp3d_multiplayer::render_native_strike( area, pos, body.pos_bub(),
-                                metal ? fx::death_fragment : fx::debris );
-                    }
-#endif
+                if( monster *attacker = body.as_monster() ) {
+                    strike.resolve( *attacker );
                 }
                 return true;
             } ) ) {

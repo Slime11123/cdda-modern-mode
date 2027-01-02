@@ -468,7 +468,9 @@ bool map_memory::save( const tripoint_abs_ms &pos )
 {
     const tripoint_abs_sm sm_center = coord_pair( pos ).sm;
     const cata_path dirname = find_mm_dir();
-    assure_dir_exist( dirname );
+    if( !assure_dir_exist( dirname ) ) {
+        return false;
+    }
 
     clear_cache();
 
@@ -481,15 +483,11 @@ bool map_memory::save( const tripoint_abs_ms &pos )
         const reg_coord_pair p( it.first );
         regions[p.reg].submaps[p.sm_loc.x()][p.sm_loc.y()] = it.second;
     }
-    submaps.clear();
-
     constexpr point MM_HSIZE_P = point( MM_SIZE / 2, MM_SIZE / 2 );
     rectangle<point_abs_sm> rect_keep( sm_center.xy() - MM_HSIZE_P, sm_center.xy() + MM_HSIZE_P );
 
     dbg( D_INFO ) << "[SAVE] Saving memory map around " << sm_center << ". Keeping submaps within " <<
                   rect_keep.p_min << "->" << rect_keep.p_max;
-
-    bool result = true;
 
     std::shared_ptr<zzip_stack> z;
     if( world_generator->active_world->has_compression_enabled() ) {
@@ -510,10 +508,8 @@ bool map_memory::save( const tripoint_abs_ms &pos )
             } );
 
             if( world_generator->active_world->has_compression_enabled() ) {
-                if( z ) {
-                    result = z->add_file( mm_filename, mm_str ) && result;
-                } else {
-                    result = false;
+                if( !z || !z->add_file( mm_filename, mm_str ) ) {
+                    return false;
                 }
 
             } else {
@@ -522,10 +518,22 @@ bool map_memory::save( const tripoint_abs_ms &pos )
                     fout << mm_str;
                 };
 
-                const bool res = write_to_file( path, writer, descr.c_str() );
-                result = result && res;
+                if( !write_to_file( path, writer, descr.c_str() ) ) {
+                    return false;
+                }
             }
         }
+    }
+    if( z ) {
+        z->compact( 3.0 );
+    }
+
+    // A failed write must leave even distant explored regions in memory
+    // for the next save attempt. Only prune after every region was written.
+    submaps.clear();
+    for( auto &it : regions ) {
+        const tripoint &regp = it.first;
+        mm_region &reg = it.second;
         const tripoint_abs_sm regp_sm( mmr_to_sm_copy( regp ) );
         const half_open_rectangle<point_abs_sm> rect_reg(
             regp_sm.xy(),
@@ -545,14 +553,10 @@ bool map_memory::save( const tripoint_abs_ms &pos )
             dbg( D_INFO ) << "Dropping mm_region " << regp << " [" << regp_sm << "]";
         }
     }
-    if( z ) {
-        z->compact( 3.0 );
-    }
-
     dbg( D_INFO ) << "[SAVE] Done.";
     dbg( D_INFO ) << "N submaps after save: " << submaps.size();
 
-    return result;
+    return true;
 }
 
 void map_memory::clear_cache()

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -26,6 +27,21 @@ struct room_browser {
     bool busy = false;
     bool failed = false;
     bool scanned = false;
+    using clock = std::chrono::steady_clock;
+    clock::time_point manual_after{};
+
+    int refresh_seconds( clock::time_point now = clock::now() ) const {
+        return now >= manual_after ? 0 :
+               static_cast<int>( std::chrono::ceil<std::chrono::seconds>( manual_after - now ).count() );
+    }
+
+    bool request_refresh( clock::time_point now ) {
+        if( busy || now < manual_after ) {
+            return false;
+        }
+        manual_after = now + std::chrono::seconds( 3 );
+        return true;
+    }
 
     const room_entry *find( const std::string &code ) const {
         for( const auto &room : rooms ) {

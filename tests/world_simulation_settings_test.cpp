@@ -1,4 +1,8 @@
 #include <chrono>
+#if defined(_WIN32)
+#include <future>
+#include <thread>
+#endif
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +29,7 @@
 #include "clzones.h"
 #include "craft_command.h"
 #include "realtime_work_display.h"
+#include "realtime_reading.h"
 #include "creature_tracker.h"
 #include "debug.h"
 #include "dispersion.h"
@@ -65,6 +70,7 @@
 #include "realtime_creature_progress.h"
 #include "realtime_device_work.h"
 #include "realtime_fling.h"
+#include "realtime_furniture.h"
 #include "realtime_grab.h"
 #include "dialogue.h"
 #include "realtime_game_save.h"
@@ -7078,12 +7084,78 @@ TEST_CASE( "realtime_furniture_uses_swept_player_motion", "[realtime_native][fur
         CHECK( here.furn( start ).id() == wooden );
         CHECK_FALSE( here.has_furn( chair ) );
     }
-    SECTION( "shift without moving the player" ) {
+    SECTION( "holding push keeps the chair one tile ahead with no idle ticks" ) {
+        here.set_furniture_turns( chair, 2 );
+        begin( 1, 0 );
+        player_command keep;
+        keep.movement.x = 1;
+        keep.sequence = 1;
+        const auto end = here.get_abs( beyond + tripoint_rel_ms::east );
+        for( int i = 0; i < 80 && you.pos_abs() != end; ++i ) {
+            const auto before = authority.player_position();
+            ++keep.sequence;
+            REQUIRE( session.submit( player, keep ) );
+            session.step( 50ms );
+            const auto after = authority.player_position();
+            CAPTURE( i, before.x, after.x );
+            REQUIRE( after.x > before.x );
+            CHECK( after.x - before.x <= 0.500001 );
+            const auto draw = local_furniture_offsets();
+            REQUIRE( draw.size() == 1 );
+            CHECK( draw.front().tile.x() + .5 + draw.front().shift[0] == Approx( after.x + 1.0 ) );
+            CHECK( here.furn( here.get_bub( draw.front().tile ) ).id() == wooden );
+            CHECK( here.furniture_turns( here.get_bub( draw.front().tile ) ) == 2 );
+        }
+        REQUIRE( you.pos_abs() == end );
+        player_command idle;
+        idle.sequence = keep.sequence + 1;
+        REQUIRE( session.submit( player, idle ) );
+        for( int i = 0; i < 20; ++i ) {
+            session.step( 50ms );
+        }
+        CHECK( you.pos_abs() == end );
+        CHECK_FALSE( you.activity );
+        CHECK( local_furniture_offsets().empty() );
+    }
+    SECTION( "walk sideways with the chair" ) {
         begin( 0, -1 );
         complete();
-        CHECK( you.pos_bub( here ) == start );
+        CHECK( you.pos_bub( here ) == start + tripoint_rel_ms::north );
         CHECK( here.furn( chair + tripoint_rel_ms::north ).id() == wooden );
-        CHECK( you.grab_point == tripoint_rel_ms::north_east );
+        CHECK( you.grab_point == tripoint_rel_ms::east );
+    }
+    SECTION( "change direction before committing the push" ) {
+        begin( 1, 0 );
+        player_command turn;
+        turn.sequence = 2;
+        turn.movement.y = -1;
+        REQUIRE( session.submit( player, turn ) );
+        session.step( 50ms );
+        player_command idle;
+        idle.sequence = 3;
+        REQUIRE( session.submit( player, idle ) );
+        for( int i = 0; i < 40 && you.activity; ++i ) {
+            session.step( 50ms );
+        }
+        CHECK_FALSE( here.has_furn( beyond ) );
+        CHECK( you.pos_bub( here ) == start + tripoint_rel_ms::north );
+        CHECK( here.furn( chair + tripoint_rel_ms::north ).id() == wooden );
+        CHECK( you.grab_point == tripoint_rel_ms::east );
+    }
+    SECTION( "the walker also needs space to move sideways" ) {
+        begin( 0, -1 );
+        here.ter_set( start + tripoint_rel_ms::north, ter_str_id( "t_wall" ) );
+        complete();
+        CHECK( here.furn( chair ).id() == wooden );
+        CHECK( you.pos_bub( here ) == start );
+        CHECK( you.get_grab_type() == object_type::FURNITURE );
+    }
+    SECTION( "walk diagonally away from the chair" ) {
+        begin( -1, -1 );
+        complete();
+        CHECK( you.pos_bub( here ) == start + tripoint_rel_ms::north_west );
+        CHECK( here.furn( start + tripoint_rel_ms::north ).id() == wooden );
+        CHECK( you.grab_point == tripoint_rel_ms::east );
     }
     SECTION( "cancel before commitment" ) {
         begin( 1, 0 );
@@ -10322,9 +10394,24 @@ TEST_CASE( "realtime_study_stops_at_the_next_knowledge_level",
     const skill_id skill( "fabrication" );
     you.set_knowledge_level( skill, 0 );
     you.clear_identified();
-    REQUIRE_FALSE( you.read( book, {}, true ) );
-    you.identify( *book );
+    const bool room = GENERATE( false, true );
+    authority.set_room_work_clock( room );
+    const bool already_known = GENERATE( true, false );
+    CAPTURE( room, already_known );
+    if( already_known ) {
+        you.identify( *book );
+    }
     REQUIRE( you.read( book, {}, true ) );
+    if( !already_known ) {
+        REQUIRE_FALSE( you.has_identified( book->typeId() ) );
+        const int skim = you.activity.moves_total;
+        you.activity.moves_left = 1;
+        session.step( 50ms );
+        REQUIRE( you.has_identified( book->typeId() ) );
+        REQUIRE( read_activity_actor::is_realtime( you.activity ) );
+        CHECK( you.activity.moves_left > skim );
+        CHECK( you.get_knowledge_level( skill ) == 0 );
+    }
     // Exercise the real chapter completion and repeat decisions without simulating hours.
     for( int chapters = 0; chapters < 120 && you.activity; ++chapters ) {
         REQUIRE( you.get_knowledge_level( skill ) == 0 );
@@ -10334,6 +10421,95 @@ TEST_CASE( "realtime_study_stops_at_the_next_knowledge_level",
     }
     CHECK_FALSE( you.activity );
     CHECK( you.get_knowledge_level( skill ) == 1 );
+}
+
+TEST_CASE( "realtime_study_keeps_the_book_limit_across_levels_and_saves",
+           "[simulation_mode][realtime_native][reading][study_limit]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    restore_on_out_of_scope restore_calendar( calendar::turn );
+    on_out_of_scope restore_safe_mode( [] { g->set_safe_mode( SAFE_MODE_ON ); } );
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &you = get_avatar();
+    you.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
+    REQUIRE( you.wear_item( item( itype_id( "backpack" ) ), false ) );
+    const bool room = GENERATE( false, true );
+    const bool electronic = GENERATE( false, true );
+    CAPTURE( room, electronic );
+    const itype_id manual( "manual_fabrication" );
+    item_location device;
+    item_location book;
+    if( electronic ) {
+        device = you.i_add( item( itype_id( "test_ebook_reader" ) ) );
+        REQUIRE( device );
+        item battery( itype_id( "test_battery_disposable" ) );
+        battery.ammo_set( battery.ammo_default(), 100 );
+        REQUIRE( device->put_in( battery, pocket_type::MAGAZINE_WELL ).success() );
+        REQUIRE( device->put_in( item( manual ), pocket_type::E_FILE_STORAGE ).success() );
+        device->set_browsed( true );
+        REQUIRE( device->efiles().size() == 1 );
+        book = item_location( device, device->efiles().front() );
+        book->set_browsed( true );
+    } else {
+        book = you.i_add( item( manual ) );
+    }
+    REQUIRE( book );
+    const skill_id skill( "fabrication" );
+    you.set_knowledge_level( skill, 0 );
+    you.clear_identified();
+    here.build_map_cache( 0, true );
+    native_player_simulation sim( *g, here, you, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), player_id{ 1 }, 30 );
+    sim.set_room_work_clock( room );
+    REQUIRE( start_reading( you, book, device, reading_goal::book_limit ) );
+    REQUIRE_FALSE( you.has_identified( manual ) );
+    const auto read_until = [&]( int level ) {
+        for( int i = 0; i < 300 && you.activity && you.get_knowledge_level( skill ) < level; ++i ) {
+            // Let the native chapter completion roll XP and decide whether to repeat.
+            you.activity.moves_left = 1;
+            const int charge = electronic ? device->ammo_remaining() : 0;
+            const int elapsed = electronic ? you.activity.values.at( 1 ) : 0;
+            sim.step( 50ms, {} );
+            if( electronic && you.activity ) {
+                // The room clock can finish the skim instantly. Only a wrap of
+                // the five-minute timer should cost power across chapters.
+                const int billed = you.activity.values.at( 1 ) < elapsed ? 1 : 0;
+                REQUIRE( device->ammo_remaining() == charge - billed );
+            }
+        }
+        REQUIRE( you.get_knowledge_level( skill ) == level );
+    };
+    read_until( 1 );
+    REQUIRE( read_activity_actor::is_realtime( you.activity ) );
+    SECTION( "restore the ongoing chapter and automatically stop at the book limit" ) {
+        const auto progress = you.activity.get_progress_message( you );
+        REQUIRE( progress );
+        CHECK( progress->find( "3" ) != std::string::npos );
+        std::ostringstream saved;
+        JsonOut out( saved );
+        you.activity.serialize( out );
+        player_activity restored;
+        restored.deserialize( json_loader::from_string( saved.str() ).get_object() );
+        CHECK( restored.values == you.activity.values );
+        you.activity = std::move( restored );
+        read_until( 3 );
+        CHECK_FALSE( you.activity );
+        CHECK_FALSE( you.can_study_until_level( *book ) );
+        CHECK_FALSE( start_reading( you, book, device, reading_goal::book_limit ) );
+    }
+    SECTION( "cancel and change the goal when resuming" ) {
+        you.cancel_activity();
+        sim.step( 50ms, {} );
+        CHECK_FALSE( you.activity );
+        REQUIRE( start_reading( you, book, device, reading_goal::next_level ) );
+        read_until( 2 );
+        CHECK_FALSE( you.activity );
+    }
 }
 
 TEST_CASE( "realtime_tile_crossing_picks_up_only_matching_reachable_items",
@@ -11713,6 +11889,22 @@ TEST_CASE( "realtime_save_stages_both_records_and_rolls_back_a_failed_replacemen
         CHECK_FALSE( broken_master.commit() );
     }
     REQUIRE( realtime::can_quickload( path, compressed ) );
+#if defined(_WIN32)
+    {
+        realtime::pending_game_save retry( path, compressed );
+        REQUIRE( retry.prepare( write_player, write_master ) );
+        // A temporary reader can allow reads and writes but prevent replacement.
+        std::ifstream reader( disk, std::ios::binary );
+        REQUIRE( reader.is_open() );
+        auto release = std::async( std::launch::async, [&reader]() {
+            std::this_thread::sleep_for( std::chrono::milliseconds( 80 ) );
+            reader.close();
+        } );
+        CHECK( retry.commit() );
+        release.get();
+        REQUIRE( realtime::can_quickload( path, compressed ) );
+    }
+#endif
     {
         const auto blocked = root / ( save_t::from_save_id( "Blocked" ).base_path() + SAVE_EXTENSION );
         auto target = blocked;
@@ -11723,6 +11915,22 @@ TEST_CASE( "realtime_save_stages_both_records_and_rolls_back_a_failed_replacemen
         const auto folder = root / "multiplayer";
         REQUIRE( std::filesystem::is_directory( folder ) );
         REQUIRE( std::filesystem::is_regular_file( folder / ".publish-lock" ) );
+#if defined(_WIN32)
+        // A valid save directory can fit even when its journal and temp
+        // filenames require the extended Windows path syntax.
+        const auto full = std::filesystem::absolute( root );
+        REQUIRE( full.native().size() < 231 );
+        const auto deep = full / std::string( 231 - full.native().size(), 'p' );
+        REQUIRE( std::filesystem::create_directory( deep ) );
+        const auto deep_file = deep / path.filename();
+        realtime::pending_game_save long_save( deep_file, compressed );
+        REQUIRE( long_save.prepare( write_player, write_master ) );
+        REQUIRE( long_save.commit() );
+        REQUIRE( realtime::can_quickload( deep_file, compressed ) );
+        const auto custom = deep / "profile-base-colors.json";
+        REQUIRE( copy_file( PATH_INFO::colors(), cata_path( cata_path::root_path::unknown, custom ) ) );
+        CHECK( std::filesystem::file_size( custom ) > 0 );
+#endif
         // An in-progress publication appearing after prepare must block solo too.
         {
             realtime::pending_game_save solo( path, compressed );

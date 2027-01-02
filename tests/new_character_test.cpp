@@ -11,6 +11,8 @@
 
 #include "avatar.h"
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
+#include "chargen_background.h"
 #include "inventory.h"
 #include "item.h"
 #include "mutation.h"
@@ -101,6 +103,101 @@ struct less<failure> {
     }
 };
 } // namespace std
+
+TEST_CASE( "background_selection_can_always_be_undone", "[chargen_background]" )
+{
+    const scenario *previous = get_scenario();
+    on_out_of_scope reset( [previous] { set_scenario( previous ); } );
+    set_scenario( scenario::generic() );
+    avatar draft;
+    draft.prof = profession::generic();
+    draft.set_body();
+    chargen_backgrounds picker;
+    const profession &swim = profession_id( "swimming_expert" ).obj();
+    const profession &camp = profession_id( "camping" ).obj();
+    const trait_id outdoors( "OUTDOORSMAN" );
+    const trait_id cardio( "GOODCARDIO" );
+
+    SECTION( "every background granting traits can be picked and removed twice" ) {
+        for( const profession_id &id : profession::get_all_hobbies() ) {
+            const auto grants = id->get_locked_traits();
+            if( grants.empty() ) {
+                continue;
+            }
+            CAPTURE( id.str() );
+            for( int attempt = 0; attempt < 2; ++attempt ) {
+                REQUIRE( picker.toggle( draft, id.obj() ).success() );
+                REQUIRE( draft.hobbies.count( &id.obj() ) == 1 );
+                for( const auto &grant : grants ) {
+                    CAPTURE( grant.trait.str() );
+                    CHECK( draft.has_trait( grant.trait ) );
+                }
+                REQUIRE( picker.toggle( draft, id.obj() ).success() );
+                CHECK( draft.hobbies.empty() );
+                CHECK( draft.get_mutations( true, true ).empty() );
+            }
+        }
+    }
+    SECTION( "a selected background can be removed even from a conflicting draft" ) {
+        const profession &games = profession_id( "vid_games" ).obj();
+        const profession &coffee = profession_id( "caffiend" ).obj();
+        REQUIRE( picker.toggle( draft, games ).success() );
+        CHECK_FALSE( picker.toggle( draft, coffee ).success() );
+        CHECK( draft.hobbies.count( &coffee ) == 0 );
+        // A template or randomized draft can already contain both backgrounds.
+        draft.hobbies.insert( &coffee );
+        draft.toggle_trait_deps( trait_id( "SLEEPY" ) );
+        REQUIRE( picker.toggle( draft, games ).success() );
+        CHECK( draft.hobbies.count( &games ) == 0 );
+        CHECK_FALSE( draft.has_trait( trait_id( "WAKEFUL" ) ) );
+        CHECK( draft.has_trait( trait_id( "SLEEPY" ) ) );
+        REQUIRE( picker.toggle( draft, coffee ).success() );
+        CHECK_FALSE( draft.has_trait( trait_id( "STIMBOOST" ) ) );
+    }
+    SECTION( "shared grants survive until the last background is removed" ) {
+        REQUIRE( picker.toggle( draft, swim ).success() );
+        REQUIRE( picker.toggle( draft, camp ).success() );
+        REQUIRE( picker.toggle( draft, swim ).success() );
+        CHECK( draft.has_trait( outdoors ) );
+        CHECK_FALSE( draft.has_trait( cardio ) );
+        REQUIRE( picker.toggle( draft, camp ).success() );
+        CHECK_FALSE( draft.has_trait( outdoors ) );
+    }
+    SECTION( "a scenario keeps its required trait after dropping the background" ) {
+        set_scenario( &string_id<scenario>( "medieval" ).obj() );
+        draft.prof = &profession_id( "churl" ).obj();
+        draft.add_traits();
+        const auto &meditation = profession_id( "meditation" ).obj();
+        const trait_id spiritual( "SPIRITUAL" );
+        REQUIRE( get_scenario()->is_locked_trait( spiritual ) );
+        REQUIRE( draft.has_trait( spiritual ) );
+        REQUIRE( picker.toggle( draft, meditation ).success() );
+        REQUIRE( picker.toggle( draft, meditation ).success() );
+        CHECK( draft.has_trait( spiritual ) );
+        CHECK_FALSE( draft.has_trait( trait_id( "OPTIMISTIC" ) ) );
+    }
+    SECTION( "removing a mutation-only grant cannot add a base trait" ) {
+        draft.hobbies.insert( &camp );
+        draft.set_mutation( outdoors );
+        REQUIRE_FALSE( draft.has_base_trait( outdoors ) );
+        REQUIRE( picker.toggle( draft, camp ).success() );
+        CHECK_FALSE( draft.has_permanent_trait( outdoors ) );
+        CHECK_FALSE( draft.has_base_trait( outdoors ) );
+    }
+    SECTION( "profession and manually selected traits survive removal" ) {
+        draft.prof = &profession_id( "professional_swimmer" ).obj();
+        draft.add_traits();
+        draft.toggle_trait_deps( cardio );
+        REQUIRE( draft.has_trait( outdoors ) );
+        const auto &baseball = profession_id( "baseball_expert" ).obj();
+        REQUIRE( picker.toggle( draft, swim ).success() );
+        REQUIRE( picker.toggle( draft, baseball ).success() );
+        REQUIRE( picker.toggle( draft, swim ).success() );
+        REQUIRE( picker.toggle( draft, baseball ).success() );
+        CHECK( draft.has_trait( outdoors ) );
+        CHECK( draft.has_trait( cardio ) );
+    }
+}
 
 // TODO: According to profiling (interrupt, backtrace, wait a few seconds, repeat) with a sample
 // size of 20, 70% of the time is due to the call to Character::set_mutation in try_set_traits.

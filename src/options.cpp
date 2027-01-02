@@ -8,6 +8,7 @@
 #include "fp3d_performance.h"
 #include "fp3d_vrm_catalog.h"
 #include "fp3d_pickup_preferences.h"
+#include "fp3d_hud_transparency.h"
 #include "fp3d_survival_transparency.h"
 #include "fp3d_survival_zoom.h"
 #endif
@@ -2240,8 +2241,8 @@ void options_manager::add_options_interface()
              false );
         add( "FP3D_CREATURE_ATTACK_ANIMATION", page_id,
              modern_option_text( "Creature Attack Animation", "生物攻击动画" ),
-             modern_option_text( "Animate melee attacks and special abilities in realtime for UndeadPeople, UltiCa, AltiCa and ChibiUltica. Missing sprites keep their symbols and show skill effects.",
-                                 "实时制下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物会随攻击进度播放近战和特殊技能动画。缺图时保留原字符并显示技能特效。" ), false );
+             modern_option_text( "Animate melee attacks, strikes against structures and furniture, and special abilities in realtime for UndeadPeople, UltiCa, AltiCa and ChibiUltica. Missing sprites keep their symbols and show skill effects.",
+                                 "实时制下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物会随攻击进度播放近战、砸门破墙、攻击家具设施和特殊技能动画。缺图时保留原字符并显示技能特效。" ), false );
         add( "FP3D_MONSTER_DEATH", page_id,
              modern_option_text( "Creature Death Animation", "生物死亡动画" ),
              modern_option_text( "Show visible monsters collapsing on death in realtime. Excludes players and NPCs.",
@@ -2306,6 +2307,11 @@ void options_manager::add_options_interface()
              modern_option_text( "Try the current shader pack's DH shaders with Advanced Horizons.", "高级远景下尝试编译并运行当前光影包提供的 DH 着色器。" ), true );
         add( "FP3D_HORIZONS_SHADOWS", page_id, modern_option_text( "Advanced Horizons Shadows", "高级远景自动投射阴影" ),
              modern_option_text( "Let distant scenery cast shadows within the renderer's shadow range.", "允许高级远景在当前渲染器的有效阴影距离内投射阴影。" ), true );
+        add( fp3d_hud_transparency::option, page_id,
+             modern_option_text( "HUD Transparency (%)", "HUD 透明度 (%)" ),
+             modern_option_text( "Adjust modern HUD backgrounds without fading text or icons.", "调整现代 HUD 的背景透明度，文字和图标保持清晰。" ),
+             fp3d_hud_transparency::minimum, fp3d_hud_transparency::maximum,
+             fp3d_hud_transparency::default_value );
         add( fp3d_survival_transparency::option, page_id,
              modern_option_text( "Survival Menu Background Transparency (%)", "生存菜单背景透明度 (%)" ),
              modern_option_text( "Set Tab survival menu background transparency. At 0% it is opaque. Text and icons stay clear.", "调整 Tab 生存菜单的背景透明度；0% 为不透明。文字和图标保持清晰。" ),

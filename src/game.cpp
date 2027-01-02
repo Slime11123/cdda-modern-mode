@@ -3,6 +3,7 @@
 #include "game.h"
 #include "realtime_monster_life.h"
 #include "realtime_furniture.h"
+#include "realtime_hazards.h"
 #include "realtime_fling.h"
 #include "fp3d_save_preview.h"
 #include "fp3d_ui_language.h"
@@ -22,6 +23,7 @@
 #include "fp3d_walk_redraw.h"
 #include "fp3d_snapshot.h"
 #include "fp3d_input.h"
+#include "display.h"
 #include "fp3d_npc_dialogue.h"
 #include "fp3d_entry.h"
 #include "fp3d_light_lab.h"
@@ -430,8 +432,6 @@ static const zone_type_id zone_type_NO_AUTO_PICKUP( "NO_AUTO_PICKUP" );
 
 #define dbg(x) DebugLog((x),D_GAME) << __FILE__ << ":" << __LINE__ << ": "
 
-static constexpr int DANGEROUS_PROXIMITY = 5;
-
 #if defined(__ANDROID__)
 extern bool add_key_to_quick_shortcuts( int key, const std::string &category, bool back ); // NOLINT
 #endif
@@ -728,9 +728,15 @@ void game_ui::init_ui()
     TERMX = get_terminal_width();
     TERMY = get_terminal_height();
 
-    get_options().get_option( "TERMINAL_X" ).setValue( TERMX * get_scaling_factor() );
-    get_options().get_option( "TERMINAL_Y" ).setValue( TERMY * get_scaling_factor() );
-    get_options().save();
+    // Initializing a window at its saved size should not need a writable
+    // profile (or trigger a save-error dialog before the menu is ready).
+    const int width = TERMX * get_scaling_factor();
+    const int height = TERMY * get_scaling_factor();
+    if( get_option<int>( "TERMINAL_X" ) != width || get_option<int>( "TERMINAL_Y" ) != height ) {
+        get_options().get_option( "TERMINAL_X" ).setValue( width );
+        get_options().get_option( "TERMINAL_Y" ).setValue( height );
+        get_options().save();
+    }
 #else
     TERMY = getmaxy( catacurses::stdscr );
     TERMX = getmaxx( catacurses::stdscr );
@@ -4171,26 +4177,29 @@ bool game::save_player_data()
 }
 
 static bool save_character_details( [[maybe_unused]] game &session, avatar &player,
-                                    memorial_logger &log )
+                                    memorial_logger &log, const char *&stage )
 {
     const cata_path playerfile = PATH_INFO::player_base_save_path();
-    const bool saved_map_memory = player.save_map_memory();
-    const bool saved_log = write_to_file( playerfile + SAVE_EXTENSION_LOG, [&](
-    std::ostream & fout ) {
+    stage = fp3d_ui::text( "explored map", "已探索地图" );
+    if( !player.save_map_memory() ) {
+        return false;
+    }
+    stage = fp3d_ui::text( "memorial", "角色纪事" );
+    if( !write_to_file( playerfile + SAVE_EXTENSION_LOG, [&]( std::ostream & fout ) {
         log.save( fout );
-    }, _( "player memorial" ) );
+    }, _( "player memorial" ) ) ) {
+        return false;
+    }
 #if defined(__ANDROID__)
-    const bool saved_shortcuts = write_to_file( playerfile + SAVE_EXTENSION_SHORTCUTS, [&](
-    std::ostream & fout ) {
+    stage = fp3d_ui::text( "quick shortcuts", "快捷键" );
+    if( !write_to_file( playerfile + SAVE_EXTENSION_SHORTCUTS, [&]( std::ostream & fout ) {
         session.save_shortcuts( fout );
-    }, _( "quick shortcuts" ) );
+    }, _( "quick shortcuts" ) ) ) {
+        return false;
+    }
 #endif
-    const bool saved_diary = player.get_avatar_diary()->store();
-    return saved_map_memory && saved_log && saved_diary
-#if defined(__ANDROID__)
-           && saved_shortcuts
-#endif
-           ;
+    stage = fp3d_ui::text( "diary", "角色日记" );
+    return player.get_avatar_diary()->store();
 }
 
 
@@ -4308,6 +4317,13 @@ bool game::save()
     events().send<event_type::game_save>( time_since_load, total_time_played );
     WORLD &world = *world_generator->active_world;
     const bool live = world.simulation_settings().mode == world_simulation_mode::modern_realtime;
+    const char *stage = fp3d_ui::text( "item identities", "物品编号" );
+    const auto report_failure = [&]( const char *detail = "" ) {
+        DebugLog( D_WARNING, DC_ALL ) << "Realtime save failed at " << stage << " in "
+                                     << world.folder_path().generic_u8string() << " " << detail;
+        add_msg( m_bad, fp3d_ui::text( "Save failed (%s). Check free space and write permissions, then retry.",
+                                      "保存失败（%s）。请检查磁盘空间和目录写入权限后重试。" ), stage );
+    };
     try {
 #if defined(TILES) && defined(ENABLE_FP3D)
         if( !fp3d_multiplayer::admission_server::prepare_item_save() ) {
@@ -4318,6 +4334,7 @@ bool game::save()
 #endif
         std::optional<realtime::pending_game_save> pending;
         if( live ) {
+            stage = fp3d_ui::text( "staging character and world data", "暂存角色和世界数据" );
             pending.emplace( ( PATH_INFO::player_base_save_path() + SAVE_EXTENSION ).get_unrelative_path(),
                              world.has_compression_enabled() );
             if( !pending->prepare( [this]( std::ostream &out ) {
@@ -4325,32 +4342,47 @@ bool game::save()
             }, [this]( std::ostream &out ) {
                 serialize_master( out );
             } ) ) {
-                add_msg( m_bad, _( "Failed to save game data" ) );
+                report_failure();
                 return false;
             }
         }
+        const auto write_stage = [&]( const char *label, auto &&writer ) {
+            stage = label;
+            return writer();
+        };
         if( ( !live && !save_player_data() ) ||
-            !save_character_details( *this, u, memorial() ) ||
-            !save_achievements() ||
+            !save_character_details( *this, u, memorial(), stage ) ||
+            !write_stage( fp3d_ui::text( "achievements", "成就" ), [&]() { return save_achievements(); } ) ||
             ( !live && !save_factions_missions_npcs() ) ||
-            !save_maps() ||
-            !get_auto_pickup().save_character( live ) ||
-            !get_auto_notes_settings().save( true, live ) ||
-            !get_safemode().save_character() ||
-            !zone_manager::get_manager().save_zones() ||
-            !write_to_file( PATH_INFO::world_base_save_path() / "uistate.json", [&](
-        std::ostream & fout ) {
-        JsonOut jsout( fout );
-            uistate.serialize( jsout );
-        }, _( "uistate data" ) ) ) {
+            !write_stage( fp3d_ui::text( "maps", "地图" ), [&]() { return save_maps(); } ) ||
+            !write_stage( fp3d_ui::text( "auto pickup", "自动拾取" ), [&]() {
+                return get_auto_pickup().save_character( live );
+            } ) ||
+            !write_stage( fp3d_ui::text( "auto notes", "自动标记" ), [&]() {
+                return get_auto_notes_settings().save( true, live );
+            } ) ||
+            !write_stage( fp3d_ui::text( "safe mode", "安全模式" ), [&]() {
+                return get_safemode().save_character();
+            } ) ||
+            !write_stage( fp3d_ui::text( "zones", "区域" ), []() {
+                return zone_manager::get_manager().save_zones();
+            } ) ||
+            !write_stage( fp3d_ui::text( "interface state", "界面状态" ), []() {
+                return write_to_file( PATH_INFO::world_base_save_path() / "uistate.json",
+                []( std::ostream & fout ) {
+                    JsonOut jsout( fout );
+                    uistate.serialize( jsout );
+                }, _( "uistate data" ) );
+            } ) ) {
             if( live ) {
-                add_msg( m_bad, _( "Failed to save game data" ) );
+                report_failure();
             } else {
                 debugmsg( "game not saved" );
             }
             return false;
         } else {
 #if defined(TILES) && defined(ENABLE_FP3D)
+            stage = fp3d_ui::text( "multiplayer characters", "联机角色" );
             if( fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting &&
                 ( !fp3d_multiplayer::admission_server::save_all( pending ? &*pending : nullptr ) ||
                   !fp3d_multiplayer::save_host_character( PATH_INFO::world_base_save_path(), u,
@@ -4361,10 +4393,12 @@ bool game::save()
                 return false;
             }
 #endif
+            stage = fp3d_ui::text( "replacing save files", "替换存档文件" );
             if( pending && !pending->commit() ) {
-                add_msg( m_bad, _( "Failed to save game data" ) );
+                report_failure();
                 return false;
             }
+            stage = fp3d_ui::text( "save index", "存档索引" );
 #if defined(TILES) && defined(ENABLE_FP3D)
             if( pending && fp3d_multiplayer::session_phase() == fp3d_multiplayer::phase::hosting ) {
                 fp3d_multiplayer::admission_server::mark_memory_saved();
@@ -4377,11 +4411,16 @@ bool game::save()
 #if defined(TILES) && defined(ENABLE_FP3D)
             fp3d_save_preview::record();
 #endif
-            write_to_file( PATH_INFO::world_base_save_path() / ( base64_encode(
-            u.get_save_id() ) + ".pt" ), [&total_time_played]( std::ostream & fout ) {
+            // The player and world are already committed. The menu's
+            // playtime display cannot invalidate that save.
+            const cata_path playtime = PATH_INFO::world_base_save_path() /
+                                       ( base64_encode( u.get_save_id() ) + ".pt" );
+            if( !write_to_file( playtime, [&total_time_played]( std::ostream & fout ) {
                 fout.imbue( std::locale::classic() );
                 fout << total_time_played.count();
-            } );
+            }, nullptr ) ) {
+                DebugLog( D_WARNING, DC_ALL ) << "Could not update playtime in " << playtime.generic_u8string();
+            }
 #if defined(EMSCRIPTEN)
             // This will allow the window to be closed without a prompt, until do_turn()
             // is called.
@@ -4389,17 +4428,16 @@ bool game::save()
 #endif
             return true;
         }
-    } catch( const std::ios::failure & ) {
+    } catch( const std::ios::failure &err ) {
         if( live ) {
-            add_msg( m_bad, _( "Failed to save game data" ) );
+            report_failure( err.what() );
         } else {
             popup( _( "Failed to save game data" ) );
         }
         return false;
     } catch( const std::exception &err ) {
         if( live ) {
-            DebugLog( D_ERROR, DC_ALL ) << "Realtime save failed: " << err.what();
-            add_msg( m_bad, _( "Failed to save game data" ) );
+            report_failure( err.what() );
             return false;
         }
         throw;
@@ -5317,26 +5355,34 @@ Creature *game::is_hostile_nearby()
 
 Creature *game::is_hostile_very_close( bool dangerous )
 {
-    return is_hostile_within( DANGEROUS_PROXIMITY, dangerous );
+    return is_hostile_within( realtime::dangerous_proximity, dangerous );
+}
+
+Creature *realtime::nearby_hostile( avatar &viewer, int distance )
+{
+    const tripoint_abs_ms origin = viewer.pos_abs();
+    const auto &from = viewer.realtime_tile_position();
+    const map &here = get_map();
+    if( !here.inbounds( origin ) ) {
+        return nullptr;
+    }
+    return g->get_creature_if( [&]( const Creature &critter ) {
+        if( &critter == &viewer || critter.is_dead_state() ||
+            square_dist( origin, critter.pos_abs() ) > distance + 1 || !here.inbounds( critter.pos_abs() ) ) {
+            return false;
+        }
+        const auto delta = critter.pos_abs() - origin;
+        const auto &to = critter.realtime_tile_position();
+        return std::hypot( delta.x() + to[0] - from[0], delta.y() + to[1] - from[1],
+                           static_cast<double>( delta.z() ) ) <= distance &&
+               viewer.attitude_to( critter ) == Creature::Attitude::HOSTILE && viewer.sees( here, critter );
+    } );
 }
 
 Creature *game::is_hostile_within( int distance, bool dangerous )
 {
     if( critter_tracker->continuous_projection() && !dangerous ) {
-        const tripoint_abs_ms origin = u.pos_abs();
-        const auto &from = u.realtime_tile_position();
-        const map &here = get_map();
-        return get_creature_if( [&]( const Creature & critter ) {
-            if( &critter == &u || critter.is_dead_state() ||
-                square_dist( origin, critter.pos_abs() ) > distance + 1 ) {
-                return false;
-            }
-            const auto delta = critter.pos_abs() - origin;
-            const auto &to = critter.realtime_tile_position();
-            return std::hypot( delta.x() + to[0] - from[0], delta.y() + to[1] - from[1],
-                               static_cast<double>( delta.z() ) ) <= distance &&
-                   u.attitude_to( critter ) == Creature::Attitude::HOSTILE && u.sees( here, critter );
-        } );
+        return realtime::nearby_hostile( u, distance );
     }
     for( Creature *&critter : u.get_visible_creatures( distance ) ) {
         if( u.attitude_to( *critter ) == Creature::Attitude::HOSTILE ) {
@@ -5361,10 +5407,18 @@ Creature *game::is_hostile_within( int distance, bool dangerous )
 
 field_entry *game::is_in_dangerous_field()
 {
+    return realtime::dangerous_field( u );
+}
+
+field_entry *realtime::dangerous_field( avatar &viewer )
+{
     map &here = get_map();
-    for( std::pair<const field_type_id, field_entry> &field : here.field_at( u.pos_bub() ) ) {
-        if( u.is_dangerous_field( field.second ) ) {
-            if( u.in_vehicle ) {
+    if( !here.inbounds( viewer.pos_abs() ) ) {
+        return nullptr;
+    }
+    for( auto &field : here.field_at( viewer.pos_bub( here ) ) ) {
+        if( field.second.is_field_alive() && viewer.is_dangerous_field( field.second ) ) {
+            if( viewer.in_vehicle ) {
                 bool not_safe = false;
                 for( const field_effect &fe : field.second.field_effects() ) {
                     not_safe |= !fe.immune_inside_vehicle;
@@ -9073,6 +9127,13 @@ look_around_result game::look_around(
 
             int first_line = 1;
             const int last_line = getmaxy( w_info ) - 4;
+#if defined(ENABLE_FP3D)
+            if( !peeking && !select_zone && !get_creature_tracker().continuous_projection() &&
+                fp3d_compositor::controls() != fp3d_input::mode::original_2d && first_line < last_line ) {
+                trim_and_print( w_info, point( 1, first_line++ ), getmaxx( w_info ) - 2, c_light_green,
+                                "%s", fp3d_ui::text( "Time  ", "时间  " ) + display::time_string( u ) );
+            }
+#endif
             pre_print_all_tile_info( lp, w_info, first_line, last_line, cache );
 
             wnoutrefresh( w_info );
@@ -12899,7 +12960,8 @@ bool game::grabbed_furn_move( const tripoint_rel_ms &dp, bool already_pulled )
     return realtime::move_furniture( u, dp, already_pulled );
 }
 
-bool realtime::move_furniture( avatar &u, const tripoint_rel_ms &dp, bool already_pulled )
+bool realtime::move_furniture( avatar &u, const tripoint_rel_ms &dp, bool already_pulled,
+                               bool follow )
 {
     map &here = get_map();
     // Furniture: pull, push, or standing still and nudging object around.
@@ -12926,7 +12988,9 @@ bool realtime::move_furniture( avatar &u, const tripoint_rel_ms &dp, bool alread
 
     const bool pushing_furniture = dp.xy() ==  u.grab_point.xy();
     const bool pulling_furniture = dp.xy() == -u.grab_point.xy();
-    const bool shifting_furniture = !pushing_furniture && !pulling_furniture;
+    // In continuous motion the walker follows sideways too. Only a
+    // stationary nudge in turn-based movement changes the grip direction.
+    const bool shifting_furniture = !follow && !pushing_furniture && !pulling_furniture;
 
     // Intended destination of furniture.
     const tripoint_bub_ms fdest = fpos + tripoint_rel_ms( dp.xy(), ramp_z_offset );
@@ -13042,8 +13106,12 @@ bool realtime::move_furniture( avatar &u, const tripoint_rel_ms &dp, bool alread
         }
         return shifting_furniture;
     } else {
-        // Actually move the furniture.
+        // The manual facing lives on the submap, separately from the furniture id.
+        const unsigned turns = here.furniture_turns( fpos );
         here.furn_set( fdest, here.furn( fpos ), false, false, true );
+        if( turns ) {
+            here.set_furniture_turns( fdest, turns );
+        }
         here.furn_set( fpos, furn_str_id::NULL_ID(), true );
     }
 

@@ -22,6 +22,7 @@
 #include "fp3d_placement.h"
 #include "fp3d_reload_wheel.h"
 #include "realtime_item_work.h"
+#include "realtime_reading.h"
 #include "realtime_gunmod.h"
 #include "fp3d_gun_stats.h"
 #include "realtime_craft_output.h"
@@ -244,11 +245,11 @@ struct inventory_session {
         std::optional<recipe_id> recipe{};
         std::map<itype_id, int> writing{};
         std::vector<item_location> batch{};
-        bool until_level = false;
+        realtime::reading_goal goal = realtime::reading_goal::once;
         bool operator==( const document_offer &rhs ) const {
             return action == rhs.action && other == rhs.other && file == rhs.file &&
                    recipe == rhs.recipe && writing == rhs.writing && batch == rhs.batch &&
-                   until_level == rhs.until_level;
+                   goal == rhs.goal;
         }
     };
     using document_offers = std::map<int, std::vector<document_offer>>;
@@ -400,6 +401,8 @@ struct inventory_snapshot {
     std::optional<panel_action> activity_choice;
     std::string activity_error;
     std::vector<fp3d_inventory::placement_tile> placements;
+    std::optional<tripoint_abs_ms> feet;
+    std::string ground_sprite;
     // The guest map has its own interpolated viewport.
     float map_tile_size = 0;
     double map_eye_x = 0;

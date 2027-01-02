@@ -1,6 +1,7 @@
 #pragma once
 #include "realtime_monster_life.h"
 #include "realtime_evolution.h"
+#include "realtime_furniture.h"
 #ifndef CATA_SRC_FP3D_SNAPSHOT_H
 #define CATA_SRC_FP3D_SNAPSHOT_H
 
@@ -355,6 +356,7 @@ struct scene_snapshot {
     scene_biome biome;
     fp3d_hud::data hud;
     std::vector<cell> cells;
+    std::vector<realtime::furniture_offset> dragged_furniture;
     // Knowledge gaps only, with no live terrain identity or contents. Used
     // solely to mask sky pixels; never floors, shadow casters or pick targets.
     std::vector<unknown_span> unknown;

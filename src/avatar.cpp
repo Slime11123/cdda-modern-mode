@@ -31,6 +31,8 @@
 #include "creature.h"
 #include "creature_tracker.h"
 #include "realtime_spell_study.h"
+#include "realtime_reading.h"
+#include "fp3d_ui_language.h"
 #include "cursesdef.h"
 #include "debug.h"
 #include "diary.h"
@@ -424,10 +426,32 @@ diary *avatar::get_avatar_diary()
     return a_diary.get();
 }
 
+const char *realtime::study_label( reading_goal goal )
+{
+    if( goal == reading_goal::book_limit ) {
+        return fp3d_ui::text( "Keep reading to the book's skill limit", "连续阅读至本书技能上限" );
+    }
+    return goal == reading_goal::next_level ?
+           fp3d_ui::text( "Keep reading until skill level up", "连续阅读至技能升级" ) :
+           fp3d_ui::text( "Read once", "阅读一次" );
+}
+
+bool realtime::start_reading( avatar &who, item_location book, item_location device, reading_goal goal )
+{
+    if( !who.read( book, device, goal != reading_goal::once ) ) {
+        return false;
+    }
+    if( read_activity_actor::is_realtime( who.activity ) ) {
+        // assign_activity can resume the same unfinished chapter from the backlog.
+        // Honour the newly selected goal without restarting it or charging the reader again.
+        who.activity.name = goal == reading_goal::book_limit ? study_to_limit : "";
+    }
+    return true;
+}
+
 bool avatar::can_study_until_level( const item &book ) const
 {
-    if( !book.is_book() || !has_identified( book.typeId() ) ||
-        book.get_use( "learn_spell" ) || book.type->can_use( "MA_MANUAL" ) ) {
+    if( !book.is_book() || book.get_use( "learn_spell" ) || book.type->can_use( "MA_MANUAL" ) ) {
         return false;
     }
     const auto &data = book.type->book;
@@ -490,7 +514,9 @@ bool avatar::read( item_location &book, item_location ereader, bool until_level 
             add_msg( m_info, _( "%s reads aloud…" ), reader->disp_name() );
         }
 
-        start_reading( false, -1 );
+        // An explicit realtime study request includes the skim, without granting
+        // identification until the first segment actually completes.
+        start_reading( until_level, until_level ? getID().get_value() : -1 );
         return true;
     }
 

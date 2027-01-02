@@ -134,6 +134,7 @@ void leave() {}
 // Only compile this implementation against Epic's official SDK headers.
 #if defined(FP3D_EOS_SDK)
 #include "fp3d_eos_windows.h"
+#include "fp3d_eos_roster.h"
 #include "fp3d_eos_password.h"
 #include <SDL3/SDL.h>
 #include "fp3d_identity.h"
@@ -251,11 +252,19 @@ struct environment {
         std::string id;
         std::string sending;
         std::string sent;
+        directory_pages::cache pages;
+        directory_pages::snapshot sending_page;
+        directory_pages::snapshot sent_page;
+        bool owner = false;
+        clock_type::time_point publish_after{};
+        clock_type::time_point scan_after{};
         int page = 1;
         bool busy = false;
         int misses = 0;
         clock_type::time_point next{};
     } hall;
+    EOS_HLobbySearch directory_scan = nullptr;
+    std::string scanning_from;
     sdk_api api;
     SDL_SharedObject *module = nullptr;
     bool initialized = false;
@@ -362,6 +371,10 @@ struct environment {
         if( scan ) {
             api.EOS_LobbySearch_Release( std::exchange( scan, nullptr ) );
         }
+        if( directory_scan ) {
+            api.EOS_LobbySearch_Release( std::exchange( directory_scan, nullptr ) );
+        }
+        scanning_from.clear();
         list = {};
         if( platform ) {
             api.EOS_Platform_Release( std::exchange( platform, nullptr ) );
@@ -629,8 +642,8 @@ std::string attribute( EOS_HLobbyDetails details, const char *key, EOS_ProductUs
     return text;
 }
 
-#include "fp3d_eos_directory.inc"
 #include "fp3d_eos_rooms.inc"
+#include "fp3d_eos_directory.inc"
 
 member read_member( EOS_HLobbyDetails details, EOS_ProductUserId user )
 {
@@ -1543,9 +1556,10 @@ void close_directory()
 
 const room_browser &browse_rooms( bool refresh )
 {
+    const auto now = clock_type::now();
     if( !state.scan && state.platform && !current.pending && state.local &&
         ( current.status == connection::authenticated || current.status == connection::connected ) &&
-        ( refresh || clock_type::now() >= state.next_scan ) ) {
+        ( refresh ? state.list.request_refresh( now ) : now >= state.next_scan ) ) {
         scan_rooms();
     }
     return state.list;

@@ -2979,6 +2979,14 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const float value = missing ? tint * .57f : tint;
         return { value, value, value, 1.f };
     };
+    const auto moving_fixture = [&]( const tripoint_abs_ms &pos ) -> const realtime::furniture_offset * {
+        for( const auto &drag : scene.dragged_furniture ) {
+            if( drag.tile == pos ) {
+                return &drag;
+            }
+        }
+        return nullptr;
+    };
     const auto gather_tile = [&]( const fp3d_snapshot::cell &tile, bool preview,
                                   const terrain_index::chunk *chunk, bool plain_terrain,
                                   bool fully_in_view ) {
@@ -3066,6 +3074,13 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             instance.offset = { static_cast<float>( rel.x() ), height,
                                 static_cast<float>( rel.y() ), unlit ? ( uv ? -2.f : 2.f ) :
                                 ( uv ? -cutout : 1.f ) };
+            if( !preview && model.type == shape::furniture &&
+                tile.known == fp3d_snapshot::knowledge::visible ) {
+                if( const auto *drag = moving_fixture( tile.position ) ) {
+                    instance.offset[0] += drag->shift[0];
+                    instance.offset[2] += drag->shift[1];
+                }
+            }
             if( uv ) {
                 instance.uv_rect = { uv->left, uv->top, uv->right, uv->bottom };
             } else if( model.iris_glass_material ) {
@@ -4341,6 +4356,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
               ( scene.pointer_room || input.touches_cut || input.furniture ) &&
               ( rel.z() > 0 || ( rel.z() == 0 && terrain.cells.get( input.position + tripoint_rel_ms::above ) ) ) ) ||
             ( input.wall && live_wall_seam( input.position ) ) ||
+            ( input.furniture && moving_fixture( input.position ) ) ||
             ( pickup && pickup->type == pickup_kind::furniture && pickup->tile == input.position ) ||
             ( !vehicle_roofs.floors.empty() &&
               ( vehicle_roofs.floors.count( input.position ) ||
@@ -5485,7 +5501,12 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const auto walk = sprite_walk && image.kind == sprite_kind::character && !vrm_avatar ?
                           sprite_walk->update( image.walk_actor, image.position, walk_time, image.walk_eligible ) :
                           fp3d_sprite_walk::pose{};
-        const auto motion = image.realtime_offset.value_or( std::array<float, 2>{ walk.x, walk.y } );
+        auto motion = image.realtime_offset.value_or( std::array<float, 2>{ walk.x, walk.y } );
+        if( image.kind == fp3d_snapshot::sprite_kind::item ) {
+            if( const auto *drag = moving_fixture( image.position ) ) {
+                motion = drag->shift;
+            }
+        }
         const float visual_x = rel.x() + ( image.is_avatar ? avatar_offset.x : motion[0] ) + wave.x;
         const float visual_y = rel.y() + ( image.is_avatar ? avatar_offset.y : motion[1] ) + wave.y;
         // The VRM renderer adds its placement offset separately; keep its base native.

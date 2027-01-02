@@ -57,6 +57,7 @@
 #include "fp3d_journal.h"
 #include "fp3d_modern_ui.h"
 #include "fp3d_spell_mode.h"
+#include "fp3d_abilities.h"
 #include "fp3d_spell_preview.h"
 #include "fp3d_spell_fx.h"
 #include "magic_spell_effect_helpers.h"
@@ -529,10 +530,10 @@ std::string execute_panel_operation( const fp3d_modern_ui::realtime_operation &o
     if( const auto *study = std::get_if<fp3d_modern_ui::study_book>( &operation ) ) {
         item_location book = study->book;
         if( !read_activity_actor::valid_realtime_source( actor, book, study->device ) ||
-            ( study->until_level && !actor.can_study_until_level( *book ) ) ) {
+            ( study->goal != realtime::reading_goal::once && !actor.can_study_until_level( *book ) ) ) {
             return fp3d_ui::text( "You can no longer study this book.", "当前无法继续研读这本书。" );
         }
-        actor.read( book, study->device, study->until_level );
+        realtime::start_reading( actor, book, study->device, study->goal );
         return std::string();
     }
     const auto &items = std::get<fp3d_inventory::operation>( operation );
@@ -988,6 +989,8 @@ bool game::run_realtime_world( int day_minutes )
     using wall_clock = std::chrono::steady_clock;
     fp3d_realtime_sct::clock combat_text_clock;
     SCT.vSCT.clear();
+    auto &mutation = fp3d_abilities::aimed_mutation;
+    mutation.reset();
     fp3d_spell_mode::selected.reset();
     fp3d_spell_mode::load_shortcuts( world_generator->active_world ?
                                     "local/" + world_generator->active_world->world_name + "/" + u.get_save_id() :
@@ -996,6 +999,7 @@ bool game::run_realtime_world( int day_minutes )
     std::string held_spell;
     wall_clock::time_point next_spell_stats{};
     on_out_of_scope clear_presentation( [] {
+        fp3d_abilities::aimed_mutation.reset();
         fp3d_spell_mode::selected.reset();
         fp3d_spell_mode::buttons = {};
         fp3d_spell_mode::overlay.reset();
@@ -1055,7 +1059,7 @@ bool game::run_realtime_world( int day_minutes )
                 modern_reach::play_thrust();
             }
         }
-        const auto steadiness = spell_aim || modern_reach::active() ? std::optional<float>( 1.f ) :
+        const auto steadiness = ( weapon_raised && mutation ) || spell_aim || modern_reach::active() ? std::optional<float>( 1.f ) :
                                 weapon_raised ? authority.aim_steadiness() : std::nullopt;
         fp3d_hud::set_realtime_activity_time( authority.estimated_activity_time(), authority.sleep_rate() );
         fp3d_attack_bar::progress = authority.local_attack_progress();
@@ -1111,14 +1115,14 @@ bool game::run_realtime_world( int day_minutes )
         } else {
             overlay.reset();
         }
-        const int radius = spell_aim ? ( selected->automatic && !realtime::script_aim( selected->id ) ?
+        const int radius = mutation ? mutation->range : spell_aim ? ( selected->automatic && !realtime::script_aim( selected->id ) ?
                                                0 : selected->range ) :
                            modern_reach::active() ? modern_reach::range( u, u.get_wielded_item() ) :
                            mode ? mode->gun_range( &u ) : modern_throw::preview_range;
-        fp3d_realtime_range::square_spell = spell_aim &&
-                                           ( !trigdist || realtime::adjacent_script_aim( selected->id ) );
+        fp3d_realtime_range::square_spell = ( ( mutation || spell_aim ) && !trigdist ) ||
+                                           ( spell_aim && realtime::adjacent_script_aim( selected->id ) );
         fp3d_realtime_range::radius = fp3d_realtime_range::visible_radius(
-                                         weapon_raised, overhead || spell_aim, radius > 0, radius );
+                                         weapon_raised, overhead || spell_aim || mutation, radius > 0, radius );
     };
     fp3d_compositor::set_input_context( "DEFAULTMODE" );
     fp3d_compositor::set_realtime_scene_time( authority.time().tick.value, 1.0, true );
@@ -1640,7 +1644,7 @@ bool game::run_realtime_world( int day_minutes )
         const bool previously_focused = input.focused;
         const bool was_holding_interact = input.interact_gesture.holding();
         poll_realtime_frame_input( input, panel || tile_menu || respawn.panel,
-                                   fp3d_spell_mode::selected || ranged_mode( u ) || modern_throw::ready( u.get_wielded_item() ) ||
+                                   mutation || fp3d_spell_mode::selected || ranged_mode( u ) || modern_throw::ready( u.get_wielded_item() ) ||
                                    modern_reach::range( u, u.get_wielded_item() ) );
         const auto throwable = u.get_wielded_item();
         const bool can_throw = modern_reach::throw_on_aim( u, throwable );
@@ -1650,6 +1654,15 @@ bool game::run_realtime_world( int day_minutes )
             next_spell_stats = {};
         }
         auto &chosen_spell = fp3d_spell_mode::selected;
+        if( mutation && ( u.is_dead_state() || u.activity || chosen_spell || !u.has_trait( mutation->id ) ) ) {
+            mutation.reset();
+        }
+        if( mutation && !panel && !tile_menu && !input.window_close &&
+            ( input.cancel_pressed || input.system_menu_pressed ) ) {
+            mutation.reset();
+            input.system_menu_pressed = false;
+            input.primary_held = input.primary_pressed = false;
+        }
         if( chosen_spell && !chosen_spell->wand.empty() ) {
             const auto source = realtime::equipped_cast_source( u, chosen_spell->wand );
             if( u.is_dead_state() || !source || source->typeId().str() != chosen_spell->wand ) {
@@ -1678,7 +1691,7 @@ bool game::run_realtime_world( int day_minutes )
                                       !fp3d_multiplayer::chat::typing(), u.posz() );
         auto &spell_buttons = fp3d_spell_mode::buttons;
         spell_buttons.sample( input.primary_pressed, input.primary_held, chosen_spell && input.primary_with_aim );
-        modern_throw::preview_range = !chosen_spell && can_throw && input.aim_held ? u.throw_range( *throwable ) : 0;
+        modern_throw::preview_range = !mutation && !chosen_spell && can_throw && input.aim_held ? u.throw_range( *throwable ) : 0;
         if( uquit == QUIT_WATCH && !input.window_close ) {
             close_panel();
             close_tile_menu();
@@ -2274,7 +2287,7 @@ bool game::run_realtime_world( int day_minutes )
                         return;
                     }
                     if( const auto *study = std::get_if<fp3d_modern_ui::study_book>( &operation );
-                        study && !study->until_level && study->book && study->book->type->can_use( "learn_spell" ) ) {
+                        study && study->goal == realtime::reading_goal::once && study->book && study->book->type->can_use( "learn_spell" ) ) {
                         pending_spell = *study;
                         return;
                     }
@@ -2310,7 +2323,27 @@ bool game::run_realtime_world( int day_minutes )
             } else if( movement.stance != stance::crouch ) {
                 command.movement.stance = running ? stance::run : stance::walk;
             }
-            if( spell_buttons.casting || ( chosen_spell && !spell_buttons.weapon && input.aim_held ) ||
+            if( mutation ) {
+                // This one-shot selection owns the click even if the wielded item is a gun.
+                if( input.primary_pressed && !fp3d_multiplayer::chat::typing() ) {
+                    input.primary_held = false;
+                    const auto tile = spell_pointer_base( m, mutation->range );
+                    if( tile && tile->z() == u.posz() && *tile != u.pos_bub( m ) &&
+                        rl_dist( *tile, u.pos_bub( m ) ) <= mutation->range ) {
+                        const auto target = m.get_abs( *tile );
+                        auto &shot = command.combat;
+                        shot.ranged_mutation = mutation->id.str();
+                        shot.aim_held = shot.primary_pressed = true;
+                        shot.aim_point = realtime::world_position{ target.x() + .5, target.y() + .5, target.z() };
+                        const auto origin = authority.player_position();
+                        shot.heading_degrees = std::atan2( shot.aim_point->x - origin.x,
+                                                          origin.y - shot.aim_point->y ) * 57.295779513;
+                        mutation.reset();
+                    } else {
+                        add_msg( m_info, fp3d_ui::text( "Choose a target within range.", "请选择射程内的目标。" ) );
+                    }
+                }
+            } else if( spell_buttons.casting || ( chosen_spell && !spell_buttons.weapon && input.aim_held ) ||
                 ( chosen_spell && input.cancel_pressed ) ) {
                 if( input.cancel_pressed && !u.activity ) {
                     chosen_spell.reset();
@@ -2642,7 +2675,8 @@ bool game::run_realtime_world( int day_minutes )
                 close_panel();
                 break;
             }
-            publish_presentation( spell_aim || command.combat.aim_held, true );
+            publish_presentation( spell_aim || command.combat.aim_held ||
+                                  ( mutation && input.focused && !panel && !tile_menu ), true );
             const bool idle = fp3d_compositor::view_3d() && !pending_action && !interrupted_this_frame &&
                               !panel && !tile_menu && !u.activity && !u.in_vehicle &&
                               !authority.local_travel_active() && !authority.has_dynamic_actors();

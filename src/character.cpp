@@ -3623,7 +3623,6 @@ std::vector<std::pair<std::string, std::string>> Character::get_overlay_ids() co
     std::multimap<int, std::pair<std::string, std::string>> mutation_sorting;
     int order;
     std::string overlay_id;
-    std::string variant;
     // first get effects
     if( show_creature_overlay_icons ) {
         for( const auto &eff_pr : *effects ) {
@@ -3637,11 +3636,9 @@ std::vector<std::pair<std::string, std::string>> Character::get_overlay_ids() co
             continue;
         }
         overlay_id = ( mut.second.powered ? "active_" : "" ) + mut.first.str();
-        if( mut.second.variant != nullptr ) {
-            variant = mut.second.variant->id;
-        }
         order = get_overlay_order_of_mutation( overlay_id );
-        mutation_sorting.emplace( order, std::pair<std::string, std::string> { overlay_id, variant } );
+        mutation_sorting.emplace( order, std::make_pair( overlay_id,
+                                  mut.second.variant ? mut.second.variant->id : "" ) );
     }
 
     // then get bionics
@@ -11881,6 +11878,9 @@ bool realtime::sees_tile( const Character &viewer, const map &area, const tripoi
     }
     if( tile == from ) {
         return true;
+    }
+    if( const avatar *eye = viewer.as_avatar(); eye && eye->outside_realtime_view( area.get_abs( tile ) ) ) {
+        return false;
     }
     const int range = std::max( 1, viewer.sight_range( area.ambient_light_at( tile ) ) );
     const auto eye = from != viewer.pos_bub( area ) || realtime::aircraft_sight::at( area, from ) ?

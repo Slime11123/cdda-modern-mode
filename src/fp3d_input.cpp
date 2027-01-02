@@ -28,6 +28,7 @@
 #include "worldfactory.h"
 #include "fp3d_hud.h"
 #include "fp3d_hud_layout.h"
+#include "fp3d_hud_transparency.h"
 #include "fp3d_iris_pack.h"
 #include "fp3d_menu_demo.h"
 #include "fp3d_performance.h"
@@ -407,6 +408,18 @@ mode next_mode( mode controls )
     return mode::original_2d;
 }
 
+static void register_turn_inspection( input_context &profile )
+{
+    // Register last so existing custom movement and menu bindings keep priority.
+    // Real-time X cancels work/travel. Guests use the host-authorized live list.
+    if( fp3d_multiplayer::peer_view::presented || ( g && get_creature_tracker().continuous_projection() ) ) {
+        return;
+    }
+    profile.register_action( "look", to_translation( fp3d_ui::text( "Look around / check time", "观察周围 / 查看时间" ) ) );
+    profile.register_action( "listitems", to_translation( fp3d_ui::text( "Nearby items and creatures", "附近物品与生物" ) ) );
+    profile.register_action( "insert", to_translation( fp3d_ui::text( "Insert item", "放入物品" ) ) );
+}
+
 input_context modern_2d_context()
 {
     input_context result( "MODERN_2D", keyboard_mode::keycode );
@@ -428,6 +441,7 @@ input_context modern_2d_context()
     result.register_action( "FP3D_HIGHLIGHT", to_translation( fp3d_ui::text( "Hold to Highlight Nearby Targets", "按住高亮附近目标" ) ) );
     result.register_action( "FP3D_PANEL", to_translation( fp3d_ui::text( "Modern 2D: Survival Menu", "2D现代 综合生存面板" ) ) );
     result.register_action( "FP3D_ACTIONS", to_translation( fp3d_ui::text( "Modern 2D: Quick Actions", "2D现代 快捷行动菜单" ) ) );
+    register_turn_inspection( result );
     return result;
 }
 
@@ -464,6 +478,7 @@ input_context context()
     }
     result.register_action( "FP3D_SLOT_NEXT", to_translation( fp3d_ui::text( "3D: Next Hotbar Slot", "3D 下一个快捷栏" ) ) );
     result.register_action( "FP3D_SLOT_PREV", to_translation( fp3d_ui::text( "3D: Previous Hotbar Slot", "3D 上一个快捷栏" ) ) );
+    register_turn_inspection( result );
     return result;
 }
 
@@ -638,7 +653,8 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
     }
     if( controls == mode::modern_2d ) {
         const auto command = modern_2d_context().input_to_action( event );
-        if( command == "FP3D_PANEL" || command == "FP3D_ACTIONS" ) {
+        if( command == "look" || command == "listitems" || command == "insert" ||
+            command == "FP3D_PANEL" || command == "FP3D_ACTIONS" ) {
             return command;
         }
         if( command == "MODERN_2D_ZOOM_IN" ) {
@@ -715,7 +731,8 @@ std::string resolve( mode controls, const input_event &event, float yaw, bool dr
                 return action_ident( entry.second );
             }
         }
-        if( command == "FP3D_PANEL" || command == "FP3D_MAP" || command == "FP3D_ACTIONS" ||
+        if( command == "look" || command == "listitems" || command == "insert" ||
+            command == "FP3D_PANEL" || command == "FP3D_MAP" || command == "FP3D_ACTIONS" ||
             command.compare( 0, 10, "FP3D_SLOT_" ) == 0 ) {
             return command;
         }
@@ -2095,15 +2112,22 @@ class mode_settings : public cataimgui::window
             if( ImGui::Button( fp3d_ui::text( "Edit UI Positions", "编辑 UI 位置" ), ImVec2( -1, 0 ) ) ) {
                 hud_layout_draft = fp3d_hud_layout::saved();
             }
-            using namespace fp3d_survival_transparency;
-            int transparency = get_option<int>( option );
+            const auto transparency_slider = [this]( const char *id, const char *key, int low, int high ) {
+                int value = get_option<int>( key );
+                ImGui::SetNextItemWidth( -1 );
+                if( ImGui::SliderInt( id, &value, low, high, "%d%%",
+                                      ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp ) ) {
+                    get_options().get_option( key ).setValue( std::to_string( value ) );
+                    slider_save_pending = true;
+                }
+            };
+            ImGui::TextUnformatted( fp3d_ui::text( "HUD Transparency", "HUD 透明度" ) );
+            transparency_slider( "##hud_transparency", fp3d_hud_transparency::option,
+                                 fp3d_hud_transparency::minimum, fp3d_hud_transparency::maximum );
+            ImGui::TextWrapped( "%s", fp3d_ui::text( "Adjust the backgrounds of the status, log, hotbar and other HUD panels. 0% is opaque. Defaults to 20% and saves automatically.", "调整状态栏、日志、快捷栏等 HUD 面板的背景。0% 为不透明，默认 20%，松开后自动保存。" ) );
             ImGui::TextUnformatted( fp3d_ui::text( "Survival Menu Background Transparency", "生存菜单背景透明度" ) );
-            ImGui::SetNextItemWidth( -1 );
-            if( ImGui::SliderInt( "##survival_menu_transparency", &transparency, minimum, maximum,
-                                  "%d%%", ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp ) ) {
-                get_options().get_option( option ).setValue( std::to_string( transparency ) );
-                slider_save_pending = true;
-            }
+            transparency_slider( "##survival_menu_transparency", fp3d_survival_transparency::option,
+                                 fp3d_survival_transparency::minimum, fp3d_survival_transparency::maximum );
             ImGui::TextWrapped( "%s", fp3d_ui::text( "Tab Survival Menu and Quick Pickup share this setting. 0% is opaque. Changes save automatically.", "Tab 生存菜单和简易拾取共用此设置。0% 为不透明，拖动后自动保存。" ) );
             if( draw_option_checkbox( fp3d_ui::text( "Expand containers by default when picking up items", "拾取时默认展开容器" ),
                                       fp3d_pickup_preferences::option ) ) {

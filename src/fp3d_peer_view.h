@@ -3,6 +3,7 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include "realtime_furniture.h"
 #include "fp3d_fast.h"
 #include "fp3d_input.h"
 #include "realtime_monster_life.h"
@@ -143,11 +144,17 @@ struct peer_tile {
     void capture_fields( const field &effects );
     // Host only. A distant item is visible, but grants no pickup token.
     safe_reference<class item> visible_top = {};
+    // Visual identity of the visible top item, independent of the pickup token.
+    std::string item_variant = {};
+    enum class part_state : int { normal, open, broken };
+    part_state vehicle_state = part_state::normal;
+    std::string visible_item_variant() const;
     class item *capture_items( map_stack &stack );
     bool shows_corpse() const;
     bool is_atm() const;
     bool operator==( const peer_tile &other ) const {
         return first == other.first && second == other.second && item == other.item &&
+               item_variant == other.item_variant && vehicle_state == other.vehicle_state &&
                token == other.token && door == other.door && vehicle == other.vehicle &&
                sprite_vehicle == other.sprite_vehicle && inspection_text == other.inspection_text &&
                writing == other.writing && stair_directions == other.stair_directions &&
@@ -271,15 +278,21 @@ struct peer_map {
 bool guest_sees( const avatar &viewer, const avatar &other );
 bool guest_sees_tile( const avatar &viewer, const tripoint_abs_ms &position );
 
+void apply_item_variant_option( const std::string &id, std::string &variant );
+
 // Logical layers, before the local tileset resolves variants and looks_like.
 struct player_outfit {
+    static constexpr size_t layer_limit = 64;
     std::string base;
     bool male = false;
     std::vector<std::pair<std::string, std::string>> overlays;
+    // Only outwardly visible player effects. NPCs have their own effects list.
+    std::vector<std::string> badges;
     static player_outfit capture( const Character &who );
     void write_changes( JsonOut &out, const player_outfit *previous ) const;
     bool operator==( const player_outfit &other ) const {
-        return base == other.base && male == other.male && overlays == other.overlays;
+        return base == other.base && male == other.male && overlays == other.overlays &&
+               badges == other.badges;
     }
 };
 
@@ -308,6 +321,7 @@ struct peer_pose {
     std::uint64_t cabin_tick = 0;
     std::optional<std::array<double, 2>> cabin_offset = {};
     std::optional<float> attack_progress = {};
+    std::optional<realtime::furniture_drag> drag = {};
     static int posture( const Character &who, const map &area );
 };
 
@@ -331,6 +345,7 @@ struct creature_pose : peer_pose {
     int health = 0;
     int max_health = 0;
     int speed = 0;
+    int size_override = 0; // A visible monster's current size when changed by effects.
     std::optional<float> action_progress;
     bool melee_windup = false;
     int fall_frame = -1;
@@ -430,6 +445,10 @@ std::string browse_request( const tripoint_abs_ms &tile );
 struct inventory_snapshot;
 enum class panel_action;
 struct peer_talk_ui;
+// Optional field on the reliable input stream. The default preserves the
+// unrestricted view of clients without a directional sight preference.
+enum class peer_sight : int { all, planar, overhead, camera };
+
 struct peer_view {
     std::optional<peer_environment> environment;
     std::shared_ptr<inventory_snapshot> inventory;
@@ -499,6 +518,8 @@ struct peer_view {
     std::vector<remote_bar> remote_bars;
     void add_hit( std::uint64_t entity, int damage, int hp, int maximum );
     fp3d_hud::data hud;
+    // The visible sprite can differ from the logical item used by controls.
+    std::string held_sprite;
     std::vector<weapon_mode::option> weapon_choices;
     struct tile_inspection {
         tripoint_abs_ms position;
@@ -571,6 +592,7 @@ struct peer_view {
     bool primary_capture = false;
     struct pointer_action {
         double bearing = 0;
+        std::string ranged_mutation;
         std::uint64_t melee_target = 0;
         bool thrust = false;
         std::optional<tripoint_abs_ms> aim;
@@ -752,6 +774,7 @@ struct peer_view {
     std::uint64_t input_ack = 0;
     std::chrono::steady_clock::time_point last_input_sent{};
     std::optional<fp3d_net::held_motion> last_held;
+    peer_sight sent_sight = peer_sight::all;
     bool sent_primary = false;
     bool sent_targeting = false;
     bool input_changed( const fp3d_net::held_motion &held, bool primary, bool targeting ) const;

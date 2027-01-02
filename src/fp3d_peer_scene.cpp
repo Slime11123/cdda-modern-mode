@@ -19,6 +19,10 @@
 #include "fp3d_peer_view.h"
 #include "fp3d_pit.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_sprite_geometry.h"
+#include "fp3d_evolution.h"
+#include "fp3d_zombie_speed.h"
+#include "veh_type.h"
 #include "mapdata.h"
 #include "options.h"
 #include "tile_variation.h"
@@ -66,6 +70,64 @@ void place_actor( sprite &image, const peer_pose &pose )
     };
 }
 
+// A cached scene may receive a new pose or lose an effect between terrain snapshots.
+bool update_actor_pose( sprite &image, const peer_pose &pose,
+                        const std::vector<std::string> *actor_effects = nullptr )
+{
+    const auto *effects = actor_effects ? actor_effects : pose.outfit ? &pose.outfit->badges : nullptr;
+    const bool character = image.kind == sprite_kind::character;
+    bool changed = false;
+    if( character ) {
+        const bool walking = !( pose.flags & ( fp3d_fling::mask | peer_pose::passenger | peer_pose::driving |
+                                              peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
+                                              peer_pose::prone ) );
+        const float height = player_sprite_height( pose.flags );
+        changed = image.height != height || image.walk_eligible != walking;
+        image.height = height;
+        image.walk_eligible = walking;
+    }
+    bool bleeding = false;
+    size_t count = 0;
+    const auto add = [&]( const std::string &id ) {
+        if( count == image.status_icons.size() ) {
+            image.status_icons.push_back( id );
+            changed = true;
+        } else if( image.status_icons[count] != id ) {
+            image.status_icons[count] = id;
+            changed = true;
+        }
+        ++count;
+    };
+    if( effects && !effects->empty() ) {
+        const auto active = [&]( const std::string &id ) {
+            return std::find( effects->begin(), effects->end(), id ) != effects->end();
+        };
+        bleeding = active( "bleed" );
+        for( const auto &id : fp3d_creature_icons::priority ) {
+            if( active( id ) ) {
+                add( "overlay_effect_" + id );
+            }
+        }
+        for( const auto &id : *effects ) {
+            if( !fp3d_creature_icons::known( id ) ) {
+                add( "overlay_effect_" + id );
+            }
+        }
+    }
+    const int stance = character ? pose.flags : 0;
+    if( stance & peer_pose::prone ) {
+        add( "overlay_prone" );
+    } else if( stance & peer_pose::crouching ) {
+        add( "overlay_crouch" );
+    } else if( stance & peer_pose::running ) {
+        add( "overlay_run" );
+    }
+    changed |= image.bleeding != bleeding || image.status_icons.size() != count;
+    image.bleeding = bleeding;
+    image.status_icons.resize( count );
+    return changed;
+}
+
 void surface_effect( scene_snapshot &scene, cell &tile, const std::string &id, int intensity )
 {
     const field_type_str_id type( id );
@@ -90,8 +152,23 @@ void surface_effect( scene_snapshot &scene, cell &tile, const std::string &id, i
 }
 } // namespace
 
+bool draw_creature_in_view( const peer_view &view, const creature_pose &actor, const peer_pose *eye )
+{
+    if( view.creature_sprite_visible( actor ) ) {
+        return true;
+    }
+    if( !eye && !view.players.empty() ) {
+        eye = &view.players.front();
+    }
+    // A rider can cross several cells between reliable terrain updates. Only a
+    // newer, server-authorized sample on this floor can supersede the old mask.
+    return eye && ( eye->flags & ( peer_pose::passenger | peer_pose::driving ) ) &&
+           eye->z == view.terrain.z && actor.z == view.terrain.z && view.terrain.vehicle_tick &&
+           std::max( view.creature_tick, actor.motion_tick ) > view.terrain.vehicle_tick;
+}
+
 bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view &view,
-                          const std::vector<peer_pose> &display )
+                          const std::vector<peer_pose> &display, bool *appearance_changed )
 {
     // Keep geometry and occlusion fixed between authoritative samples.
     bool changed = false;
@@ -99,12 +176,13 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
     // only a fallback for peers that have not received an item icon yet.
     const auto &icon = view.hud.held_item_icon;
     const auto &held_id = icon.id.empty() ? view.reach_weapon : icon.id;
+    const auto &sprite_id = held_id == "corpse" && !view.held_sprite.empty() ? view.held_sprite : held_id;
     if( display.empty() || ( display.front().flags & peer_pose::dead ) || held_id.empty() ) {
         changed = scene.held_item.has_value();
         scene.held_item.reset();
         scene.held_item_type.clear();
         scene.hud.held_two_handed.reset();
-    } else if( !scene.held_item || scene.held_item_type != held_id ||
+    } else if( !scene.held_item || scene.held_item_type != held_id || scene.held_item->id != sprite_id ||
                scene.held_item->variant != icon.variant ||
                scene.hud.held_two_handed != view.hud.held_two_handed ) {
         scene.held_item_type = held_id;
@@ -112,10 +190,36 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
         auto &held = scene.held_item.emplace();
         held.kind = fp3d_snapshot::sprite_kind::held_item;
         held.position = scene.origin;
-        held.id = held_id;
+        held.id = sprite_id;
         held.variant = icon.variant;
         changed = true;
     }
+    if( appearance_changed ) {
+        *appearance_changed = changed;
+    }
+    size_t moving = 0;
+    for( const auto &pose : display ) {
+        if( !pose.drag || pose.drag->tile.z() != view.terrain.z ) {
+            continue;
+        }
+        const auto &p = pose.drag->tile;
+        const auto cell = view.terrain.cells.find( { p.x(), p.y() } );
+        if( cell == view.terrain.cells.end() || cell->second.remembered || cell->second.second.empty() ) {
+            continue;
+        }
+        const auto next = pose.drag->at( pose.x, pose.y );
+        if( moving == scene.dragged_furniture.size() ) {
+            scene.dragged_furniture.push_back( next );
+            changed = true;
+        } else {
+            auto &old = scene.dragged_furniture[moving];
+            changed |= old.tile != next.tile || old.shift != next.shift;
+            old = next;
+        }
+        ++moving;
+    }
+    changed |= moving != scene.dragged_furniture.size();
+    scene.dragged_furniture.resize( moving );
     for( auto &car : scene.vehicles ) {
         changed |= update_chassis( car, view );
         if( scene.rider && !display.empty() && display.front().chassis == car.render_identity ) {
@@ -134,7 +238,29 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
         if( !image.creature_entity_id ) {
             continue;
         }
-        const auto update = [&]( double x, double y ) {
+        const auto update = [&]( const peer_pose &pose, double x, double y,
+                                 const std::vector<std::string> *effects = nullptr ) {
+            if( image.kind == fp3d_snapshot::sprite_kind::character &&
+                update_actor_pose( image, pose, effects ) ) {
+                changed = true;
+                if( appearance_changed ) {
+                    *appearance_changed = true;
+                }
+            }
+            // A reliable outfit can follow a motion sample in the same tick.
+            // Refresh this actor without rebuilding terrain or resetting gait.
+            if( image.kind == fp3d_snapshot::sprite_kind::character && pose.outfit ) {
+                const auto &look = *pose.outfit;
+                if( image.id != look.base || image.male != look.male || image.overlays != look.overlays ) {
+                    image.id = look.base;
+                    image.male = look.male;
+                    image.overlays = look.overlays;
+                    if( appearance_changed ) {
+                        *appearance_changed = true;
+                    }
+                    changed = true;
+                }
+            }
             const std::array<float, 2> offset{
                 static_cast<float>( x - image.position.x() - .5 ),
                 static_cast<float>( y - image.position.y() - .5 )
@@ -150,7 +276,7 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
         const auto actor = view.creatures.find( image.creature_entity_id );
         if( actor != view.creatures.end() && actor->second.z == image.position.z() ) {
             const auto pos = view.creature_position( actor->second, age );
-            update( pos.first, pos.second );
+            update( actor->second, pos.first, pos.second, &actor->second.effects );
             continue;
         }
         for( const auto &pose : display ) {
@@ -165,7 +291,7 @@ bool update_peer_offsets( fp3d_snapshot::scene_snapshot &scene, const peer_view 
                     image.elevation = elevation;
                     changed = true;
                 }
-                update( pose.x, pose.y );
+                update( pose, pose.x, pose.y );
                 break;
             }
         }
@@ -309,6 +435,19 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
             continue;
         }
         ++scene.visible;
+        // The host sends appliance parts with the visible grid, not with moving chassis.
+        if( !tile.furniture && source.grid ) {
+            for( const auto &entry : source.grid->parts ) {
+                const vpart_id part( entry.first );
+                if( part.is_valid() && part->has_flag( VPFLAG_APPLIANCE ) ) {
+                    tile.furniture = fp3d_furniture::describe( part->looks_like );
+                    if( tile.furniture ) {
+                        tile.appliance = entry.first;
+                    }
+                    break;
+                }
+            }
+        }
         tile.ceiling_present = source.covered && !overhead;
         tile.cutaway_ceiling = source.covered && overhead;
         if( !source.covered && scene.weather.particles != fp3d_weather::precipitation::none ) {
@@ -319,6 +458,7 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
             image.position = tile.position;
             image.kind = sprite_kind::item;
             image.id = source.item;
+            image.variant = source.visible_item_variant();
             image.height = .7f;
             image.multiple_items = source.pile.size() > 1;
             image.revivable = source.revivable;
@@ -327,8 +467,8 @@ static void capture_peer_terrain( fp3d_snapshot::scene_snapshot &scene, const pe
                 image.floating_item = true;
                 image.elevation = fp3d_scene::water_surface_height;
             }
-            if( tile.furniture ) {
-                image.elevation += fp3d_furniture::item_surface( tile.furniture->shape );
+            if( tile.furniture && tile.appliance.empty() ) {
+                place_on_furniture( image, tile.furniture->shape );
             }
         }
         if( !source.field_id.empty() ) {
@@ -559,27 +699,18 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
         if( pose.id <= std::numeric_limits<int>::max() ) {
             image.walk_actor = static_cast<int>( pose.id );
         }
-        image.walk_eligible = !( pose.flags & ( fp3d_fling::mask | peer_pose::passenger | peer_pose::driving |
-                                               peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
-                                               peer_pose::prone ) );
-        image.height = player_sprite_height( pose.flags );
+        update_actor_pose( image, pose );
         if( local ) {
             scene.player_offset = *image.realtime_offset;
         }
     }
     scene.collapses = view.collapses;
     if( std::chrono::steady_clock::now() - view.creature_time < std::chrono::seconds( 1 ) ) {
-        // A rider can cross several cells between two reliable terrain updates.
-        // Only a newer, server-authorized actor sample can supersede that stale
-        // mask for drawing. Do not reveal the cell or grant interaction with it.
-        const bool riding = display.front().flags & ( peer_pose::passenger | peer_pose::driving );
         for( const auto &[id, pose] : view.creatures ) {
-            const auto *floor = at( tile_of( pose ) );
-            const bool newer_sight = riding && terrain.vehicle_tick && pose.z == terrain.z &&
-                                     std::max( view.creature_tick, pose.motion_tick ) > terrain.vehicle_tick;
-            if( pose.layers.empty() || ( !newer_sight && !view.creature_sprite_visible( pose ) ) ) {
+            if( pose.layers.empty() || !draw_creature_in_view( view, pose, &display.front() ) ) {
                 continue;
             }
+            const auto *floor = at( tile_of( pose ) );
             auto &image = scene.sprites.emplace_back();
             place_actor( image, pose );
             image.elevation = ( floor ? fp3d_pit::surface_height( floor->first ) : 0.f ) +
@@ -592,13 +723,9 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                 if( pose.outfit ) {
                     image.overlays = pose.outfit->overlays;
                 }
-                image.height = player_sprite_height( pose.flags );
                 if( id <= std::numeric_limits<int>::max() ) {
                     image.walk_actor = static_cast<int>( id );
                 }
-                image.walk_eligible = !( pose.flags & ( fp3d_fling::mask | peer_pose::passenger | peer_pose::driving |
-                                                        peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
-                                                        peer_pose::prone ) );
             } else {
                 image.alerted = pose.sees_player && pose.attitude == "hostile" &&
                                 image.id != "unknown_monster";
@@ -608,26 +735,16 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                     image.evolution = pose.evolution;
                 }
                 image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( pose.id ) );
-                if( const float height = fitted_monster_height( image.id ); height > 0.f ) {
-                    image.height = height;
-                }
-            }
-            if( !pose.effects.empty() ) {
-                const auto active = [&]( const std::string &effect ) {
-                    return std::find( pose.effects.begin(), pose.effects.end(), effect ) != pose.effects.end();
-                };
-                image.bleeding = active( "bleed" );
-                for( const auto &effect : fp3d_creature_icons::priority ) {
-                    if( active( effect ) ) {
-                        image.status_icons.emplace_back( "overlay_effect_" + effect );
-                    }
-                }
-                for( const auto &effect : pose.effects ) {
-                    if( !fp3d_creature_icons::known( effect ) ) {
-                        image.status_icons.emplace_back( "overlay_effect_" + effect );
+                if( image.id != "unknown_monster" ) {
+                    image.zombie_playback_rate = fp3d_creature_walk::playback_rate( pose.speed );
+                    if( !pose.size_override || fitted_monster_height( image.id ) > 0.f ) {
+                        image.height = fp3d_evolution::original_height( image.id );
+                    } else {
+                        image.height = body_height( static_cast<creature_size>( pose.size_override ) );
                     }
                 }
             }
+            update_actor_pose( image, pose, &pose.effects );
         }
     }
     update_peer_offsets( scene, view, display );

@@ -8,6 +8,7 @@
 #include "fp3d_model_profile.h"
 #include "fp3d_udp_plants.h"
 #include "fp3d_vehicle_interior.h"
+#include "fp3d_vehicle_art.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <algorithm>
@@ -29,10 +30,12 @@
 #include <SDL3/SDL_gpu.h>
 #include "fp3d_geometry_curved.h"
 #include "fp3d_snapshot.h"
+#include "fp3d_sprite_geometry.h"
 #include "fp3d_gun_bench.h"
 #include "fp3d_scene.h"
 #include "hash_utils.h"
 #include "mapdata.h"
+#include "overlay_ordering.h"
 #include "item.h"
 #include "itype.h"
 #include "mtype.h"
@@ -51,13 +54,7 @@ float original_height( const std::string &id )
     }
     const mtype_id type( id );
     if( type.is_valid() ) {
-        switch( type->size ) {
-            case creature_size::tiny: return .35f;
-            case creature_size::small: return .8f;
-            case creature_size::large: return 2.4f;
-            case creature_size::huge: return 3.2f;
-            default: break;
-        }
+        return fp3d_snapshot::body_height( type->size );
     }
     return 1.8f;
 }
@@ -747,7 +744,8 @@ const tile_type *resolve_sprite( const tileset &set, const fp3d_snapshot::sprite
     std::string id = image.id;
     for( int jumps = 0; jumps < 10 && !id.empty(); ++jumps ) {
         if( !image.variant.empty() ) {
-            if( auto tile = set.find_tile_type_by_season( id + "_var_" + image.variant, current_season ) ) {
+            const auto key = id + ( image.variant.front() == '_' ? "" : "_var_" ) + image.variant;
+            if( auto tile = set.find_tile_type_by_season( key, current_season ) ) {
                 return &tile->tile();
             }
         }
@@ -759,11 +757,10 @@ const tile_type *resolve_sprite( const tileset &set, const fp3d_snapshot::sprite
             id = type.is_valid() ? type->looks_like : "";
         } else if( image.kind == fp3d_snapshot::sprite_kind::item ||
                    image.kind == fp3d_snapshot::sprite_kind::held_item ) {
-            if( id.compare( 0, 7, "corpse_" ) == 0 ) {
-                id = "corpse";
+            if( item::type_is_defined( itype_id( id ) ) ) {
+                id = item::find_type( itype_id( id ) )->looks_like.str();
             } else {
-                id = item::type_is_defined( itype_id( id ) ) ?
-                     item::find_type( itype_id( id ) )->looks_like.str() : "";
+                id = id.compare( 0, 7, "corpse_" ) == 0 ? "corpse" : "";
             }
         } else {
             id.clear();
@@ -861,48 +858,8 @@ const tile_type *resolve_vegetation( const tileset &set, std::string id, season_
 const tile_type *resolve_overlay( const tileset &set, bool male, const std::string &overlay,
                                   const std::string &variant )
 {
-    std::string id = overlay;
-    std::string type;
-    if( id.compare( 0, 5, "worn_" ) == 0 ) {
-        type = "worn_";
-        id.erase( 0, 5 );
-    } else if( id.compare( 0, 8, "wielded_" ) == 0 ) {
-        type = "wielded_";
-        id.erase( 0, 8 );
-    }
-    const std::string gender = male ? "overlay_male_" : "overlay_female_";
-    if( !variant.empty() ) {
-        std::string variant_id = id;
-        for( int attempt = 0; attempt < 2; ++attempt ) {
-            for( const std::string &prefix : {
-                     gender, std::string( "overlay_" )
-                 } ) {
-                if( const tile_type *tile = set.find_tile_type( prefix + type + variant_id + "_var_" + variant ) ) {
-                    return tile;
-                }
-            }
-            if( variant_id.compare( 0, 16, "mutation_active_" ) != 0 ) {
-                break;
-            }
-            variant_id = "mutation_" + variant_id.substr( 16 );
-        }
-    }
-    for( int jumps = 0; jumps < 10 && !id.empty(); ++jumps ) {
-        for( const std::string &prefix : {
-                 gender, std::string( "overlay_" )
-             } ) {
-            if( const tile_type *tile = set.find_tile_type( prefix + type + id ) ) {
-                return tile;
-            }
-        }
-        if( id.compare( 0, 16, "mutation_active_" ) == 0 ) {
-            id = "mutation_" + id.substr( 16 );
-        } else {
-            id = item::type_is_defined( itype_id( id ) ) ?
-                 item::find_type( itype_id( id ) )->looks_like.str() : "";
-        }
-    }
-    return nullptr;
+    std::string draw_id;
+    return resolve_character_overlay( set, male, overlay, variant, draw_id );
 }
 
 int monster_fall_profile( const std::string &id, const tileset *pack )
@@ -1322,22 +1279,9 @@ static std::optional<tile_lookup_res> resolve_vehicle_art( const fp3d_vehicle::p
         return selected->find_tile_type_by_season( id, season );
     };
     const auto apply_state = [&]( std::optional<tile_lookup_res> found ) {
-        const std::string state = part.open ? "open" : part.broken ? "broken" : "";
-        if( found && !state.empty() && found->tile().multitile ) {
-            const auto &subtiles = found->tile().available_subtiles;
-            if( std::find( subtiles.begin(), subtiles.end(), state ) != subtiles.end() ) {
-                const auto &resolved = found->id();
-                const auto suffix = resolved.find( "_season_" );
-                if( auto tile = selected->find_tile_type_by_season( resolved + "_" + state, season ) ) {
-                    return tile;
-                }
-                if( auto tile = selected->find_tile_type_by_season(
-                                    resolved.substr( 0, suffix ) + "_" + state, season ) ) {
-                    return tile;
-                }
-            }
-        }
-        return found;
+        return fp3d_vehicle::state_tile( found, part.open, part.broken, []( const std::string &key ) {
+            return selected->find_tile_type_by_season( key, season );
+        } );
     };
     std::unordered_set<std::string> visited;
     std::vector<std::string> fallbacks;

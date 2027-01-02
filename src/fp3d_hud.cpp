@@ -40,6 +40,7 @@
 #include "monster.h"
 #include "npc.h"
 #include "realtime_player_simulation.h"
+#include "realtime_hazards.h"
 #include "realtime_vehicle.h"
 #include "vehicle.h"
 #include "veh_type.h"
@@ -572,11 +573,20 @@ std::vector<data::message_entry> message_rows( const std::vector<data::message_e
     return result;
 }
 
-std::vector<std::string> warning_rows( const data &hud, int columns )
+data::effect_icon data::effect_icon::hostile()
+{
+    return { hostile_id, fp3d_ui::text( "Hostile nearby", "附近有敌人" ) };
+}
+
+std::vector<std::string> warning_rows( const data &hud, int columns, bool effects_hidden )
 {
     std::vector<std::string> rows;
     if( columns <= 0 ) {
         return rows;
+    }
+    // Interactive menus suppress the entire effect column while time still runs.
+    if( effects_hidden && !hud.effect_icons.empty() && hud.effect_icons.front().is_hostile_alert() ) {
+        rows.push_back( utf8_truncate( hud.effect_icons.front().label, columns ) );
     }
     for( const std::string &warning : hud.warnings ) {
         if( !rows.empty() && utf8_width( rows.back() ) + 3 + utf8_width( warning ) <= columns ) {
@@ -714,12 +724,12 @@ static data capture_impl( avatar &you, bool remote )
         if( you.has_effect( bleeding ) ) {
             result.warnings.emplace_back( fp3d_ui::text( "Bleeding", "流血" ) );
         }
-        if( const field_entry *field = remote ? nullptr : g->is_in_dangerous_field() ) {
+        if( const field_entry *field = realtime::dangerous_field( you ) ) {
             result.warnings.push_back( string_format( fp3d_ui::text( "Hazard: %s", "危险环境：%s" ),
                                        remove_color_tags( field->name() ) ) );
         }
-        if( !remote && g->is_hostile_very_close() ) {
-            result.warnings.emplace_back( fp3d_ui::text( "Hostile nearby", "附近有敌对生物" ) );
+        if( realtime::nearby_hostile( you ) ) {
+            result.effect_icons.push_back( data::effect_icon::hostile() );
         }
     }
     const auto meter = [&]( const char *label, float fraction, unsigned int rgb ) {

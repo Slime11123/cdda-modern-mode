@@ -8,11 +8,16 @@
 #include "avatar.h"
 #include "bionics.h"
 #include "creature_tracker.h"
+#include "fp3d_spell_mode.h"
+#include "fp3d_spell_preview.h"
+#include "gun_mode.h"
 #include "realtime_pull.h"
 #include "character_martial_arts.h"
 #include "item.h"
 #include "item_location.h"
 #include "magic.h"
+#include "map.h"
+#include "ranged.h"
 #include "martialarts.h"
 #include "messages.h"
 #include "mutation.h"
@@ -22,6 +27,77 @@
 
 namespace fp3d_abilities
 {
+bool targeted_mutation( const trait_id &id )
+{
+    // Only the plain ranged branch in Character::activate_cached_mutation.
+    // Never allow a remote shot to invoke an interactive script or transform.
+    return id.is_valid() && id->activated && !id->ranged_mutation.is_empty() &&
+           id->ranged_mutation.is_valid() && !id->transform && id->spawn_item.is_empty() &&
+           id->activated_eocs.empty() && id->deactivated_eocs.empty() && id->processed_eocs.empty();
+}
+
+bool select_targeted_mutation( const trait_id &id, const std::string &name )
+{
+    if( !targeted_mutation( id ) ) {
+        return false;
+    }
+    const item weapon( id->ranged_mutation );
+    if( !weapon.is_gun() || weapon.gun_range() <= 0 ) {
+        return false;
+    }
+    fp3d_spell_mode::selected.reset();
+    fp3d_spell_mode::buttons = {};
+    fp3d_spell_mode::overlay.reset();
+    aimed_mutation = mutation_aim{ id, name, weapon.gun_range() };
+    return true;
+}
+
+std::string targeting_hint()
+{
+    return fp3d_ui::text( "LMB fire  [X] Cancel", "左键发射  [X] 取消" );
+}
+
+bool fire_targeted_mutation( avatar &who, map &area, const trait_id &id, const tripoint_abs_ms &target )
+{
+    if( !get_creature_tracker().continuous_projection() || !targeted_mutation( id ) ||
+        !who.has_trait( id ) || who.has_active_mutation( id ) || who.activity || who.is_mounted() ||
+        who.is_dead_state() || who.in_sleep_state() ) {
+        return false;
+    }
+    const auto available = who.get_functioning_mutations( false, true );
+    if( std::find( available.begin(), available.end(), id ) == available.end() || !mutation_ready( who, id ) ) {
+        who.add_msg_if_player( m_info, _( "You don't have enough in you to activate your %s!" ),
+                               who.mutation_name( id ) );
+        return false;
+    }
+    item weapon( id->ranged_mutation );
+    const auto origin = who.pos_abs();
+    const auto dest = area.get_bub( target );
+    if( !weapon.is_gun() || target == origin || target.z() != origin.z() || !area.inbounds( dest ) ||
+        rl_dist( origin, target ) > weapon.gun_range( &who ) || !who.sees( area, dest ) ) {
+        who.add_msg_if_player( m_info, "%s", fp3d_ui::text( "Choose a visible tile within range.",
+                               "请选择射程内可见的目标。" ) );
+        return false;
+    }
+    std::vector<std::string> messages;
+    const auto mode = weapon.gun_current_mode();
+    if( !mode || !gunmode_checks_common( who, area, messages, mode ) ||
+        !gunmode_checks_weapon( who, area, messages, mode ) ) {
+        for( const auto &message : messages ) {
+            who.add_msg_if_player( m_info, "%s", message );
+        }
+        return false;
+    }
+    if( !who.try_break_relax_gas( _( "Your eyes steel, and you raise your weapon!" ),
+                                  _( "You can't fire your weapon, it's too heavy…" ) ) ||
+        who.fire_gun( area, dest, 1, weapon ) != 1 ) {
+        return false;
+    }
+    // Charge exactly once, only on discharge. Never replace the wielded item.
+    who.activate_mutation( id );
+    return true;
+}
+
 std::vector<matype_id> available_styles( avatar &you ) {
     std::set<matype_id> from_bionics;
     for( int i = 0; i < you.num_bionics(); ++i ) {
@@ -180,6 +256,9 @@ bool execute( avatar &you, const ability_request &request, bool &close )
             if( you.has_active_mutation( *id ) ) {
                 add_msg( m_neutral, _( "You stop using your %s." ), you.mutation_name( *id ) );
                 you.deactivate_mutation( *id );
+            } else if( get_creature_tracker().continuous_projection() && targeted_mutation( *id ) ) {
+                close = select_targeted_mutation( *id, you.mutation_name( *id ) );
+                return close;
             } else {
                 add_msg( m_neutral, string_format( ( *id )->activation_msg, you.mutation_name( *id ) ) );
                 you.activate_mutation( *id );

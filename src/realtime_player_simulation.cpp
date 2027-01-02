@@ -36,6 +36,7 @@
 #include "realtime_messages.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include "fp3d_ui_language.h"
+#include "fp3d_abilities.h"
 #include "fp3d_hit_marker.h"
 #include "fp3d_spell_fx.h"
 #endif
@@ -1067,7 +1068,8 @@ static void recover_lost_seat( map &area, avatar &rider )
 
 // A single-mount rolling cart translates with the walker. Do not board it,
 // or let the native collision of the basket block the pushing player.
-static bool cart_step( map &here, avatar &who, const tripoint_abs_ms &goal )
+static bool cart_step( map &here, avatar &who, const world_position &previous,
+                       const world_position &next )
 {
     const auto origin = who.pos_abs();
     const auto src = origin + who.grab_point;
@@ -1079,31 +1081,70 @@ static bool cart_step( map &here, avatar &who, const tripoint_abs_ms &goal )
         return false;
     }
     vehicle &cart = vp->vehicle();
+    const auto goal = containing_tile( next );
     const auto delta = goal - origin;
+    std::vector<Creature *> bodies;
     const auto clear = [&]( const tripoint_abs_ms &p ) {
         if( !here.inbounds( p ) ) {
             return false;
         }
         const auto t = here.get_bub( p );
-        const auto other = get_creature_tracker().creature_at( p );
-        return ( !other || other == &who ) && ( !here.veh_at( p ) || p == src ) &&
+        get_creature_tracker().projected_occupants( p, bodies );
+        if( std::any_of( bodies.begin(), bodies.end(), [&]( const Creature *other ) {
+        return other && other != &who && !other->is_dead_state() && !other->is_hallucination();
+        } ) ) {
+            return false;
+        }
+        return ( p == src || !here.veh_at( p ) ) &&
                here.move_cost( t, &cart ) > 0 && guest_floor( here, t ) &&
                !here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, t ) &&
                !here.has_flag( ter_furn_flag::TFLAG_RAMP_UP, t ) &&
                !here.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, t ) &&
                !here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, t );
     };
-    if( delta.z() || !clear( goal ) || !clear( src + delta ) ||
-        ( delta.x() && delta.y() && ( !clear( src + tripoint_rel_ms( delta.x(), 0, 0 ) ) ||
-                                      !clear( src + tripoint_rel_ms( 0, delta.y(), 0 ) ) ) ) ) {
+    if( delta.z() || ( delta != tripoint_rel_ms::zero && ( !clear( goal ) || !clear( src + delta ) ) ) ) {
         return false;
     }
-    std::vector<Creature *> bodies;
-    get_creature_tracker().projected_occupants( src + delta, bodies );
-    for( const Creature *other : bodies ) {
-        if( other && other != &who && !other->is_dead_state() && !other->is_hallucination() ) {
-            return false;
+    if( delta.x() && delta.y() && ( !clear( src + tripoint_rel_ms( delta.x(), 0, 0 ) ) ||
+                                    !clear( src + tripoint_rel_ms( 0, delta.y(), 0 ) ) ) ) {
+        return false;
+    }
+
+    // Keep the native basket and its contents on a single tile, but publish the
+    // walker's fractional motion between crossings. Ease in an off-centre grip.
+    auto pose = ground_vehicle_pose( cart );
+    const auto anchor = cart.pos_abs() + delta;
+    const double stride = std::hypot( next.x - previous.x, next.y - previous.y );
+    const auto follow = [stride]( double current, double motion, double target, int tile ) {
+        const double moved = current + motion;
+        return std::clamp( moved + std::clamp( target - moved, -stride, stride ),
+                           tile + 1e-7, tile + 1.0 - 1e-7 );
+    };
+    pose.x = follow( pose.x, next.x - previous.x, anchor.x() + ( next.x - goal.x() ), anchor.x() );
+    pose.y = follow( pose.y, next.y - previous.y, anchor.y() + ( next.y - goal.y() ), anchor.y() );
+    pose.speed = 0;
+
+    // A fractional basket can touch up to three more tiles. Don't draw it
+    // through walls or another vehicle while the player is still on this tile.
+    const auto dest = src + delta;
+    const int sx = ( pose.x > anchor.x() + 0.500001 ) - ( pose.x < anchor.x() + 0.499999 );
+    const int sy = ( pose.y > anchor.y() + 0.500001 ) - ( pose.y < anchor.y() + 0.499999 );
+    if( sx && !clear( dest + tripoint_rel_ms( sx, 0, 0 ) ) ) {
+        pose.x = anchor.x() + 0.5;
+    }
+    if( sy && !clear( dest + tripoint_rel_ms( 0, sy, 0 ) ) ) {
+        pose.y = anchor.y() + 0.5;
+    }
+    if( sx && sy && !clear( dest + tripoint_rel_ms( sx, sy, 0 ) ) ) {
+        if( std::abs( pose.x - anchor.x() - 0.5 ) < std::abs( pose.y - anchor.y() - 0.5 ) ) {
+            pose.x = anchor.x() + 0.5;
+        } else {
+            pose.y = anchor.y() + 0.5;
         }
+    }
+    if( delta == tripoint_rel_ms::zero ) {
+        cart.realtime_pose = pose;
+        return true;
     }
     for( int i = 0; i < cart.part_count(); ++i ) {
         cart.part( i ).precalc[1] = cart.part( i ).precalc[0];
@@ -1113,7 +1154,7 @@ static bool cart_step( map &here, avatar &who, const tripoint_abs_ms &goal )
     if( !here.displace_vehicle( cart, delta, true, {}, true ) ) {
         return false;
     }
-    cart.realtime_pose.reset();
+    cart.realtime_pose = pose;
     return true;
 }
 
@@ -1546,6 +1587,45 @@ bool scoped_player_messages::redirect( const std::string &text, game_message_typ
 const std::map<int, avatar *> &online_guests()
 {
     return remote_bodies;
+}
+
+furniture_offset furniture_drag::at( double x, double y ) const
+{
+    return { tile, { static_cast<float>( std::clamp( x + grip.x - tile.x() - .5, -1., 1. ) ),
+                     static_cast<float>( std::clamp( y + grip.y - tile.y() - .5, -1., 1. ) ) } };
+}
+
+std::optional<furniture_drag> dragging_furniture( const avatar &who )
+{
+    const player_activity &job = who.activity;
+    if( who.get_grab_type() != object_type::FURNITURE || job.id() != furniture_activity ||
+        job.moves_left != 0 || job.coords.size() != 2 || job.values.size() != 1 ||
+        job.get_str_value( 0 ) != "realtime_furniture" ) {
+        return std::nullopt;
+    }
+    const auto tile = job.coords[job.values.front() == 1 ? 1 : 0];
+    if( tile.z() != who.pos_abs().z() || square_dist( tile, who.pos_abs() ) > 2 ) {
+        return std::nullopt;
+    }
+    return furniture_drag{ tile, who.grab_point.xy().raw() };
+}
+
+std::vector<furniture_offset> local_furniture_offsets()
+{
+    std::vector<furniture_offset> result;
+    if( g && get_creature_tracker().continuous_projection() ) {
+        const auto add = [&]( const avatar &who ) {
+            if( const auto drag = dragging_furniture( who ) ) {
+                const auto pos = saved_position( who );
+                result.push_back( drag->at( pos.x, pos.y ) );
+            }
+        };
+        add( get_avatar() );
+        for( const auto &remote : online_guests() ) {
+            add( *remote.second );
+        }
+    }
+    return result;
 }
 
 avatar *guest_at( const tripoint_abs_ms &pos )
@@ -2208,7 +2288,7 @@ std::vector<game_event> native_player_simulation::step_once( std::chrono::millis
         }
     }
     combat_intent input = core.take_combat_input( player );
-    if( weapon_mode::defense_selected( actor ) ) {
+    if( input.ranged_mutation.empty() && weapon_mode::defense_selected( actor ) ) {
         weapon_mode::hold( actor, input.primary_held );
         input.primary_held = input.primary_pressed = false;
     }
@@ -2261,7 +2341,8 @@ std::vector<game_event> native_player_simulation::step_once( std::chrono::millis
         actor_pose_changed = true;
         here.invalidate_visibility_cache();
     } else {
-        update_player( driven || actor.is_mounted() || actor.in_vehicle ? elapsed : elapsed + bonus, driven );
+        update_player( driven || actor.is_mounted() || actor.in_vehicle ? elapsed : elapsed + bonus,
+                       driven, player_work );
     }
     // A guest driver can move the local passenger inside the same map tile.
     // Commit the local step before the chassis projects all of its riders.
@@ -2616,6 +2697,29 @@ bool region_in_use( const tripoint_abs_omt &quad )
 bool is_guest_region( const map &area )
 {
     return dynamic_cast<const guest_region *>( &area ) != nullptr;
+}
+
+void for_each_shared_view( const map &writer, const tripoint_abs_ms &where,
+                           const std::function<void( map &, const tripoint_bub_ms & )> &visit )
+{
+    if( regions.empty() ) {
+        return;
+    }
+    map &primary = reality_bubble();
+    if( &writer != &primary && !is_guest_region( writer ) ) {
+        return;
+    }
+    const auto notify = [&]( map &other ) {
+        if( &writer != &other && other.inbounds( where ) ) {
+            visit( other, other.get_bub( where ) );
+        }
+    };
+    notify( primary );
+    for( const auto &entry : regions ) {
+        if( auto other = entry.lock() ) {
+            notify( *other );
+        }
+    }
 }
 
 // Primary wins, followed by the oldest live guest view. A new view is
@@ -4197,10 +4301,30 @@ static bool advance_tool_job( avatar &actor, map &here, std::chrono::millisecond
 
 // Keep the native work cost and furniture mutation, but walk the intervening
 // distance through the same swept collision path as normal player movement.
+static void pay_furniture_work( avatar &actor, std::chrono::milliseconds work_elapsed,
+                                std::int64_t &activity_move_credit )
+{
+    if( !dynamic_cast<const move_furniture_activity_actor *>( actor.activity.get_actor() ) ||
+        actor.activity.moves_left < 0 || actor.activity.moves_left > actor.activity.moves_total ||
+        actor.is_mounted() || actor.in_vehicle ) {
+        actor.cancel_activity();
+        activity_move_credit = 0;
+        return;
+    }
+    actor.set_activity_level( actor.activity.exertion_level() );
+    activity_move_credit += moves_per_turn * work_elapsed.count();
+    const auto paid = std::min<std::int64_t>( actor.activity.moves_left,
+                      activity_move_credit / activity_units_per_move );
+    actor.activity.moves_left -= paid;
+    activity_move_credit = actor.activity.moves_left == 0 ? 0 :
+                           activity_move_credit - paid * activity_units_per_move;
+}
+
 static bool furniture_step_for( game &owner, map &here, avatar &actor, world_position from,
                                 double &dx, double &dy, std::chrono::milliseconds now,
                                 std::chrono::milliseconds &next_escape_attempt,
-                                std::int64_t &activity_move_credit )
+                                std::int64_t &activity_move_credit,
+                                std::chrono::milliseconds work_elapsed )
 {
     player_activity &job = actor.activity;
     const auto abort = [&]() {
@@ -4217,7 +4341,11 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
         actor.has_flag( cannot_move ) ) {
         return abort();
     }
-    if( !job ) {
+    const double norm = std::hypot( dx, dy );
+    const tripoint_rel_ms intent = norm < 1e-7 ? tripoint_rel_ms::zero :
+                                   tripoint_rel_ms( static_cast<int>( std::lround( dx / norm ) ),
+                                           static_cast<int>( std::lround( dy / norm ) ), 0 );
+    const auto start = [&]() {
         const auto origin = actor.pos_abs();
         const auto source = origin + actor.grab_point;
         if( !here.inbounds( source ) || square_dist( origin, source ) != 1 ||
@@ -4225,12 +4353,10 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
             !here.furn( here.get_bub( source ) ).obj().is_movable() ) {
             return abort();
         }
-        const double norm = std::hypot( dx, dy );
-        if( norm < 1e-7 ) {
+        if( intent == tripoint_rel_ms::zero ) {
             return false;
         }
-        const tripoint_rel_ms step( static_cast<int>( std::lround( dx / norm ) ),
-                                    static_cast<int>( std::lround( dy / norm ) ), 0 );
+        const auto step = intent;
         const auto dest = source + step;
         if( !here.inbounds( dest ) || !here.inbounds( origin + step ) ||
             !can_move_furniture( actor, here.get_bub( dest ), step ) ) {
@@ -4250,6 +4376,10 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
         work.str_values = { "realtime_furniture", storage_fixture_key( here, here.get_bub( source ) ) };
         work.values = { 0 }; // 1 once a push has cleared the player's path.
         actor.assign_activity( work );
+        return job.id() == furniture_activity;
+    };
+    if( !job ) {
+        start();
         return false;
     }
     if( job.coords.size() != 2 || job.str_values.size() != 2 ||
@@ -4262,25 +4392,48 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
     const auto dest = job.coords[1];
     const auto step = dest - source;
     const auto goal = job.placement + step;
-    const bool push = goal == source;
-    const bool pull = dest == job.placement;
+    // Any stride away from the fixture (including a diagonal) must let
+    // the player clear the old tile before the fixture can follow.
+    const bool pull = step.x() * actor.grab_point.x() + step.y() * actor.grab_point.y() < 0;
     const bool committed = job.values.front() == 1;
     const auto furniture = here.get_bub( committed ? dest : source );
     const auto target = here.get_bub( dest );
     if( job.placement + actor.grab_point != source || step.z() != 0 ||
         square_dist( source, dest ) != 1 || square_dist( source, job.placement ) != 1 ||
-        ( !committed && job.values.front() != 0 ) || ( committed && ( !push || job.moves_left != 0 ) ) ||
-        ( actor.pos_abs() != job.placement && ( actor.pos_abs() != goal ||
-            ( !committed && ( !pull || job.moves_left != 0 ) ) ) ) ||
+        ( !committed && job.values.front() != 0 ) || ( committed && ( pull || job.moves_left != 0 ) ) ||
+        ( actor.pos_abs() != job.placement && ( job.moves_left != 0 || ( !committed && !pull ) ||
+          square_dist( actor.pos_abs(), goal ) > 1 || square_dist( actor.pos_abs(), job.placement ) > 1 ) ) ||
         !here.inbounds( goal ) || storage_fixture_key( here, furniture ) != job.str_values.back() ||
-        !here.furn( furniture ).obj().is_movable() || here.veh_at( furniture ) ||
-        here.veh_at( target ) || !here.has_floor( target ) ||
+        !here.furn( furniture ).obj().is_movable() || here.veh_at( furniture ) ) {
+        return abort();
+    }
+    // An ordinary obstruction is not a request to let go. Only discard
+    // pending work while the original fixture is still within reach.
+    const auto blocked = [&]() {
+        if( committed || actor.pos_abs() != job.placement ) {
+            return abort();
+        }
+        job.set_to_null();
+        activity_move_credit = 0;
+        return false;
+    };
+    if( !committed && actor.pos_abs() == job.placement && intent != tripoint_rel_ms::zero &&
+        intent != step ) {
+        blocked();
+        start();
+        return false;
+    }
+    const auto landing = here.get_bub( goal );
+    if( here.veh_at( landing ) || !here.has_floor( landing ) ||
+        swimming_tile( here, landing, actor ) || ( goal != source && here.impassable( landing ) ) ||
+        ramp_step( here, goal ) || here.veh_at( target ) || !here.has_floor( target ) ||
         here.has_flag( ter_furn_flag::TFLAG_DEEP_WATER, target ) ||
         here.has_flag( ter_furn_flag::TFLAG_DESTROY_ITEM, target ) ||
         here.has_flag( ter_furn_flag::TFLAG_RAMP_UP, target ) ||
         here.has_flag( ter_furn_flag::TFLAG_RAMP_DOWN, target ) ||
-        ( !committed && ( here.has_items( target ) || here.has_furn( target ) ) ) ) {
-        return abort();
+        ( !committed && ( here.has_items( target ) || here.has_furn( target ) ||
+                          here.impassable( target ) ) ) ) {
+        return blocked();
     }
     if( !committed && step.x() != 0 && step.y() != 0 ) {
         // A full tile of furniture cannot cut through either inside corner.
@@ -4290,7 +4443,7 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
         };
         if( corner_blocked( furniture + tripoint_rel_ms( step.x(), 0, 0 ) ) ||
             corner_blocked( furniture + tripoint_rel_ms( 0, step.y(), 0 ) ) ) {
-            return abort();
+            return blocked();
         }
     }
     if( job.moves_left > 0 ) {
@@ -4319,27 +4472,27 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
             std::any_of( remote_bodies.begin(), remote_bodies.end(), [&]( const auto &entry ) {
                 return entry.second != &actor && overlaps( *entry.second );
             } ) ) {
-            return abort();
+            return blocked();
         }
         for( const auto &other : get_creature_tracker().get_monsters_list() ) {
             if( overlaps( *other ) ) {
-                return abort();
+                return blocked();
             }
         }
         for( const npc &other : owner.all_npcs() ) {
             if( overlaps( other ) ) {
-                return abort();
+                return blocked();
             }
         }
         const auto moved = here.furn( furniture );
-        const bool stationary = move_furniture( actor, step, pull );
-        if( !push || stationary ) {
-            if( pull && stationary ) {
+        const bool stationary = move_furniture( actor, step, pull, true );
+        if( stationary ) {
+            if( pull ) {
                 actor.grab( object_type::NONE );
             }
             return finish();
         }
-        // A push moves the fixture before the player finishes the stride.
+        // A push or lateral move clears the way before the player's stride.
         // Follow the new square only once the original move actually succeeded.
         if( here.has_furn( furniture ) || here.furn( target ) != moved ) {
             return abort();
@@ -4348,33 +4501,26 @@ static bool furniture_step_for( game &owner, map &here, avatar &actor, world_pos
         job.values.front() = 1;
     }
     if( arrived ) {
-        return finish();
+        finish();
+        // No idle frame between strides. The completed job owed no work
+        // this tick, so the next one may use this tick's payment once.
+        if( actor.get_grab_type() != object_type::FURNITURE || job || !start() ) {
+            return false;
+        }
+        pay_furniture_work( actor, work_elapsed, activity_move_credit );
+        if( !job || job.moves_left > 0 ) {
+            return false;
+        }
+        dx = intent.x();
+        dy = intent.y();
+        // The new goal is one tile away, so this cannot chain a second stride.
+        return furniture_step_for( owner, here, actor, from, dx, dy, now, next_escape_attempt,
+                                   activity_move_credit, std::chrono::milliseconds::zero() );
     }
-    const auto landing = here.get_bub( goal );
-    if( here.veh_at( landing ) || !here.has_floor( landing ) ||
-        swimming_tile( here, landing, actor ) || here.impassable( landing ) ) {
+    if( here.impassable( landing ) ) {
         return abort();
     }
     return true;
-}
-
-static void pay_furniture_work( avatar &actor, std::chrono::milliseconds work_elapsed,
-                                std::int64_t &activity_move_credit )
-{
-    if( !dynamic_cast<const move_furniture_activity_actor *>( actor.activity.get_actor() ) ||
-        actor.activity.moves_left < 0 || actor.activity.moves_left > actor.activity.moves_total ||
-        actor.is_mounted() || actor.in_vehicle ) {
-        actor.cancel_activity();
-        activity_move_credit = 0;
-        return;
-    }
-    actor.set_activity_level( actor.activity.exertion_level() );
-    activity_move_credit += moves_per_turn * work_elapsed.count();
-    const auto paid = std::min<std::int64_t>( actor.activity.moves_left,
-                      activity_move_credit / activity_units_per_move );
-    actor.activity.moves_left -= paid;
-    activity_move_credit = actor.activity.moves_left == 0 ? 0 :
-                           activity_move_credit - paid * activity_units_per_move;
 }
 
 static bool valid_communion( const avatar &actor, map &here )
@@ -4478,7 +4624,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         const auto input = core.player_input( endpoint );
         // Consume even while busy so a click cannot fire after waking or a job.
         auto combat = core.take_combat_input( endpoint );
-        if( weapon_mode::defense_selected( body ) ) {
+        if( combat.ranged_mutation.empty() && weapon_mode::defense_selected( body ) ) {
             combat.primary_held = combat.primary_pressed = false;
         }
         if( flings.advance( remote.entity.value, body, body.pos_abs(), elapsed ) ) {
@@ -5721,7 +5867,7 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         const bool grabbing = cart || furniture || body.get_grab_type() == object_type::FURNITURE;
         if( grabbing && !cart ) {
             if( !furniture_step_for( owner, area, body, previous, dx, dy, core.time().action_time,
-                                     remote.move_ready, remote.work_credit ) ) {
+                                     remote.move_ready, remote.work_credit, work_elapsed ) ) {
                 continue;
             }
             norm = std::hypot( dx, dy );
@@ -5762,6 +5908,10 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
             continue;
         }
         const auto tile = containing_tile( *next );
+        if( cart && !cart_step( area, body, previous, *next ) ) {
+            core.set_position( remote.entity, previous );
+            continue;
+        }
         if( tile != body.pos_abs() ) {
             if( const int dz = ramp_step( area, tile ) ) {
                 world_position landing = *next;
@@ -5811,10 +5961,6 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
                     core.set_position( remote.entity, saved_position( body ) );
                 }
                 actor_pose_changed = true;
-                continue;
-            }
-            if( cart && !cart_step( area, body, tile ) ) {
-                core.set_position( remote.entity, previous );
                 continue;
             }
             // Transfer to the passenger solver on the first open mount, not
@@ -8021,12 +8167,6 @@ void native_player_simulation::answer_water_request( const tripoint_abs_ms &targ
     water_entry_expires = core.time().action_time + std::chrono::seconds( 2 );
 }
 
-bool native_player_simulation::prepare_furniture_step( world_position from, double &dx, double &dy )
-{
-    return furniture_step_for( owner, here, actor, from, dx, dy, core.time().action_time,
-                               next_escape_attempt, activity_move_credit );
-}
-
 // The native actor spends half a second per heading step. Never use calendar
 // or work time for this: changing the length of a day cannot change a flight.
 bool native_player_simulation::guest_glide( avatar &who, map &area, const tripoint_abs_ms &target )
@@ -8304,7 +8444,8 @@ void native_player_simulation::update_glide( avatar &who, map &area, entity_id m
     }
 }
 
-void native_player_simulation::update_player( std::chrono::milliseconds elapsed, vehicle *driven )
+void native_player_simulation::update_player( std::chrono::milliseconds elapsed, vehicle *driven,
+        std::chrono::milliseconds work_elapsed )
 {
     walk_direction = {};
     const tripoint_abs_ms previous_tile = actor.pos_abs();
@@ -8521,7 +8662,8 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
         const double yaw = std::remainder( heading, 360.0 ) * pi / 180.0;
         double dx = move_x * std::cos( yaw ) - move_y * std::sin( yaw );
         double dy = move_x * std::sin( yaw ) + move_y * std::cos( yaw );
-        if( !prepare_furniture_step( previous, dx, dy ) ) {
+        if( !furniture_step_for( owner, here, actor, previous, dx, dy, core.time().action_time,
+                                 next_escape_attempt, activity_move_credit, work_elapsed ) ) {
             return;
         }
         move_x = dx;
@@ -8662,7 +8804,7 @@ void native_player_simulation::update_player( std::chrono::milliseconds elapsed,
             core.set_position( mount_id, previous );
         }
     };
-    if( cart && tile != previous_tile && !cart_step( here, actor, tile ) ) {
+    if( cart && !( *next == previous ) && !cart_step( here, actor, previous, *next ) ) {
         reject_step();
         return;
     }
@@ -9383,6 +9525,24 @@ void native_player_simulation::update_combat( avatar &attacker, map &area, entit
             attacker.facing = horizontal < 0 ? FacingDirection::LEFT : FacingDirection::RIGHT;
         }
     }
+    if( !input.ranged_mutation.empty() ) {
+        state.lower();
+#if defined(TILES) && defined(ENABLE_FP3D)
+        if( ready && !input.cancel_pressed && input.primary_pressed && input.aim_held &&
+            input.aim_point && core.time().action_time >= state.next_attack ) {
+            const int before = attacker.get_moves();
+            const bool fired = fp3d_abilities::fire_targeted_mutation( attacker, area,
+                               trait_id( input.ranged_mutation ), containing_tile( *input.aim_point ) );
+            const int spent = std::max( 1, before - attacker.get_moves() );
+            attacker.set_moves( before );
+            if( fired ) {
+                state.next_attack = core.time().action_time + std::chrono::milliseconds(
+                                        std::max( 50, spent * 1000 / std::max( 1, attacker.get_speed() ) ) );
+            }
+        }
+#endif
+        return;
+    }
     if( weapon_mode::defense_selected( attacker ) ) {
         state.lower();
         return;
@@ -9859,6 +10019,7 @@ void native_player_simulation::update_monster( monster_motion &motion,
         const auto &pending = *motion.pending_melee;
         if( who.has_effect( stunned ) || who.has_effect( downed ) ||
             who.type->id != pending.source_type ||
+            ( pending.obstacle && pending.obstacle->interrupted( who ) ) ||
             ( !pending.special.empty() && ( !who.special_available( pending.special ) ||
                     who.has_effect( efftype_id( "pacified" ) ) || who.is_hallucination() ||
                     who.has_flag( json_character_flag( "CANNOT_ATTACK" ) ) ) ) ) {
@@ -9870,6 +10031,17 @@ void native_player_simulation::update_monster( monster_motion &motion,
         }
         const auto swing = *motion.pending_melee;
         motion.pending_melee.reset();
+        if( swing.obstacle ) {
+            // Respect the original move budget even if a tick crossed the deadline.
+            who.realtime_next_decision = std::max( now + std::chrono::milliseconds( 1 ),
+                                            who.realtime_next_decision + swing.recovery );
+            monster_attack::flashes().erase( motion.id.value );
+            creature_progress::cooldown( motion.id.value, now, who.realtime_next_decision,
+                                         attack_animation( *who.type, {} ) );
+            swing.obstacle->resolve( who );
+            actor_pose_changed = true;
+            return;
+        }
         // Resolve the original entity, never a replacement standing in its tile.
         // Both a dodge and a hit spend the same recovery time.
         who.realtime_next_decision = now + swing.recovery;
@@ -10049,7 +10221,7 @@ void native_player_simulation::update_monster( monster_motion &motion,
             return true;
         }, idle_step );
         const int spent = std::max( 0, speed - who.get_moves() );
-        if( observed.release_source() && !observed.target() ) {
+        if( observed.release_source() && !observed.target() && !observed.bash() ) {
             // A transformation can replace the entire special map inside call().
             const int style = attack_animation( *observed.release_source(), observed.released_id() );
             if( !who.is_dead() && who.get_hp() > 0 ) {
@@ -10068,16 +10240,20 @@ void native_player_simulation::update_monster( monster_motion &motion,
             }
 #endif
         }
-        if( Creature *target = observed.target() ) {
+        if( observed.target() || observed.bash() ) {
             monster_attack::flashes().erase( motion.id.value );
             const auto origin = saved_position( who );
-            const auto aim = saved_position( *target );
+            const auto &obstacle = observed.bash();
+            const auto aim = obstacle ? tile_center( obstacle->site ) : saved_position( *observed.target() );
             const auto total = std::chrono::milliseconds( std::max<long long>( 2,
                                ( 1000LL * std::max( 25, spent ) + speed - 1 ) / speed ) );
-            const auto windup = std::max( 1ms, total * 2 / 5 );
-            motion.pending_melee = monster_motion::swing{ target->realtime_entity_id(),
+            // Native heavy bashes previously used fling_path at distance .45
+            // (100 + 110 + 115 * .45 ms). Keep their earlier impact.
+            const auto windup = obstacle && obstacle->heavy ? std::min( 262ms, total - 1ms ) :
+                                std::max( 1ms, total * 2 / 5 );
+            motion.pending_melee = monster_motion::swing{ obstacle ? 0 : observed.target()->realtime_entity_id(),
                                    aim.x - origin.x, aim.y - origin.y, total - windup,
-                                   observed.special_id(), who.type->id, spent };
+                                   observed.special_id(), who.type->id, spent, obstacle };
             motion.destination.reset();
             motion.idle_until.reset();
             who.realtime_next_decision = now + windup;

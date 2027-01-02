@@ -24,6 +24,61 @@ void finish_scan( bool success )
     state.next_scan = clock_type::now() + ( success ? 5s : 8s );
 }
 
+bool search_bucket( EOS_HLobbySearch &scan, const char *bucket, EOS_LobbySearch_OnFindCallback callback )
+{
+    EOS_Lobby_CreateLobbySearchOptions create{};
+    create.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
+    create.MaxResults = EOS_LOBBY_MAX_SEARCH_RESULTS;
+    if( state.api.EOS_Lobby_CreateLobbySearch( state.lobby, &create, &scan ) !=
+        EOS_EResult::EOS_Success ) {
+        return false;
+    }
+    EOS_Lobby_AttributeData field{};
+    field.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
+    field.Key = EOS_LOBBY_SEARCH_BUCKET_ID;
+    field.ValueType = EOS_EAttributeType::EOS_AT_STRING;
+    field.Value.AsUtf8 = bucket;
+    EOS_LobbySearch_SetParameterOptions filter{};
+    filter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
+    filter.Parameter = &field;
+    filter.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
+    if( state.api.EOS_LobbySearch_SetParameter( scan, &filter ) != EOS_EResult::EOS_Success ) {
+        return false;
+    }
+    EOS_LobbySearch_FindOptions find{};
+    find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
+    find.LocalUserId = state.local;
+    state.api.EOS_LobbySearch_Find( scan, &find, nullptr, callback );
+    return true;
+}
+
+template<typename Visitor>
+void visit_results( EOS_HLobbySearch scan, Visitor visit )
+{
+    EOS_LobbySearch_GetSearchResultCountOptions count{};
+    count.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
+    const auto size = state.api.EOS_LobbySearch_GetSearchResultCount( scan, &count );
+    for( uint32_t index = 0; index < size; ++index ) {
+        EOS_LobbySearch_CopySearchResultByIndexOptions copy{};
+        copy.ApiVersion = EOS_LOBBYSEARCH_COPYSEARCHRESULTBYINDEX_API_LATEST;
+        copy.LobbyIndex = index;
+        EOS_HLobbyDetails details = nullptr;
+        if( state.api.EOS_LobbySearch_CopySearchResultByIndex( scan, &copy, &details ) !=
+            EOS_EResult::EOS_Success || !details ) {
+            continue;
+        }
+        EOS_LobbyDetails_CopyInfoOptions opt{};
+        opt.ApiVersion = EOS_LOBBYDETAILS_COPYINFO_API_LATEST;
+        EOS_LobbyDetails_Info *info = nullptr;
+        if( state.api.EOS_LobbyDetails_CopyInfo( details, &opt, &info ) == EOS_EResult::EOS_Success &&
+            info ) {
+            visit( details, info );
+            state.api.EOS_LobbyDetails_Info_Release( info );
+        }
+        state.api.EOS_LobbyDetails_Release( details );
+    }
+}
+
 void EOS_CALL scanned( const EOS_LobbySearch_FindCallbackInfo *event )
 {
     if( !state.scan ) {
@@ -31,35 +86,16 @@ void EOS_CALL scanned( const EOS_LobbySearch_FindCallbackInfo *event )
     }
     std::vector<room_entry> rooms;
     if( event->ResultCode == EOS_EResult::EOS_Success ) {
-        EOS_LobbySearch_GetSearchResultCountOptions count{};
-        count.ApiVersion = EOS_LOBBYSEARCH_GETSEARCHRESULTCOUNT_API_LATEST;
-        const auto size = state.api.EOS_LobbySearch_GetSearchResultCount( state.scan, &count );
-        for( uint32_t index = 0; index < size; ++index ) {
-            EOS_LobbySearch_CopySearchResultByIndexOptions copy{};
-            copy.ApiVersion = EOS_LOBBYSEARCH_COPYSEARCHRESULTBYINDEX_API_LATEST;
-            copy.LobbyIndex = index;
-            EOS_HLobbyDetails details = nullptr;
-            if( state.api.EOS_LobbySearch_CopySearchResultByIndex( state.scan, &copy, &details ) !=
-                EOS_EResult::EOS_Success || !details ) {
-                continue;
+        visit_results( state.scan, [&]( EOS_HLobbyDetails details, const EOS_LobbyDetails_Info *info ) {
+            const auto code = normalize_code( attribute( details, code_key, nullptr ) );
+            const auto access = attribute( details, access_key, nullptr );
+            if( !code.empty() && info->BucketId && std::strcmp( info->BucketId, game_bucket ) == 0 &&
+                info->MaxMembers > 0 && info->AvailableSlots <= info->MaxMembers &&
+                ( access.empty() || access == "open" || access == "locked" ) ) {
+                rooms.push_back( { code, listing_title( details, info->LobbyOwnerUserId ),
+                                   info->MaxMembers - info->AvailableSlots, info->MaxMembers, access == "locked" } );
             }
-            EOS_LobbyDetails_CopyInfoOptions opt{};
-            opt.ApiVersion = EOS_LOBBYDETAILS_COPYINFO_API_LATEST;
-            EOS_LobbyDetails_Info *info = nullptr;
-            if( state.api.EOS_LobbyDetails_CopyInfo( details, &opt, &info ) == EOS_EResult::EOS_Success &&
-                info ) {
-                const auto code = normalize_code( attribute( details, code_key, nullptr ) );
-                const auto access = attribute( details, access_key, nullptr );
-                if( !code.empty() && info->BucketId && std::strcmp( info->BucketId, game_bucket ) == 0 &&
-                    info->MaxMembers > 0 && info->AvailableSlots <= info->MaxMembers &&
-                    ( access.empty() || access == "open" || access == "locked" ) ) {
-                    rooms.push_back( { code, listing_title( details, info->LobbyOwnerUserId ),
-                                       info->MaxMembers - info->AvailableSlots, info->MaxMembers, access == "locked" } );
-                }
-                state.api.EOS_LobbyDetails_Info_Release( info );
-            }
-            state.api.EOS_LobbyDetails_Release( details );
-        }
+        } );
     } else if( event->ResultCode != EOS_EResult::EOS_NotFound ) {
         finish_scan( false );
         return;
@@ -73,32 +109,10 @@ void EOS_CALL scanned( const EOS_LobbySearch_FindCallbackInfo *event )
 
 void scan_rooms()
 {
-    EOS_Lobby_CreateLobbySearchOptions create{};
-    create.ApiVersion = EOS_LOBBY_CREATELOBBYSEARCH_API_LATEST;
-    create.MaxResults = EOS_LOBBY_MAX_SEARCH_RESULTS;
-    if( state.api.EOS_Lobby_CreateLobbySearch( state.lobby, &create, &state.scan ) !=
-        EOS_EResult::EOS_Success ) {
-        finish_scan( false );
-        return;
-    }
-    EOS_Lobby_AttributeData field{};
-    field.ApiVersion = EOS_LOBBY_ATTRIBUTEDATA_API_LATEST;
-    field.Key = EOS_LOBBY_SEARCH_BUCKET_ID;
-    field.ValueType = EOS_EAttributeType::EOS_AT_STRING;
-    field.Value.AsUtf8 = game_bucket;
-    EOS_LobbySearch_SetParameterOptions filter{};
-    filter.ApiVersion = EOS_LOBBYSEARCH_SETPARAMETER_API_LATEST;
-    filter.Parameter = &field;
-    filter.ComparisonOp = EOS_EComparisonOp::EOS_CO_EQUAL;
-    if( state.api.EOS_LobbySearch_SetParameter( state.scan, &filter ) != EOS_EResult::EOS_Success ) {
-        finish_scan( false );
-        return;
-    }
     state.list.busy = true;
-    EOS_LobbySearch_FindOptions find{};
-    find.ApiVersion = EOS_LOBBYSEARCH_FIND_API_LATEST;
-    find.LocalUserId = state.local;
-    state.api.EOS_LobbySearch_Find( state.scan, &find, nullptr, scanned );
+    if( !search_bucket( state.scan, game_bucket, scanned ) ) {
+        finish_scan( false );
+    }
 }
 
 // A private room still needs searchable metadata. EOS membership alone does

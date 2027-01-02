@@ -4,15 +4,31 @@
 
 #if defined(TILES) && defined(ENABLE_FP3D)
 #include <array>
+#include <optional>
+#include <string>
 #include <variant>
 #include <vector>
 
 #include "type_id.h"
+#include "coordinates.h"
 
 class avatar;
+class map;
 
 namespace fp3d_abilities
 {
+// Local UI state only. The simulation validates the actor and derives the weapon anew.
+struct mutation_aim {
+    trait_id id;
+    std::string name;
+    int range;
+};
+inline std::optional<mutation_aim> aimed_mutation;
+bool targeted_mutation( const trait_id &id );
+bool select_targeted_mutation( const trait_id &id, const std::string &name );
+std::string targeting_hint();
+bool fire_targeted_mutation( avatar &who, map &area, const trait_id &id, const tripoint_abs_ms &target );
+
 enum class bionic_control { power, weapon, fuel };
 inline constexpr std::array<int, 7> fuel_limits = { 100, 90, 70, 50, 30, 10, -1 };
 struct bionic_request {

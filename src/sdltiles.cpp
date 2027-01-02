@@ -11,6 +11,7 @@
 
 #include "fp3d_ui_language.h"
 #include "fp3d_spell_mode.h"
+#include "fp3d_abilities.h"
 #include "itype.h"
 #include "realtime_spell_choice.h"
 #include "scoped_rng.h"
@@ -31,6 +32,7 @@
 #include "fp3d_compositor.h"
 #include "fp3d_text_input.h"
 #include "fp3d_hud_layout.h"
+#include "fp3d_hud_transparency.h"
 #include "fp3d_placement.h"
 #include "fp3d_peer_scene.h"
 #include "fp3d_multiplayer.h"
@@ -308,6 +310,10 @@ static std::vector<fp3d_menu::title_button> title_buttons;
 static int title_sidebar_cells = 0;
 static SDL_Rect title_link_cells{};
 static SDL_FRect title_link_bounds{};
+static SDL_FRect directory_bounds{};
+static int directory_page = 0;
+static int directory_page_count = 1;
+static Uint64 directory_advance_at = 0;
 static bool title_link_input = false;
 static bool title_link_pressed = false;
 
@@ -880,6 +886,7 @@ static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y, i
 // the game. The room browser uses its own scrollable right-hand column.
 static void draw_eos_directory()
 {
+    directory_bounds = {};
     const auto &players = fp3d_eos::directory().players;
     // The animated title background can remain active behind other screens.
     if( !main_menu_demo_active || !title_link_input || !fp3d_eos::directory_requested() ||
@@ -903,14 +910,29 @@ static void draw_eos_directory()
     const int capacity = std::clamp( height / ( row * 3 ) - 1, 1, 10 );
     // Reserve one line while the first real membership snapshot is pending.
     const int pages = std::max( 1, ( count + capacity - 1 ) / capacity );
-    const int page = static_cast<int>( SDL_GetTicks() / 6000 % pages );
+    const auto now = SDL_GetTicks();
+    if( directory_page_count != pages ) {
+        directory_page_count = pages;
+        directory_page = std::min( directory_page, pages - 1 );
+        directory_advance_at = now + 6000;
+    } else if( now >= directory_advance_at ) {
+        directory_page = ( directory_page + 1 ) % pages;
+        directory_advance_at = now + 6000;
+    }
+    const int page = directory_page;
     const int first = page * capacity;
     const int end = std::min( count, first + capacity );
     const int w = cols * cell + pad * 2;
-    const int h = row * ( 1 + std::max( 1, end - first ) ) + pad * 2;
+    // Keep the wheel target under the cursor even on a short last page.
+    const int h = row * ( 1 + std::clamp( count, 1, capacity ) ) + pad * 2;
     const int x = width - pad - w;
     // Keep the title art above the roster and the footer links below it.
     const int y = std::clamp( height - h - 3 * row, pad, height / 2 );
+    float x1, y1, x2, y2;
+    if( pages > 1 && SDL_RenderCoordinatesToWindow( renderer.get(), x, y, &x1, &y1 ) &&
+        SDL_RenderCoordinatesToWindow( renderer.get(), x + w, y + h, &x2, &y2 ) ) {
+        directory_bounds = { x1, y1, x2 - x1, y2 - y1 };
+    }
     const SDL_Rect box{ x, y, w, h };
     SDL_BlendMode blend{};
     SDL_GetRenderDrawBlendMode( renderer.get(), &blend );
@@ -1909,6 +1931,12 @@ namespace style = world_panel_style;
 // Keep the world visible behind the log, status readouts and inventory.
 constexpr Uint8 log_alpha = 204; // 80% opaque
 
+static Uint8 background_alpha( Uint8 original )
+{
+    return fp3d_hud_transparency::background_alpha(
+               get_option<int>( fp3d_hud_transparency::option ), original );
+}
+
 static void color( style::rgb rgb, Uint8 alpha = 255 )
 {
     SDL_SetRenderDrawColor( renderer.get(), rgb.r, rgb.g, rgb.b, alpha );
@@ -1916,7 +1944,7 @@ static void color( style::rgb rgb, Uint8 alpha = 255 )
 
 static void surface( const SDL_Rect &box, bool border = true, Uint8 alpha = 232 )
 {
-    color( style::surface, alpha );
+    color( style::surface, background_alpha( alpha ) );
     RenderFillRectPixels( renderer.get(), &box );
     if( border ) {
         color( style::divider );
@@ -2069,13 +2097,10 @@ static void draw_realtime_panel_warnings()
         return;
     }
     const auto &hud = fp3d_compositor::hud_data();
-    if( hud.warnings.empty() ) {
-        return;
-    }
     const auto area = fp3d_compositor::viewport_pixels();
     const int columns = ( area[2] - 16 ) / font->width;
     int y = area[1] + 2;
-    for( const auto &line : fp3d_hud::warning_rows( hud, columns ) ) {
+    for( const auto &line : fp3d_hud::warning_rows( hud, columns, true ) ) {
         const int width = utf8_width( line ) * font->width;
         const int x = area[0] + ( area[2] - width ) / 2;
         geometry->rect( renderer, point( x - 5, y ), width + 10, font->height + 4,
@@ -2501,8 +2526,8 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 }
             }
             fp3d_hit_marker::draw( renderer.get(), frame, x, y, marker_now );
-        } else if( peer->aim_anchor && ( fp3d_spell_mode::selected || peer->steadiness || modern_reach::active() ) ) {
-            fp3d_aim_reticle::draw( renderer.get(), frame, fp3d_spell_mode::selected || modern_reach::active() ? 1.f : peer->steadiness,
+        } else if( peer->aim_anchor && ( fp3d_abilities::aimed_mutation || fp3d_spell_mode::selected || peer->steadiness || modern_reach::active() ) ) {
+            fp3d_aim_reticle::draw( renderer.get(), frame, fp3d_abilities::aimed_mutation || fp3d_spell_mode::selected || modern_reach::active() ? 1.f : peer->steadiness,
                                     SDL_FPoint{ peer->aim_anchor->first, peer->aim_anchor->second } );
         }
         if( !preview && !peer->death_tick && peer->aim_anchor ) {
@@ -2602,7 +2627,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             if( y + 5 * font->height > box.y + box.h ) {
                 break;
             }
-            line( effect.label, c_yellow );
+            line( effect.label, effect.is_hostile_alert() ? c_light_red : c_yellow );
         }
         if( peer->inspection && !peer->menu ) {
             for( const auto &detail : peer->inspection->lines ) {
@@ -2913,12 +2938,17 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             if( effect_y + effect_row_height > status_y - pad ) {
                 break;
             }
-            auto icon = effect_icons.find( effect.tile_id );
-            if( icon == effect_icons.end() ) {
-                icon = effect_icons.emplace( effect.tile_id,
-                                            fp3d_materials::hud_effect_icon( effect.tile_id ) ).first;
+            const bool alert = effect.is_hostile_alert();
+            SDL_Texture *icon = nullptr;
+            if( !alert ) {
+                auto cached = effect_icons.find( effect.tile_id );
+                if( cached == effect_icons.end() ) {
+                    cached = effect_icons.emplace( effect.tile_id,
+                                                   fp3d_materials::hud_effect_icon( effect.tile_id ) ).first;
+                }
+                icon = cached->second.get();
             }
-            if( !icon->second && !preview && effect.tile_id != "overlay_effect_stunned" &&
+            if( !alert && !icon && !preview && effect.tile_id != "overlay_effect_stunned" &&
                 effect.tile_id != "overlay_effect_downed" && effect.tile_id != "overlay_effect_disarmed" ) {
                 continue;
             }
@@ -2926,8 +2956,11 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             const SDL_Rect dest{ map_box.x + pad, effect_y, size, size };
             hud_paint::surface( { effects_box.x, effect_y, effects_box.w, effect_row_height },
                                 false, hud_paint::log_alpha );
-            if( icon->second ) {
-                RenderTexturePixels( renderer.get(), icon->second.get(), nullptr, &dest );
+            if( alert ) {
+                hud_paint::label( "!", point( dest.x + ( size - font->width ) / 2, effect_y ),
+                                  fp3d_ui_warning );
+            } else if( icon ) {
+                RenderTexturePixels( renderer.get(), icon, nullptr, &dest );
             } else {
                 SDL_SetRenderDrawColor( renderer.get(), 198, 58, 61, 255 );
                 RenderFillRectPixels( renderer.get(), &dest );
@@ -2936,7 +2969,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             if( available >= font->width ) {
                 hud_paint::label(
                     utf8_truncate( effect.label, available / font->width ),
-                    point( dest.x + size + pad, effect_y ), fp3d_ui_white );
+                    point( dest.x + size + pad, effect_y ), alert ? fp3d_ui_warning : fp3d_ui_white );
             }
             effect_y += effect_row_height;
         }
@@ -3096,7 +3129,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             SDL_Rect slot{ hotbar_x + ( held ? 0 : slot_size + held_gap + i * ( slot_size + slot_gap ) ),
                            hotbar_y, slot_size, slot_size };
             const bool active_slot = !held && i == hud.active_slot;
-            hud_paint::control( slot, active_slot, hud_paint::log_alpha );
+            hud_paint::control( slot, active_slot, hud_paint::background_alpha( hud_paint::log_alpha ) );
             if( held || i < static_cast<int>( hud.hotbar_icons.size() ) ) {
                 const auto &item = held ? hud.held_item_icon : hud.hotbar_icons[i];
                 if( !item.id.empty() ) {
@@ -3355,9 +3388,11 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
             if( message.color.is_bold() ) {
                 palette_index += color_loader<SDL_Color>::COLOR_NAMES_COUNT / 2;
             }
-            hud_paint::label(
-                utf8_truncate( message.text, ( log_box.w - 2 * pad ) / font->width ),
-                point( log_box.x + pad, y ), static_cast<unsigned char>( palette_index ) );
+            // Message types use the player's curses palette, including white,
+            // yellow and the dimmer history colours. Do not tint them as menu labels.
+            draw_string( *font, renderer, geometry,
+                         utf8_truncate( message.text, ( log_box.w - 2 * pad ) / font->width ),
+                         point( log_box.x + pad, y ), static_cast<unsigned char>( palette_index ) );
             y += font->height;
         }
         end_panel();
@@ -3412,7 +3447,7 @@ static void draw_fp3d_hud( const fp3d_multiplayer::peer_view *peer,
                 const SDL_Rect control{ x0, box.y + box.h - pad - font->height - pad / 2 - flight_height,
                                         ( box.w - 3 * pad ) / 2, font->height + pad / 2 };
                 const SDL_Rect devices{ control.x + control.w + pad, control.y, control.w, control.h };
-                const bool status_only = realtime && !peer && fp3d_compositor::view_3d();
+                const bool status_only = realtime && fp3d_compositor::view_3d();
                 hud_button( box, control, status_only ? fp3d_ui::text( "Status", "状态" ) :
                             car.controlling ? fp3d_ui::text( "Control", "控制" ) : fp3d_ui::text( "Drive", "驾驶" ),
                             fp3d_hud::command::vehicle_control );
@@ -3721,7 +3756,9 @@ fp3d_hud_layout::preview fp3d_hud_layout::render_preview( const layout &draft )
             { text( "Left leg", "左腿" ), 58, 100, c_yellow },
             { text( "Right leg", "右腿" ), 92, 100, c_green }
         };
-        hud.effect_icons = { { "overlay_effect_bleed", text( "Minor bleeding", "轻微出血" ) } };
+        hud.effect_icons = { fp3d_hud::data::effect_icon::hostile(),
+            { "overlay_effect_bleed", text( "Minor bleeding", "轻微出血" ) }
+        };
         hud.messages = {
             { text( "07:30  You pick up a flashlight.", "07:30  你捡起一支手电筒。" ), c_white },
             { text( "07:31  You hear footsteps nearby.", "07:31  你听见附近的脚步声。" ), c_yellow }
@@ -5922,6 +5959,15 @@ static void CheckMessages( bool defer_panel_present = false
 #if defined(ENABLE_FP3D)
     if( fp3d_multiplayer::session_phase() != fp3d_multiplayer::phase::lobby ) {
         fp3d_multiplayer::tick();
+    } else if( fp3d_multiplayer::view().host && !fp3d_multiplayer::view().code.empty() ) {
+        // Nested world creation, including mod selection and naming, blocks the
+        // lobby loop. Keep both direct connections and EOS members alive.
+        static Uint64 next_lobby_tick = 0;
+        const Uint64 now = SDL_GetTicks();
+        if( now >= next_lobby_tick ) {
+            next_lobby_tick = now + 33;
+            fp3d_multiplayer::tick();
+        }
     } else if( guest_frame_wait || ( fp3d_multiplayer::chat::active() && inputdelay > 0 && inputdelay <= 16 ) ) {
         // An admitted guest still runs the lobby input loop. Service the wire
         // during its short frame wait without drawing or dispatching game actions.
@@ -6414,6 +6460,18 @@ static void CheckMessages( bool defer_panel_present = false
         if( ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
             title_link_pressed = false;
         }
+        if( main_menu_demo_active && title_link_input && ev.type == SDL_EVENT_MOUSE_WHEEL &&
+            ev.wheel.y != 0 && directory_page_count > 1 ) {
+            const SDL_FPoint cursor{ ev.wheel.mouse_x, ev.wheel.mouse_y };
+            if( SDL_PointInRectFloat( &cursor, &directory_bounds ) ) {
+                const bool up = ( ev.wheel.y > 0 ) != ( ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED );
+                directory_page = ( directory_page + directory_page_count + ( up ? -1 : 1 ) ) %
+                                 directory_page_count;
+                directory_advance_at = SDL_GetTicks() + 15000;
+                needupdate = true;
+                continue;
+            }
+        }
         if( main_menu_demo_active && title_link_input &&
             ( ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
             ev.button.button == SDL_BUTTON_LEFT ) {
@@ -6577,7 +6635,7 @@ static void CheckMessages( bool defer_panel_present = false
                                              ( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() );
                 const auto bindings = camera_relative ?
                                       fp3d_input::context() : fp3d_input::modern_2d_context();
-                if( key == SDLK_X && !realtime_panel_open && fp3d_spell_mode::selected &&
+                if( key == SDLK_X && !realtime_panel_open && ( fp3d_spell_mode::selected || fp3d_abilities::aimed_mutation ) &&
                     !( ev.key.mod & ( SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI ) ) ) {
                     realtime->cancel_pressed = true;
                     break;

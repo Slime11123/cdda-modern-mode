@@ -10415,6 +10415,65 @@ TEST_CASE( "fp3d_overhead_faded_vehicle_roof_does_not_intercept_picking", "[fp3d
     CHECK( actor->creature_entity_id == npc.creature_entity_id );
 }
 
+TEST_CASE( "fp3d_drag_offsets_move_only_the_furniture_and_its_contents", "[fp3d][mp_furniture]" )
+{
+    using namespace fp3d_gpu_world_qa;
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 3, 4, 0 );
+    scene.geometry_generation = 1;
+    auto &tile = scene.cells.emplace_back();
+    tile.position = scene.origin;
+    tile.terrain = "t_floor";
+    tile.furniture = fp3d_furniture::describe( "f_table" );
+    REQUIRE( tile.furniture );
+    auto &item = scene.sprites.emplace_back();
+    item.position = tile.position;
+    item.kind = fp3d_snapshot::sprite_kind::item;
+    item.id = "apple";
+    item.height = .5f;
+    item.elevation = 1.25f;
+    const auto view = fp3d_camera::orbit_pose( {}, 0, 0 );
+    terrain_index index( true, true );
+    const auto render = [&]() {
+        return prepare( scene, view, true, 512, 512, true, false, false, false,
+                        nullptr, nullptr, &index );
+    };
+    REQUIRE( render() );
+    // Reuse the same terrain cache as the stationary frame.
+    for( const float x : { -.75f, -.25f } ) {
+        scene.dragged_furniture = { { tile.position, { x, .25f } } };
+        const auto world = render();
+        REQUIRE( world );
+        bool table = false;
+        bool apple = false;
+        bool floor = false;
+        // Static batches may point into a resident page with a different
+        // origin. Inspect only submitted draws and apply the GPU's translation.
+        for( const auto &draw : world->batches ) {
+            const auto &stream = draw.resident ? world->resident_instances : world->instances;
+            const auto origin = draw.resident ? world->resident_to_scene : std::array<float, 3>{};
+            const size_t prefix = draw.resident && world->resident_pages ? world->resident_pages->size() : 0;
+            for( Uint32 n = 0; n < draw.instance_count; ++n ) {
+                const size_t i = draw.first_instance + n;
+                const auto &instance = i < prefix ? world->resident_pages->at( i ) : stream.at( i - prefix );
+                const auto &pos = instance.offset;
+                const auto px = pos[0] + origin[0];
+                const auto py = pos[1] + origin[1];
+                const auto pz = pos[2] + origin[2];
+                if( px == Approx( x ) && pz == Approx( .25f ) ) {
+                    table |= py == Approx( 0.f );
+                    apple |= py == Approx( 1.25f );
+                } else if( px == Approx( 0.f ) && pz == Approx( 0.f ) ) {
+                    floor = true;
+                }
+            }
+        }
+        CHECK( table );
+        CHECK( apple );
+        CHECK( floor );
+    }
+}
+
 TEST_CASE( "fp3d_overhead_open_contents_fade_and_pointer_stays_on_avatar_storey",
            "[fp3d][overhead][open_structure]" )
 {
