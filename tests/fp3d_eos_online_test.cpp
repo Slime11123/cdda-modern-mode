@@ -142,6 +142,46 @@ TEST_CASE( "eos_and_direct_motion_use_the_same_delivery_rules", "[eos_lobby][mp_
     CHECK( room_save_label( std::string( 383, 'a' ) + "中" ) == std::string( 383, 'a' ) );
 }
 
+TEST_CASE( "slow_motion_recovers_per_peer_without_rejoining", "[mp_hybrid][eos_lobby]" )
+{
+    using namespace fp3d_net;
+    namespace transport = fp3d_net::motion_link;
+    transport::link slow, other;
+    slow.confirmed = other.confirmed = transport::clock::now();
+    slow.rtt = 509;
+    other.rtt = 59;
+    slow.echoed = 1;
+    slow.update_route( 60, 1, 0 );
+    ++slow.echoed;
+    slow.update_route( 60, 1, 0 );
+    REQUIRE( slow.send_motion() ); // polling a single heartbeat does not count twice
+    slow.update_route( 60, 2, 0 );
+    CHECK_FALSE( slow.send_motion() );
+    CHECK( slow.active() );
+    CHECK( other.send_motion() );
+    traffic stats;
+    transport::statistics( slow, stats );
+    CHECK( stats.prefer_reliable );
+    CHECK( stats.udp_rtt == 509 );
+    // Selection affects outbound traffic only. The other end can recover first.
+    slow.inbox.push_back( { fast_kind::players, 23, "pose" } );
+    CHECK( transport::receive( slow, false ) );
+    SECTION( "real-time probes recover" ) {
+        slow.rtt = 70;
+        slow.update_route( 60, 2, 0 );
+    }
+    SECTION( "both channels slow" ) {
+        slow.update_route( 510, 3, 0 );
+    }
+    SECTION( "reliable heartbeat timeout" ) {
+        slow.update_route( -1, 0, 0 );
+    }
+    SECTION( "bulk data in flight" ) {
+        slow.update_route( 60, 2, 70000 );
+    }
+    CHECK( slow.send_motion() );
+}
+
 TEST_CASE( "eos_room_list_tracks_the_selected_room_by_code", "[eos_lobby][mp_rooms]" )
 {
     using namespace fp3d_eos;

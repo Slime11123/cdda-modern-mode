@@ -79,7 +79,16 @@ class admission_server
         realtime::native_player_simulation &authority;
         realtime::game_session &session;
         std::uint64_t next_endpoint = 2;
-        bool save_guest( active_guest &guest, realtime::pending_game_save *pending = nullptr );
+        // The live room may be ahead of its last committed map. Keep departed
+        // inventories in that same timeline until the next world save succeeds.
+        struct offline_guest {
+            character_record record;
+            std::string snapshot;
+        };
+        std::map<std::string, offline_guest> departures;
+        std::string character_list( const WORLD &world, const std::string &owner ) const;
+        bool save_guest( active_guest &guest, realtime::pending_game_save *pending = nullptr,
+                         std::string *snapshot = nullptr );
         void publish( active_guest &viewer, const std::string &key );
         void publish_roster();
         void run_host_commands();
@@ -169,6 +178,8 @@ class admission_client
         std::chrono::steady_clock::time_point retry_at;
         std::chrono::steady_clock::time_point retry_until;
         void lost_transport();
+        std::chrono::steady_clock::time_point next_resync{};
+        bool resync_needed = false;
         bool retry_transport();
         void remember_room();
         bool running_program = false;

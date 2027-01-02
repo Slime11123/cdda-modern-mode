@@ -2930,8 +2930,7 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     REQUIRE( wait_for( [] { return view().error == issue::closed; }, 10s ) );
 }
 
-// Run with one host and four separate guest profiles over loopback.
-TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
+static void room_checkpoint_session( bool rejoin )
 {
     using namespace fp3d_multiplayer;
     using namespace std::chrono_literals;
@@ -2954,7 +2953,8 @@ TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
 
     const std::vector<mod_id> mods{ mod_id( "dda" ), mod_id( "test_data" ) };
     select_method( method::ip );
-    fp3d_lan::configure( { false, 0, {} } );
+    const auto udp_port = static_cast<std::uint16_t>( std::stoi( port ) );
+    fp3d_lan::configure( { rejoin, udp_port, {} } );
     fp3d_lan::set_identity_directory( PATH_INFO::user_dir_path().get_unrelative_path() );
     const on_out_of_scope cleanup( [] { fp3d_multiplayer::stop(); } );
     const auto wait_for = [&]( const auto &ready, auto timeout ) {
@@ -2968,6 +2968,7 @@ TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
         }
         return false;
     };
+    const size_t members = rejoin ? 3 : 5;
     if( role == "host" ) {
         REQUIRE( world_generator->active_world );
         WORLD &world = *world_generator->active_world;
@@ -3003,7 +3004,8 @@ TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
         sim.step( 50ms, {} );
         server.initialize( sim.snapshot( realtime::player_id{ 1 }, {} ) );
         REQUIRE( server.initialized() );
-        REQUIRE( wait_for( [] { return view().members.size() == 5; }, 90s ) );
+        REQUIRE( wait_for( [&] { return view().members.size() == members; }, 90s ) );
+        character_record visitor;
         int id = 0;
         for( const auto &member : view().members ) {
             if( member.host ) {
@@ -3025,6 +3027,9 @@ TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
             record.y = guest.pos_abs().y() + 0.5;
             record.z = guest.posz();
             REQUIRE( store_character( world.folder_path(), record, &guest, scenario::generic()->ident().str() ) );
+            if( member.name == "visitor" ) {
+                visitor = record;
+            }
         }
         realtime::fixed_step_scheduler scheduler;
         auto previous_frame = test_clock::now();
@@ -3040,6 +3045,45 @@ TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
             session.receive_events();
             server.service();
         };
+        if( rejoin ) {
+            REQUIRE_FALSE( visitor.id.empty() );
+            const auto read_visitor = [&]( bool committed ) {
+                const auto saved = guest_character( world.folder_path(), visitor.world, visitor.owner, visitor.id );
+                REQUIRE( saved );
+                avatar body;
+                std::string sc;
+                REQUIRE( restore_guest( world.folder_path(), *saved, body, sc ) );
+                CHECK( ( body.maybe_get_value( "departure_test" ) != nullptr ) == committed );
+            };
+            int stage = 0;
+            REQUIRE( wait_for( [&] {
+                advance();
+                const auto checkpoint = server.checkpoint_changes( false );
+                REQUIRE_FALSE( checkpoint.has_value() );
+                const auto &guests = realtime::online_guests();
+                if( guests.size() == 2 && ( stage == 0 || stage == 2 ) ) {
+                    for( const auto &entry : guests ) {
+                        auto &body = *entry.second;
+                        if( body.getID().get_value() == visitor.native_id ) {
+                            if( stage == 0 ) {
+                                body.set_value( "departure_test", "yes" );
+                            } else {
+                                REQUIRE( body.maybe_get_value( "departure_test" ) );
+                            }
+                            ++stage;
+                        }
+                    }
+                } else if( stage == 1 && guests.size() == 1 ) {
+                    read_visitor( false );
+                    ++stage;
+                }
+                return stage == 3 && guests.empty();
+            }, 45s ) );
+            read_visitor( false );
+            REQUIRE( g->save() );
+            read_visitor( true );
+            return;
+        }
         REQUIRE( wait_for( [&] {
             advance();
             return realtime::online_guests().size() == 4;
@@ -3099,40 +3143,79 @@ TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
         }, 60s ) );
         return;
     }
-    admission_client client;
-    fp3d_multiplayer::join( "127.0.0.1:" + port, role );
-    const auto receive = [&]( const auto &ready ) {
-        const bool arrived = wait_for( [&] {
-            client.service();
-            return ready() || client.failed || !client.error.empty();
-        }, 90s );
-        CAPTURE( client.error, client.failed, static_cast<int>( view().error ) );
-        REQUIRE( arrived );
-        REQUIRE( ready() );
-    };
-    receive( [&] { return client.can_join(); } );
-    REQUIRE( client.request() );
-    receive( [&] { return client.choosing; } );
-    REQUIRE( client.characters.size() == 1 );
-    REQUIRE( client.characters.front().name == role );
-    {
-        WORLD temporary( "guest-test" );
-        std::string missing;
-        REQUIRE( client.configure( temporary, [] { return true; }, missing ) == join_check::ready );
+    std::string previous_id;
+    for( int pass = 0; pass < ( rejoin && role == "visitor" ? 2 : 1 ); ++pass ) {
+        admission_client client;
+        fp3d_multiplayer::join( "127.0.0.1:" + port, role );
+        const auto receive = [&]( const auto &ready ) {
+            const bool arrived = wait_for( [&] {
+                client.service();
+                return ready() || client.failed || !client.error.empty();
+            }, 90s );
+            CAPTURE( client.error, client.failed, static_cast<int>( view().error ) );
+            REQUIRE( arrived );
+            REQUIRE( ready() );
+        };
+        receive( [&] { return client.can_join(); } );
+        REQUIRE( client.request() );
+        receive( [&] { return client.choosing; } );
+        REQUIRE( client.characters.size() == 1 );
+        REQUIRE( client.characters.front().name == role );
+        {
+            WORLD temporary( "guest-test" );
+            std::string missing;
+            REQUIRE( client.configure( temporary, [] { return true; }, missing ) == join_check::ready );
+        }
+        restore_on_out_of_scope restore_world( world_generator->active_world );
+        world_generator->active_world = nullptr;
+        REQUIRE( client.enter( client.characters.front().id ) );
+        auto &screen = client.world_view;
+        if( rejoin ) {
+            receive( [&] { return !client.admitted.id.empty() && !screen.players.empty() &&
+                           !screen.terrain.cells.empty(); } );
+            if( pass ) {
+                CHECK( previous_id == client.admitted.id );
+            }
+            previous_id = client.admitted.id;
+            // Both guests see the other before the visitor leaves. The observer
+            // stays until the visitor has left, rejoined, and left again.
+            receive( [&] { return screen.players.size() == members; } );
+            if( role == "observer" ) {
+                receive( [&] { return screen.players.size() == members - 1; } );
+                receive( [&] { return screen.players.size() == members; } );
+                receive( [&] { return screen.players.size() == members - 1; } );
+            } else {
+                const auto until = test_clock::now() + 500ms;
+                receive( [&] { return test_clock::now() >= until; } );
+            }
+            fp3d_multiplayer::leave();
+            if( !pass && role == "visitor" ) {
+                std::this_thread::sleep_for( 1s );
+            }
+        } else {
+            receive( [&] { return !client.admitted.id.empty() && screen.players.size() == 5 &&
+                                  !screen.terrain.cells.empty(); } );
+            const auto first = screen.tick;
+            receive( [&] { return screen.tick >= first + 1410; } );
+            CHECK( screen.players.size() == 5 );
+            std::cout << role << " received ticks " << first << " to " << screen.tick << std::endl;
+        }
+        CHECK( std::any_of( screen.terrain.cells.begin(), screen.terrain.cells.end(), []( const auto &entry ) {
+            return entry.second.item == "m1911" && entry.second.item_variant == "m1911_MEU";
+        } ) );
     }
-    restore_on_out_of_scope restore_world( world_generator->active_world );
-    world_generator->active_world = nullptr;
-    REQUIRE( client.enter( client.characters.front().id ) );
-    auto &screen = client.world_view;
-    receive( [&] { return !client.admitted.id.empty() && screen.players.size() == 5 &&
-                          !screen.terrain.cells.empty(); } );
-    const auto first = screen.tick;
-    receive( [&] { return screen.tick >= first + 1410; } );
-    CHECK( screen.players.size() == 5 );
-    CHECK( std::any_of( screen.terrain.cells.begin(), screen.terrain.cells.end(), []( const auto &entry ) {
-        return entry.second.item == "m1911" && entry.second.item_variant == "m1911_MEU";
-    } ) );
-    std::cout << role << " received ticks " << first << " to " << screen.tick << std::endl;
+}
+
+// Run with one host and four separate guest profiles over loopback.
+TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
+{
+    room_checkpoint_session( false );
+}
+
+// CDDA_ROOM_TEST_ROLE=host, visitor and observer, separate --user-dir roots.
+TEST_CASE( "guest_rejoins_before_world_checkpoint", "[.mp_rejoin]" )
+{
+    room_checkpoint_session( true );
 }
 
 TEST_CASE( "window_title_distinguishes_menu_and_single_player", "[window_status]" )

@@ -50,10 +50,12 @@ bool store_character( const cata_path &world_dir, character_record &record,
                       const avatar *guest = nullptr, const std::string &scenario_name = {},
                       fp3d_inventory::hotbar *bar = nullptr,
                       realtime::pending_game_save *pending = nullptr,
-                      const realtime::guest_work_checkpoint *work = nullptr );
+                      const realtime::guest_work_checkpoint *work = nullptr,
+                      std::string *snapshot = nullptr );
 bool restore_guest( const cata_path &dir, const character_record &record, avatar &guest,
                     std::string &scenario_name, fp3d_inventory::hotbar *bar = nullptr,
-                    realtime::guest_work_checkpoint *work = nullptr );
+                    realtime::guest_work_checkpoint *work = nullptr,
+                    const std::string *snapshot = nullptr );
 bool save_host_character( const cata_path &world_dir, const avatar &who, double heading,
                           realtime::pending_game_save *pending = nullptr );
 }

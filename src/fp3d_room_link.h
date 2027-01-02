@@ -49,11 +49,17 @@ struct link {
     std::deque<fp3d_net::fast_message> inbox;
     clock::time_point next{}, confirmed{}, arrival{}, sample = clock::now();
     int rtt = -1, frames = 0, hz = 0;
+    clock::time_point last_pump{};
+    int max_gap_ms = 0, pump_gap_ms = 0;
     std::uint64_t reliable_up = 0, reliable_down = 0;
     std::uint64_t up = 0, down = 0, old_up = 0, old_down = 0;
     int up_rate = 0, down_rate = 0;
     double jitter = 0;
     std::bitset<128> history;
+    std::uint32_t checked_pong = 0;
+    std::uint64_t slow_echo = 0;
+    bool prefer_reliable = false;
+
     bool active() const {
         if( confirmed == clock::time_point{} ) {
             return false;
@@ -64,6 +70,32 @@ struct link {
                              std::chrono::milliseconds( std::clamp( 2 * rtt + 4 * static_cast<int>( jitter ),
                                                      275, 1000 ) ) : std::chrono::milliseconds( 1400 );
         return clock::now() - confirmed < timeout;
+    }
+
+    // A slow but responsive motion channel never reaches the loss timeout.
+    // Compare distinct heartbeat replies and fresh motion echoes, per peer.
+    // Keep receiving and probing both ways, including during asymmetric recovery.
+    void update_route( int reliable_ms, std::uint32_t pong, size_t pending ) {
+        if( !pong || reliable_ms < 0 || pending > 65536 || !active() ||
+            rtt <= 250 || reliable_ms + 100 >= rtt ) {
+            checked_pong = pong;
+            slow_echo = 0;
+            prefer_reliable = false;
+        } else if( checked_pong != pong ) {
+            checked_pong = pong;
+            if( !prefer_reliable ) {
+                if( rtt >= 400 && reliable_ms <= 200 ) {
+                    prefer_reliable = slow_echo && slow_echo != echoed;
+                    slow_echo = echoed;
+                } else {
+                    slow_echo = 0;
+                }
+            }
+        }
+    }
+
+    bool send_motion() const {
+        return !prefer_reliable && active();
     }
 };
 
@@ -207,7 +239,13 @@ inline bool correction_ready( const link &f )
 
 inline void sample_rates( link &f, clock::time_point now )
 {
+    if( f.last_pump != clock::time_point{} ) {
+        const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>( now - f.last_pump );
+        f.max_gap_ms = std::max( f.max_gap_ms, static_cast<int>( gap.count() ) );
+    }
+    f.last_pump = now;
     if( now - f.sample >= 1s ) {
+        f.pump_gap_ms = std::exchange( f.max_gap_ms, 0 );
         const double sec = std::chrono::duration<double>( now - f.sample ).count();
         f.up_rate = static_cast<int>( ( f.up + f.reliable_up - f.old_up ) / sec );
         f.down_rate = static_cast<int>( ( f.down + f.reliable_down - f.old_down ) / sec );
@@ -223,6 +261,7 @@ inline void statistics( const link &f, traffic &data )
 {
     data.hybrid = f.active();
     data.udp_rtt = f.rtt;
+    data.prefer_reliable = data.hybrid && f.prefer_reliable;
     data.jitter = f.jitter;
     data.udp_bytes = f.up + f.down;
     data.wire_bytes = f.reliable_up + f.reliable_down + data.udp_bytes;
@@ -234,6 +273,7 @@ inline void statistics( const link &f, traffic &data )
     data.loss = count > grace ? 100. * ( count - grace - ( f.history >> grace ).count() ) /
                 ( count - grace ) : 0;
     data.sync_hz = f.hz;
+    data.pump_gap_ms = f.pump_gap_ms;
 }
 } // namespace motion_link
 } // namespace fp3d_net

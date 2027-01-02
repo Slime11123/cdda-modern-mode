@@ -8757,6 +8757,15 @@ class panel : public cataimgui::window
                 ImGui::TextWrapped( fp3d_ui::text( "Reliable queue %.1f KiB", "可靠发送队列 %.1f KiB" ),
                                     data.tcp_pending / 1024.0 );
                 if( data.hybrid ) {
+                    if( data.reliable_rtt >= 0 && ( data.prefer_reliable || data.udp_rtt >= 250 ||
+                                                   data.reliable_rtt >= 250 ) ) {
+                        ImGui::TextWrapped( fp3d_ui::text( "Motion %d ms, reliable %d ms",
+                                            "实时 %d ms，可靠 %d ms" ), data.udp_rtt, data.reliable_rtt );
+                    }
+                    if( data.prefer_reliable ) {
+                        ImGui::TextWrapped( "%s", fp3d_ui::text( "Sending movement over reliable channel",
+                                            "移动暂用可靠通道发送" ) );
+                    }
                     ImGui::TextWrapped( fp3d_ui::text( "Motion loss %.1f%%   Jitter %.1f ms",
                                         "实时丢包 %.1f%%   抖动 %.1f ms" ), data.loss, data.jitter );
                 } else {
@@ -8771,6 +8780,18 @@ class panel : public cataimgui::window
                                          fp3d_ui::text( "Testing motion channel…", "正在检测实时通道…" ) :
                                          fp3d_ui::text( "No motion response, retrying", "实时通道未收到回应，正在重试" );
                     ImGui::TextWrapped( "%s", reason );
+                }
+                if( data.eos_relayed ) {
+                    ImGui::TextWrapped( "%s", *data.eos_relayed ?
+                                        fp3d_ui::text( "EOS relay", "EOS 中继" ) :
+                                        fp3d_ui::text( "EOS direct", "EOS 直连" ) );
+                }
+                if( data.tcp_rtt >= 0 ) {
+                    ImGui::TextWrapped( fp3d_ui::text( "TCP RTT %d ms", "TCP 往返 %d ms" ), data.tcp_rtt );
+                }
+                if( data.pump_gap_ms >= 120 ) {
+                    ImGui::TextWrapped( fp3d_ui::text( "Local network update gap %d ms",
+                                        "本机网络更新间隔峰值 %d ms" ), data.pump_gap_ms );
                 }
                 if( data.datagrams ) {
                     ImGui::TextWrapped( fp3d_ui::text( "Incoming probe loss %.1f%% (%d/%d)",

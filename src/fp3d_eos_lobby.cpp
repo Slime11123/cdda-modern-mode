@@ -192,11 +192,20 @@ namespace
 struct sdk_api {
 #define DECLARE(fn) decltype( &::fn ) fn = nullptr;
     EOS_APIS(DECLARE)
+    DECLARE( EOS_P2P_AddNotifyPeerConnectionEstablished )
+    DECLARE( EOS_P2P_RemoveNotifyPeerConnectionEstablished )
 #undef DECLARE
     bool load( SDL_SharedObject *module ) {
 #define LOAD(fn) fn = reinterpret_cast<decltype( fn )>( SDL_LoadFunction( module, #fn ) ); if( !fn ) { return false; }
         EOS_APIS(LOAD)
 #undef LOAD
+        // Connection diagnostics are optional. Older runtimes can still play.
+        EOS_P2P_AddNotifyPeerConnectionEstablished =
+            reinterpret_cast<decltype( EOS_P2P_AddNotifyPeerConnectionEstablished )>(
+                SDL_LoadFunction( module, "EOS_P2P_AddNotifyPeerConnectionEstablished" ) );
+        EOS_P2P_RemoveNotifyPeerConnectionEstablished =
+            reinterpret_cast<decltype( EOS_P2P_RemoveNotifyPeerConnectionEstablished )>(
+                SDL_LoadFunction( module, "EOS_P2P_RemoveNotifyPeerConnectionEstablished" ) );
         return true;
     }
 };
@@ -241,6 +250,7 @@ struct game_peer {
     std::string pending_packet;
     std::string sent_save;
     motion::link fast;
+    std::optional<bool> relayed;
     std::chrono::steady_clock::time_point next_probe{};
     std::uint32_t sent_probes = 0;
     bool failed = false;
@@ -273,10 +283,15 @@ struct environment {
     EOS_HLobby lobby = nullptr;
     EOS_HP2P p2p = nullptr;
     EOS_NotificationId requests = EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId established = EOS_INVALID_NOTIFICATIONID;
     EOS_NotificationId updates = EOS_INVALID_NOTIFICATIONID;
     EOS_NotificationId changes = EOS_INVALID_NOTIFICATIONID;
 
     void unsubscribe() {
+        if( established != EOS_INVALID_NOTIFICATIONID ) {
+            api.EOS_P2P_RemoveNotifyPeerConnectionEstablished( p2p, established );
+            established = EOS_INVALID_NOTIFICATIONID;
+        }
         if( requests != EOS_INVALID_NOTIFICATIONID ) {
             api.EOS_P2P_RemoveNotifyPeerConnectionRequest( p2p, requests );
             requests = EOS_INVALID_NOTIFICATIONID;
@@ -483,6 +498,26 @@ void EOS_CALL incoming_peer( const EOS_P2P_OnIncomingConnectionRequestInfo *requ
     }
 }
 
+void EOS_CALL connection_established( const EOS_P2P_OnPeerConnectionEstablishedInfo *info )
+{
+    if( state.id.empty() || info->LocalUserId != state.local || !info->SocketId ||
+        std::strncmp( info->SocketId->SocketName, game_socket.SocketName,
+                      sizeof( game_socket.SocketName ) ) != 0 ) {
+        return;
+    }
+    const auto it = state.peers.find( info->RemoteUserId );
+    if( it == state.peers.end() || it->second.failed ) {
+        return;
+    }
+    using network = EOS_ENetworkConnectionType;
+    if( info->NetworkType == network::EOS_NCT_DirectConnection ||
+        info->NetworkType == network::EOS_NCT_RelayedConnection ) {
+        it->second.relayed = info->NetworkType == network::EOS_NCT_RelayedConnection;
+    } else {
+        it->second.relayed.reset();
+    }
+}
+
 void refresh_membership( EOS_LobbyId id )
 {
     if( id && state.id == id ) {
@@ -522,6 +557,15 @@ void EOS_CALL member_changed( const EOS_Lobby_LobbyMemberStatusReceivedCallbackI
 bool subscribe()
 {
     state.unsubscribe();
+    if( state.api.EOS_P2P_AddNotifyPeerConnectionEstablished &&
+        state.api.EOS_P2P_RemoveNotifyPeerConnectionEstablished ) {
+        EOS_P2P_AddNotifyPeerConnectionEstablishedOptions route{};
+        route.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONESTABLISHED_API_LATEST;
+        route.LocalUserId = state.local;
+        route.SocketId = &game_socket;
+        state.established = state.api.EOS_P2P_AddNotifyPeerConnectionEstablished(
+                                state.p2p, &route, nullptr, connection_established );
+    }
     EOS_P2P_AddNotifyPeerConnectionRequestOptions request{};
     request.ApiVersion = EOS_P2P_ADDNOTIFYPEERCONNECTIONREQUEST_API_LATEST;
     request.LocalUserId = state.local;
@@ -868,6 +912,8 @@ void pump_peers()
         const auto now = std::chrono::steady_clock::now();
         auto &fast = peer.fast;
         motion::sample_rates( fast, now );
+        fast.update_route( peer.channel.latency_ms(), peer.channel.last_pong(),
+                           peer.channel.queued_bytes() + peer.pending_packet.size() );
         if( !fast.active() ) {
             fast.inbox.clear();
         }
@@ -1303,7 +1349,7 @@ bool send_message( const std::string &key, fp3d_net::kind type, const std::strin
     if( !peer || !peer->channel.enqueue( type, data ) ) {
         return false;
     }
-    if( type == fp3d_net::kind::poses && !peer->fast.active() ) {
+    if( type == fp3d_net::kind::poses && !peer->fast.send_motion() ) {
         ++peer->fast.frames;
     }
     const int budget = peer->channel.prompt_fragments();
@@ -1324,7 +1370,7 @@ bool send_fast( const std::string &key, fp3d_net::fast_kind type, std::uint64_t 
 {
     EOS_ProductUserId id = nullptr;
     auto *peer = lookup_peer( key, &id );
-    return peer && peer->fast.active() && !data.empty() && motion::allowed( current.host, type, data ) &&
+    return peer && peer->fast.send_motion() && !data.empty() && motion::allowed( current.host, type, data ) &&
            transmit_motion( id, *peer, type, tick, data );
 }
 
@@ -1352,7 +1398,7 @@ std::optional<fp3d_net::message> receive_message( const std::string &key, bool c
         }
         return std::nullopt;
     }
-    if( msg && msg->type == fp3d_net::kind::poses && !peer->fast.active() ) {
+    if( msg && msg->type == fp3d_net::kind::poses && !peer->fast.send_motion() ) {
         ++peer->fast.frames;
     }
     return msg;
@@ -1365,6 +1411,8 @@ fp3d_net::traffic traffic_stats( const std::string &key )
         return {};
     }
     auto data = link->channel.statistics();
+    data.reliable_rtt = link->channel.latency_ms();
+    data.eos_relayed = link->relayed;
     motion::statistics( link->fast, data );
     data.tcp_pending = link->channel.queued_bytes() + link->pending_packet.size();
     using fallback = fp3d_net::traffic::fallback;
@@ -1378,7 +1426,7 @@ int latency_ms( const std::string &key )
     if( !peer ) {
         return -1;
     }
-    return peer->fast.active() ? peer->fast.rtt : peer->channel.latency_ms();
+    return peer->fast.send_motion() ? peer->fast.rtt : peer->channel.latency_ms();
 }
 
 bool kick( const std::string &connection )

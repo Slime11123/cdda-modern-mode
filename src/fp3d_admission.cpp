@@ -31,6 +31,7 @@
 #include "realtime_modal_input.h"
 #include "character_id.h"
 #include "crash.h"
+#include "debug.h"
 #include "fp3d_guest.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_abilities.h"
@@ -59,6 +60,7 @@
 #include "mod_manager.h"
 #include "options.h"
 #include "realtime_session.h"
+#include "realtime_game_save.h"
 #include "weapon_mode.h"
 #include "realtime_regions.h"
 #include "realtime_corpse_work.h"
@@ -218,14 +220,26 @@ bool matching_rules( const JsonObject &obj, const std::string &digest )
            obj.get_string( "rules", "" ) == digest;
 }
 
-std::string character_list( const WORLD &world, const std::string &owner, const std::string &digest )
+} // namespace
+
+std::string admission_server::character_list( const WORLD &world, const std::string &owner ) const
 {
-    const auto records = guest_characters( world.folder_path(), world_id(), owner );
+    auto records = guest_characters( world.folder_path(), world_id(), owner );
+    for( auto &record : records ) {
+        const auto it = departures.find( record.id );
+        if( it != departures.end() && it->second.record.owner == owner &&
+            it->second.record.native_id == record.native_id ) {
+            record = it->second.record;
+        }
+    }
+    std::stable_sort( records.begin(), records.end(), []( const auto &a, const auto &b ) {
+        return a.last_played > b.last_played;
+    } );
     std::ostringstream buffer;
     JsonOut out( buffer );
     out.start_object();
     out.member( "world", world_id() );
-    write_rules( out, digest );
+    write_rules( out, rules_digest );
     out.member( "mods", world.active_mod_order );
     out.member( "mod_sync", 1 );
     out.member( "options" );
@@ -261,7 +275,6 @@ std::string character_list( const WORLD &world, const std::string &owner, const 
     out.end_array();
     out.end_object();
     return buffer.str();
-}
 }
 
 void admission_server::initialize( const realtime::world_snapshot &snapshot )
@@ -347,6 +360,7 @@ struct admission_server::active_guest {
     fp3d_inventory::slot_icon last_held;
     std::uint64_t last_speed_offer = 0;
     bool announced = false;
+    bool awaiting_receipt = true;
     std::string last_roster;
 };
 
@@ -476,7 +490,8 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
         }
     };
     const auto tick = authority.time().tick.value;
-    const bool hybrid = fp3d_multiplayer::hybrid( key );
+    const auto link = fp3d_multiplayer::traffic_stats( key );
+    const bool hybrid = link.hybrid && !link.prefer_reliable;
     // A wall-clock deadline can fall just after a simulation step. Don't
     // skip that tick or consume the next tick's slot on a redraw.
     const bool fresh_motion = hybrid && tick > viewer.fast_tick;
@@ -496,7 +511,6 @@ void admission_server::publish( active_guest &viewer, const std::string &key )
     auto cars = chassis_motion( *viewer.player, area, viewer.terrain );
     if( fresh_motion ) {
         using namespace fp3d_net;
-        const auto link = fp3d_multiplayer::traffic_stats( key );
         const bool pressure = link.loss >= 5 || link.jitter > 35 || link.tcp_pending > 65536;
         const auto pos = viewer.player->pos_abs();
         motion_batch players;
@@ -1282,7 +1296,6 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
         }
     }
     // Publish death/respawn first. A quick respawn shares the death checkpoint.
-    // Departures still require a synchronous save before releasing the player.
     if( clock_type::now() < retry_checkpoint ||
         ( ( !life_changed || clock_type::now() < life_save_due ) &&
           std::none_of( guests.begin(), guests.end(), []( const auto &entry ) {
@@ -1290,19 +1303,37 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
           } ) ) ) {
         return std::nullopt;
     }
-    // A guest may have just taken a stack from the map, or left it behind.
-    // Save the same state as the host before releasing any departing avatar.
-    // Called at the normal safe save point, never inside a nested UI pump.
-    if( !g->save() ) {
-        retry_checkpoint = clock_type::now() + std::chrono::seconds( 3 );
-        return false;
+    // A standalone character file would duplicate items after a rollback of the
+    // map. Freeze the avatar before detaching, and publish it with the same
+    // transaction as the map. Reconnects in this room use the frozen record.
+    // Keep the death checkpoint and the normal manual/autosave schedule intact.
+    const bool world_checkpoint = life_changed && clock_type::now() >= life_save_due;
+    if( world_checkpoint ) {
+        if( !g->save() ) {
+            retry_checkpoint = clock_type::now() + std::chrono::seconds( 3 );
+            return false;
+        }
+        life_changed = false;
     }
-    life_changed = false;
     for( auto it = guests.begin(); it != guests.end(); ) {
         auto &guest = *it->second;
         if( !guest.leaving ) {
             ++it;
             continue;
+        }
+        if( !world_checkpoint ) {
+            std::string snapshot;
+            bool saved = false;
+            try {
+                saved = save_guest( guest, nullptr, &snapshot );
+            } catch( const std::exception &error ) {
+                DebugLog( D_WARNING, D_MAIN ) << "Guest departure save failed: " << error.what();
+            }
+            if( !saved ) {
+                retry_checkpoint = clock_type::now() + std::chrono::seconds( 3 );
+                return false;
+            }
+            departures.insert_or_assign( guest.record.id, offline_guest{ guest.record, std::move( snapshot ) } );
         }
         const auto &key = it->first;
         chat::remove( key );
@@ -1318,7 +1349,8 @@ std::optional<bool> admission_server::checkpoint_changes( bool host_watching )
         peers.erase( key );
         it = guests.erase( it );
     }
-    return true;
+    // A departure alone has not advanced the world's last-save timestamp.
+    return world_checkpoint ? std::optional<bool>( true ) : std::nullopt;
 }
 
 bool admission_server::ensure_item_index()
@@ -1390,7 +1422,8 @@ bool admission_server::prepare_item_save()
     return true;
 }
 
-bool admission_server::save_guest( active_guest &guest, realtime::pending_game_save *pending )
+bool admission_server::save_guest( active_guest &guest, realtime::pending_game_save *pending,
+                                   std::string *snapshot )
 {
     const scoped_crash_stage crash( "host saving (guests, endpoint, tick)",
                                     static_cast<int>( guests.size() ), static_cast<int>( guest.endpoint.value ),
@@ -1414,7 +1447,7 @@ bool admission_server::save_guest( active_guest &guest, realtime::pending_game_s
     const auto dir = world_generator->active_world->folder_path();
     realtime::checkpoint_guest_progress( *guest.player );
     const auto work = authority.guest_work( guest.endpoint );
-    return store_character( dir, r, &body, guest.scenario, &guest.bar, pending, &work ) &&
+    return store_character( dir, r, &body, guest.scenario, &guest.bar, pending, &work, snapshot ) &&
            guest.terrain.save_memory( dir, r.id, pending );
 }
 
@@ -1459,12 +1492,26 @@ void admission_server::mark_memory_saved()
         for( auto &entry : running_server->guests ) {
             entry.second->terrain.memory_dirty = false;
         }
+        // Called only after pending_game_save::commit succeeds. Failed attempts
+        // must leave the previous departure available for reconnect and retry.
+        running_server->departures.clear();
     }
 }
 
 bool admission_server::save_all( realtime::pending_game_save *pending )
 {
     if( running_server ) {
+        for( const auto &[id, offline] : running_server->departures ) {
+            const auto dir = world_generator->active_world->folder_path();
+            const auto old = guest_character( dir, world_id(), offline.record.owner, id );
+            const auto path = dir / "multiplayer" / ( id + ".guest.json" );
+            if( !pending || !old || old->native_id != offline.record.native_id ||
+                !pending->stage_multiplayer( path.get_unrelative_path(), [&]( std::ostream &stream ) {
+                    stream << offline.snapshot;
+                } ) ) {
+                return false;
+            }
+        }
         for( auto &entry : running_server->guests ) {
             if( !running_server->save_guest( *entry.second, pending ) ) {
                 return false;
@@ -1545,8 +1592,17 @@ std::string admission_server::admit( const std::string &key, const std::string &
                 return "character";
             }
             r = *saved;
+            const auto offline = departures.find( choice );
+            const std::string *snapshot = nullptr;
+            if( offline != departures.end() ) {
+                if( offline->second.record.owner != owner || offline->second.record.native_id != r.native_id ) {
+                    return "character";
+                }
+                r = offline->second.record;
+                snapshot = &offline->second.snapshot;
+            }
             guest->player = std::make_unique<avatar>();
-            if( !restore_guest( dir, r, *guest->player, guest->scenario, &guest->bar, &work ) ||
+            if( !restore_guest( dir, r, *guest->player, guest->scenario, &guest->bar, &work, snapshot ) ||
                 !guest->terrain.load_memory( dir, r.id ) ) {
                 return "character";
             }
@@ -1624,6 +1680,12 @@ std::string admission_server::admit( const std::string &key, const std::string &
             published = publish_guest_starting_missions( *entry->player, start.obj(), [&]( bool added ) {
                 return added ? g->save() : save_guest( *entry );
             }, starting_mission_notices );
+        } else if( departures.count( choice ) ) {
+            // Do not write a newer inventory over the last committed world.
+            published = ensure_item_index() && items->identify( *entry->player );
+            if( published ) {
+                departures.erase( choice );
+            }
         } else {
             published = save_guest( *entry );
         }
@@ -2141,14 +2203,23 @@ void admission_server::service()
                 continue;
             }
             if( request && request->type == kind::resync && guests.count( key ) ) {
-                // Keep action revisions monotonic across a full resync.
-                guests.at( key )->terrain.force_full = true;
-                guests.at( key )->last_roster.clear();
-                guests.at( key )->resend_creatures = true;
-                guests.at( key )->next_map = {};
-                guests.at( key )->environment.reset();
-                guests.at( key )->outfits.clear();
-                guests.at( key )->next_hud = {};
+                auto &guest = *guests.at( key );
+                // The legacy client also sends the world id as its admission receipt.
+                // The initial terrain/creatures follow create on the same ordered
+                // bulk stream (and resume is a small control packet). Only the
+                // separate control stream can overtake create and need replay.
+                const bool receipt = guest.awaiting_receipt && request->payload == world_id();
+                guest.awaiting_receipt = false;
+                if( !receipt ) {
+                    // Keep action revisions monotonic across a real repair.
+                    guest.terrain.force_full = true;
+                    guest.resend_creatures = true;
+                    guest.next_map = {};
+                }
+                guest.last_roster.clear();
+                guest.environment.reset();
+                guest.outfits.clear();
+                guest.next_hud = {};
                 continue;
             }
             if( request && request->type == kind::command && request->payload.size() <= 512 &&
@@ -2170,11 +2241,14 @@ void admission_server::service()
                     [&]( const auto &entry ) { return entry.second->record.id == id; } );
                     const bool removed = !active && fp3d_identity::valid_uuid( id ) &&
                                          delete_guest_character( world.folder_path(), world_id(), m.player_id, id );
+                    if( removed ) {
+                        departures.erase( id );
+                    }
                     send_message( key, kind::characters, removed ?
-                                  character_list( world, m.player_id, rules_digest ) : "delete_failed" );
+                                  character_list( world, m.player_id ) : "delete_failed" );
                 } else if( request->payload == world_id() && clock_type::now() >= peers.at( key ) ) {
                     peers.at( key ) = clock_type::now() + std::chrono::milliseconds( 250 );
-                    send_message( key, kind::characters, character_list( world, m.player_id, rules_digest ) );
+                    send_message( key, kind::characters, character_list( world, m.player_id ) );
                 }
             } else if( request && ( request->type == kind::create || request->type == kind::resume ) ) {
                 std::string result = "busy";
@@ -2439,6 +2513,13 @@ void admission_client::service()
         *this = {};
         return;
     }
+    // Several deltas can fail together behind one lost baseline. Request
+    // one replacement, not a full map per rejected row. Retry after pressure.
+    if( resync_needed && !admitted.id.empty() && clock_type::now() >= next_resync &&
+        send_message( connection, kind::resync, "repair:" + world_id ) ) {
+        resync_needed = false;
+        next_resync = clock_type::now() + std::chrono::seconds( 2 );
+    }
     const auto receive_motion = [&]() {
         const double jitter = fp3d_multiplayer::traffic_stats( connection ).jitter;
         while( const auto packet = fp3d_multiplayer::receive_fast( connection ) ) {
@@ -2488,15 +2569,15 @@ void admission_client::service()
                 world_view.receive_inventory( msg->payload );
             } else if( !admitted.id.empty() && msg->type == kind::creatures ) {
                 if( !world_view.apply_creatures( msg->payload ) ) {
-                    send_message( connection, kind::resync, world_id );
+                    resync_needed = true;
                 }
             } else if( !admitted.id.empty() && msg->type == kind::poses ) {
                 if( !world_view.apply_poses( msg->payload ) ) {
-                    send_message( connection, kind::resync, world_id );
+                    resync_needed = true;
                 }
             } else if( !admitted.id.empty() && ( msg->type == kind::snapshot || msg->type == kind::delta ) ) {
                 if( !world_view.apply_terrain( msg->payload, msg->type == kind::snapshot ) ) {
-                    send_message( connection, kind::resync, world_id );
+                    resync_needed = true;
                 } else {
                     if( world_view.inventory ) {
                         world_view.inventory->sightings = world_view.terrain.sightings;
@@ -2555,7 +2636,9 @@ void admission_client::service()
                 chat::begin( connection, rejoining ? std::move( resume_chat ) : std::deque<std::string>{} );
                 rejoining = false;
                 remember_room();
-                send_message( connection, kind::resync, world_id );
+                // Acknowledge admission. A repair request is distinct even if
+                // queue pressure prevents this acknowledgement from being sent.
+                resync_needed = !send_message( connection, kind::resync, world_id );
                 draft.clear();
             } else if( waiting && !entering && msg->type == kind::characters ) {
                 if( msg->payload == "delete_failed" ) {

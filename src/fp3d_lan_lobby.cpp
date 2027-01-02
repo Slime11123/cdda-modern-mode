@@ -188,6 +188,7 @@ struct peer {
     fp3d_net::channel channel;
     clock::time_point next_tcp_sample{};
     std::optional<std::uint32_t> retransmitted;
+    int tcp_rtt = -1;
     std::uint32_t timeouts = 0;
 };
 lobby_view state;
@@ -325,7 +326,7 @@ static void sample_tcp( peer &p )
         ULONG state, mss;
         ULONG64 connection_ms;
         BOOLEAN timestamps;
-        ULONG rtt, min_rtt, in_flight, cwnd, send_window, receive_window, buffer;
+        ULONG RttUs, min_rtt, in_flight, cwnd, send_window, receive_window, buffer;
         ULONG64 bytes_out, bytes_in;
         ULONG reordered, BytesRetrans, fast_retrans, duplicate_acks, TimeoutEpisodes;
         UCHAR syn_retrans;
@@ -335,10 +336,12 @@ static void sample_tcp( peer &p )
     DWORD size = 0;
     if( WSAIoctl( p.socket, code, &version, sizeof( version ), &info, sizeof( info ),
                   &size, nullptr, nullptr ) == 0 && size >= sizeof( info ) ) {
+        p.tcp_rtt = static_cast<int>( info.RttUs / 1000 );
         p.retransmitted = info.BytesRetrans;
         p.timeouts = info.TimeoutEpisodes;
     } else {
         p.retransmitted.reset();
+        p.tcp_rtt = -1;
     }
 }
 
@@ -406,12 +409,14 @@ bool send_fragments( peer &p )
     sample_tcp( p );
     auto &f = *p.fast;
     const auto now = clock::now();
-    if( now - f.sample >= 1s ) {
-        std::lock_guard<std::mutex> guard( f.lock );
-        motion::sample_rates( f, now );
-    }
     if( !p.channel.heartbeat() ) {
         return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard( f.lock );
+        motion::sample_rates( f, now );
+        f.update_route( p.channel.latency_ms(), p.channel.last_pong(),
+                        p.channel.queued_bytes() + p.out.size() );
     }
     return encode_fragments( p, 8, true );
 }
@@ -1041,7 +1046,7 @@ bool send_fast( const std::string &connection, fast_kind type, std::uint64_t tic
         return false;
     }
     std::lock_guard<std::mutex> guard( p->fast->lock );
-    return p->fast->active() && !data.empty() && motion::allowed( state.host, type, data ) &&
+    return p->fast->send_motion() && !data.empty() && motion::allowed( state.host, type, data ) &&
            transmit( *p, type, tick, data );
 }
 
@@ -1064,7 +1069,7 @@ bool send_message( const std::string &connection, fp3d_net::kind type, const std
     }
     if( type == fp3d_net::kind::poses ) {
         std::lock_guard<std::mutex> guard( p->fast->lock );
-        if( !p->fast->active() ) {
+        if( !p->fast->send_motion() ) {
             ++p->fast->frames;
         }
     }
@@ -1093,7 +1098,7 @@ std::optional<fp3d_net::message> receive_message( const std::string &connection,
     auto result = p ? p->channel.receive( command_only ) : std::nullopt;
     if( result && result->type == fp3d_net::kind::poses ) {
         std::lock_guard<std::mutex> guard( p->fast->lock );
-        if( !p->fast->active() ) {
+        if( !p->fast->send_motion() ) {
             ++p->fast->frames;
         }
     }
@@ -1107,12 +1112,14 @@ fp3d_net::traffic traffic_stats( const std::string &connection )
         return {};
     }
     auto data = link->channel.statistics();
+    data.reliable_rtt = link->channel.latency_ms();
     std::lock_guard<std::mutex> guard( link->fast->lock );
     const auto &f = *link->fast;
     motion::statistics( f, data );
     data.reason = data.hybrid ? fallback::none : unavailable != fallback::none ? unavailable :
                   ( f.sent < 6 && !state.host ) ? fallback::probing : fallback::timeout;
     data.tcp_pending = link->channel.queued_bytes() + link->out.size();
+    data.tcp_rtt = link->tcp_rtt;
     data.tcp_retransmitted = link->retransmitted;
     data.tcp_timeouts = link->timeouts;
     return data;
@@ -1125,7 +1132,7 @@ int latency_ms( const std::string &connection )
         return -1;
     }
     std::lock_guard<std::mutex> guard( p->fast->lock );
-    return p->fast->active() ? p->fast->rtt : p->channel.latency_ms();
+    return p->fast->send_motion() ? p->fast->rtt : p->channel.latency_ms();
 }
 
 const lobby_view &view() { return state; }

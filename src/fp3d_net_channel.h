@@ -32,6 +32,8 @@ struct traffic {
     size_t tcp_pending = 0;
     bool hybrid = false;
     int udp_rtt = -1;
+    int reliable_rtt = -1;
+    bool prefer_reliable = false;
     double jitter = 0;
     double loss = 0;
     int sync_hz = 0;
@@ -45,6 +47,9 @@ struct traffic {
     int probes = 0;
     int datagrams = 0;
     int missing = 0;
+    std::optional<bool> eos_relayed;
+    int tcp_rtt = -1;
+    int pump_gap_ms = 0;
     std::optional<std::uint32_t> tcp_retransmitted;
     std::uint32_t tcp_timeouts = 0;
 };
@@ -75,6 +80,9 @@ class channel
         }
         size_t queued_bytes() const {
             return queued;
+        }
+        std::uint32_t last_pong() const {
+            return latency < 0 ? 0 : ping_id - ( waiting_pong ? 1 : 0 );
         }
         int latency_ms() const {
             return latency;

@@ -5,6 +5,7 @@
 #include <ctime>
 #include <filesystem>
 #include <ostream>
+#include <sstream>
 
 #include "avatar.h"
 #include "fp3d_hotbar.h"
@@ -20,6 +21,7 @@
 #include "fp3d_multiplayer.h"
 #include "game.h"
 #include "json.h"
+#include "json_loader.h"
 #include "map.h"
 #include "profession.h"
 #include "scenario.h"
@@ -121,21 +123,24 @@ bool write_character_record( const cata_path &path, const realtime::pending_game
 
 bool restore_guest( const cata_path &dir, const character_record &record, avatar &guest,
                     std::string &scenario_name, fp3d_inventory::hotbar *bar,
-                    realtime::guest_work_checkpoint *work )
+                    realtime::guest_work_checkpoint *work, const std::string *snapshot )
 {
     const auto existing = guest_character( dir, record.world, record.owner, record.id );
     if( !existing || existing->native_id != record.native_id ||
-        existing->awaiting_respawn != record.awaiting_respawn ) {
+        ( !snapshot && existing->awaiting_respawn != record.awaiting_respawn ) ) {
         return false;
     }
     const auto *previous = get_scenario();
     const on_out_of_scope restore( [previous] { set_scenario( previous ); } );
     bool valid_avatar = false;
-    return read_from_file_json( guest_path( dir, record.id ), [&]( const JsonValue &value ) {
+    const auto load = [&]( const JsonValue &value ) {
         const auto obj = value.get_object();
         obj.allow_omitted_members();
         const int version = native_version( obj );
-        if( !obj.has_object( "avatar" ) || version < 36 || version > savegame_version ) {
+        if( !obj.has_object( "avatar" ) || version < 36 || version > savegame_version ||
+            obj.get_string( "world" ) != record.world || obj.get_string( "owner" ) != record.owner ||
+            obj.get_string( "character" ) != record.id || obj.get_int( "native_id" ) != record.native_id ||
+            obj.get_bool( "awaiting_respawn" ) != record.awaiting_respawn ) {
             return;
         }
         const int previous_version = savegame_loading_version;
@@ -160,15 +165,15 @@ bool restore_guest( const cata_path &dir, const character_record &record, avatar
                     w.read( "partial_ms", saved.partial_ms, false ) && w.read( "credit", saved.credit, false ) ) {
                     *work = saved;
                 }
-            } else if( obj.has_string( "loot_walk" ) && !existing->awaiting_respawn && !existing->seat &&
+            } else if( obj.has_string( "loot_walk" ) && !record.awaiting_respawn && !record.seat &&
                        !guest.activity && !guest.in_vehicle ) {
-                work->character = existing->native_id;
+                work->character = record.native_id;
                 work->loot_walk = obj.get_string( "loot_walk" );
-            } else if( obj.has_member( "walking_to" ) && !existing->awaiting_respawn && !existing->seat ) {
+            } else if( obj.has_member( "walking_to" ) && !record.awaiting_respawn && !record.seat ) {
                 tripoint_abs_omt destination;
                 if( obj.read( "walking_to", destination, false ) && !destination.is_invalid() &&
                     destination.z() == guest.posz() ) {
-                    work->character = existing->native_id;
+                    work->character = record.native_id;
                     work->walking_to = destination;
                 }
             }
@@ -179,15 +184,20 @@ bool restore_guest( const cata_path &dir, const character_record &record, avatar
         }
         scenario_name = get_scenario()->ident().str();
         valid_avatar = guest.getID().get_value() == record.native_id &&
-                       guest.is_dead_state() == existing->awaiting_respawn &&
-                       guest.prof && guest.prof->ident().str() == existing->profession;
-    } ) && valid_avatar;
+                       guest.is_dead_state() == record.awaiting_respawn &&
+                       guest.prof && guest.prof->ident().str() == record.profession;
+    };
+    if( snapshot ) {
+        load( json_loader::from_string( *snapshot ) );
+        return valid_avatar;
+    }
+    return read_from_file_json( guest_path( dir, record.id ), load ) && valid_avatar;
 }
 
 bool store_character( const cata_path &world_dir, character_record &record,
                       const avatar *guest, const std::string &scenario_name,
                       fp3d_inventory::hotbar *bar, realtime::pending_game_save *pending,
-                      const realtime::guest_work_checkpoint *work )
+                      const realtime::guest_work_checkpoint *work, std::string *snapshot )
 {
     const auto *previous = get_scenario();
     const on_out_of_scope restore( [previous] { set_scenario( previous ); } );
@@ -287,6 +297,18 @@ bool store_character( const cata_path &world_dir, character_record &record,
         }
         out.end_object();
     };
+    if( snapshot ) {
+        if( creating || pending || !guest ) {
+            return false;
+        }
+        std::ostringstream buffer;
+        serialize( buffer );
+        if( !buffer ) {
+            return false;
+        }
+        *snapshot = buffer.str();
+        return true;
+    }
     const bool written = pending ? pending->stage_multiplayer( path.get_unrelative_path(), serialize ) :
                          write_character_record( path, serialize );
     if( written ) {
