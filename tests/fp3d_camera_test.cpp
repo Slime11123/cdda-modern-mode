@@ -317,22 +317,28 @@ TEST_CASE( "realtime_right_drag_pans_then_returns_without_a_secondary_click", "[
     modern_2d_camera pan;
     drag.begin( center, 1000 );
     CHECK( drag.holding() );
+    CHECK_FALSE( drag.realtime_dragging() );
     CHECK( drag.release_at( center + point( 5, 0 ) ) );
     drag.begin( center, 1200 );
     CHECK_FALSE( drag.release_at( point( 1200, 360 ) ) );
     for( const point edge : { point( 8, 360 ), point( 1272, 360 ), point( 640, 8 ), point( 640, 712 ) } ) {
         drag.begin( center, 2000 );
         drag.move( edge );
-        REQUIRE( drag.dragging( 2180 ) );
+        REQUIRE( drag.realtime_dragging() );
+        CHECK_FALSE( drag.dragging( 2001 ) );
         for( int i = 0; i < 60; ++i ) {
-            pan.update( true, edge, size, .016f );
+            pan.update_drag( true, drag.realtime_dragging(), drag.position(), size, .016f );
         }
         const point offset = pan.pixels();
         CHECK( ( edge.x - center.x ) * offset.x + ( edge.y - center.y ) * offset.y > 0 );
-        CHECK_FALSE( drag.release_at( center ) );
+        CHECK_FALSE( drag.release_at( edge ) );
         CHECK_FALSE( drag.holding() );
+        pan.update_drag( true, drag.realtime_dragging(), edge, size, .016f );
+        const auto returning = pan.pixels();
+        CHECK( std::hypot( returning.x, returning.y ) < std::hypot( offset.x, offset.y ) );
+        CHECK( std::hypot( returning.x, returning.y ) > .9 * std::hypot( offset.x, offset.y ) );
         for( int i = 0; i < 100; ++i ) {
-            pan.update( true, center, size, .016f );
+            pan.update_drag( true, false, edge, size, .016f );
         }
         CHECK( pan.pixels() == point::zero );
     }
@@ -341,7 +347,66 @@ TEST_CASE( "realtime_right_drag_pans_then_returns_without_a_secondary_click", "[
     CHECK_FALSE( drag.release_at( center ) );
 }
 
-TEST_CASE( "right_drag_pan_starts_in_the_outer_six_and_a_half_percent", "[fp3d][camera][edge_pan]" )
+TEST_CASE( "realtime_drag_follows_circles_inside_the_window_and_around_corners",
+           "[fp3d][camera][edge_pan]" )
+{
+    for( const point size : { point( 1921, 1081 ), point( 2561, 721 ), point( 721, 1081 ) } ) {
+        const point center = size / 2;
+        const float reach = .45f * std::min( size.x, size.y );
+        for( const float radius : { .5f, 1.1f } ) {
+            // A continuous circle well inside the old edge band, then one
+            // crossing all four diagonals at full reach without touching a corner.
+            const float r = radius * std::min( center.x, center.y );
+            modern_2d_camera pan;
+            for( int frame = -120; frame <= 360; ++frame ) {
+                const float angle = std::max( frame, 0 ) * 3.14159265f / 180;
+                const point cursor = center + point( std::lround( r * std::cos( angle ) ),
+                                                   std::lround( r * std::sin( angle ) ) );
+                const auto prev = pan.offset();
+                pan.update_drag( true, true, cursor, size, 1.f / 120 );
+                if( frame < 15 ) {
+                    continue;
+                }
+                const auto current = pan.offset();
+                CAPTURE( size, frame, radius );
+                const float distance = std::hypot( current[0], current[1] );
+                CHECK( distance == Approx( reach * std::min( 1.f, radius ) ).epsilon( .025 ) );
+                CHECK( prev[0] * current[1] - prev[1] * current[0] > 0 );
+                CHECK( std::hypot( current[0] - prev[0], current[1] - prev[1] ) < reach * .025f );
+            }
+        }
+    }
+}
+
+TEST_CASE( "realtime_drag_is_frame_rate_independent_and_holds_at_the_window_boundary",
+           "[fp3d][camera][edge_pan]" )
+{
+    const point size( 1280, 720 );
+    for( const point corner : { point( 0, 0 ), point( 1279, 0 ), point( 0, 719 ), point( 1279, 719 ) } ) {
+        const point outside = corner + ( corner - size / 2 );
+        modern_2d_camera reference;
+        reference.update_drag( true, true, corner, size, .1f );
+        for( const int fps : { 30, 60, 90, 120, 240 } ) {
+            CAPTURE( fps, corner );
+            modern_2d_camera pan;
+            for( int frame = 0; frame < fps / 10; ++frame ) {
+                pan.update_drag( true, true, outside, size, 1.f / fps );
+            }
+            for( int axis : { 0, 1 } ) {
+                CHECK( pan.offset()[axis] == Approx( reference.offset()[axis] ).margin( .001 ) );
+            }
+            for( int i = 0; i < fps; ++i ) {
+                pan.update_drag( true, true, i % 2 ? outside : corner, size, 1.f / fps );
+            }
+            CHECK( std::hypot( pan.offset()[0], pan.offset()[1] ) == Approx( 324 ).margin( .01 ) );
+            CHECK( pan.update_drag( false, true, corner, size, 0 ) );
+            CHECK_FALSE( pan.update_drag( true, false, corner, size, .016f ) );
+            CHECK( pan.pixels() == point::zero );
+        }
+    }
+}
+
+TEST_CASE( "turn_based_pan_starts_in_the_outer_six_and_a_half_percent", "[fp3d][camera][edge_pan]" )
 {
     for( const point size : { point( 1920, 1080 ), point( 1280, 720 ), point( 800, 1200 ) } ) {
         const int short_side = std::min( size.x, size.y );

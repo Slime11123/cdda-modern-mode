@@ -72,20 +72,27 @@ void appliance_convert_examine_actor::call( Character &you, const tripoint_bub_m
     const auto target = here.get_abs( examp );
     const auto old_furniture = here.furn( examp );
     const auto old_terrain = here.ter( examp );
-    if( !query_yn( _( "Connect %s to grid?" ), item::nname( appliance_item ) ) ) {
+    // A remote avatar confirmed on its own screen. Never open a blocking
+    // prompt on the host while processing a guest interaction.
+    const bool remote = live && &you != &get_avatar();
+    if( !remote && !query_yn( _( "Connect %s to grid?" ), item::nname( appliance_item ) ) ) {
         return;
     }
     const vpart_id part = vpart_appliance_from_item( appliance_item );
     std::optional<int> facing;
+    if( remote ) {
+        // Suppress the legacy orient_part prompt on the host for modded directional fixtures.
+        facing = 0;
+    }
     if( live ) {
         const auto valid = [&]() {
-            return !realtime::modal_input_interrupted() && !you.is_dead_state() && !you.in_sleep_state() &&
+            return ( remote || !realtime::modal_input_interrupted() ) && !you.is_dead_state() && !you.in_sleep_state() &&
                    you.pos_abs() == origin && here.get_abs( examp ) == target && origin.z() == target.z() &&
                    square_dist( origin, target ) == 1 && here.furn( examp ) == old_furniture &&
                    here.ter( examp ) == old_terrain && !here.veh_at( examp ) && !here.partial_con_at( examp ) &&
                    !get_creature_tracker().creature_at( examp );
         };
-        if( !valid() || !select_live_appliance_facing( part, facing ) || !valid() ) {
+        if( !valid() || ( !remote && !select_live_appliance_facing( part, facing ) ) || !valid() ) {
             return;
         }
     }

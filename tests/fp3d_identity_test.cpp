@@ -191,17 +191,17 @@ TEST_CASE( "guest_accepts_only_the_offered_room_rules", "[mp_rules]" )
         offer.allow_omitted_members();
         return accept_room_rules( offer, local, [&] { ++prompts; return proceed; }, accepted );
     };
-    CHECK( check( "123-456", 5, savegame_version ) == join_check::ready );
+    CHECK( check( "123-456", 6, savegame_version ) == join_check::ready );
     CHECK( prompts == 0 );
-    CHECK( check( "123-789", 5, savegame_version ) == join_check::declined );
+    CHECK( check( "123-789", 6, savegame_version ) == join_check::declined );
     CHECK( accepted.empty() );
     proceed = true;
-    CHECK( check( "123-789", 5, savegame_version ) == join_check::ready );
+    CHECK( check( "123-789", 6, savegame_version ) == join_check::ready );
     CHECK( accepted == "123-456" );
-    CHECK( check( "123-789", 6, savegame_version ) == join_check::protocol );
+    CHECK( check( "123-456", 5, savegame_version ) == join_check::protocol );
     CHECK( accepted.empty() );
-    CHECK( check( "123-789", 5, savegame_version + 1 ) == join_check::save_format );
-    CHECK( check( "", 5, savegame_version ) == join_check::data );
+    CHECK( check( "123-789", 6, savegame_version + 1 ) == join_check::save_format );
+    CHECK( check( "", 6, savegame_version ) == join_check::data );
     CHECK( prompts == 2 );
 }
 
@@ -1902,6 +1902,7 @@ TEST_CASE( "multiplayer_3d_scene_uses_visible_layers_and_one_local_model", "[dir
     for( const auto &sprite : scene.sprites ) {
         if( sprite.is_avatar ) {
             CHECK( sprite.creature_entity_id == 9 );
+            CHECK( sprite.walk_gait == fp3d_sprite_walk::gait::walk );
             ++owners;
         } else if( sprite.kind == fp3d_snapshot::sprite_kind::character ) {
             ++visitors;
@@ -1909,7 +1910,7 @@ TEST_CASE( "multiplayer_3d_scene_uses_visible_layers_and_one_local_model", "[dir
             CHECK( sprite.id == "player_female" );
             CHECK( sprite.overlays == view.players[1].outfit->overlays );
             CHECK( sprite.mirrored );
-            CHECK( sprite.walk_eligible );
+            CHECK( sprite.walk_gait == fp3d_sprite_walk::gait::run );
         }
     }
     CHECK( owners == 1 );
@@ -2134,6 +2135,10 @@ TEST_CASE( "realtime_character_pose_and_effects_match_the_peer_scene", "[mp_visu
     CHECK_FALSE( a->status_icons.empty() );
     CHECK( a->status_icons == b->status_icons );
     CHECK( a->height == b->height );
+    using fp3d_sprite_walk::gait;
+    const gait expected = mode == "prone" ? gait::idle : mode == "run" ? gait::run : gait::walk;
+    CHECK( a->walk_gait == expected );
+    CHECK( a->walk_gait == b->walk_gait );
     if( player ) {
         self.flags = 0;
         self.outfit->badges.clear();
@@ -2143,7 +2148,16 @@ TEST_CASE( "realtime_character_pose_and_effects_match_the_peer_scene", "[mp_visu
         CHECK_FALSE( b->bleeding );
         CHECK( b->status_icons.empty() );
         CHECK( b->height == 1.8f );
+        CHECK( b->walk_gait == gait::walk );
         CHECK_FALSE( update_peer_offsets( remote, view, { self } ) );
+        self.flags = peer_pose::running;
+        REQUIRE( update_peer_offsets( remote, view, { self } ) );
+        CHECK( b->walk_gait == gait::run );
+    } else {
+        auto &npc = view.creatures.at( who.realtime_entity_id() );
+        npc.flags = mode == "run" ? 0 : peer_pose::running;
+        REQUIRE( update_peer_offsets( remote, view, { self } ) );
+        CHECK( b->walk_gait == ( mode == "run" ? gait::walk : gait::run ) );
     }
 }
 
@@ -10657,6 +10671,67 @@ TEST_CASE( "guest_fills_a_carried_jug_at_the_selected_water_tile", "[mp_job][mp_
     const auto src = here.get_abs( tile );
     const auto browse = string_format( R"({"verb":"browse","x":%d,"y":%d,"z":%d})",
                                        src.x(), src.y(), src.z() );
+    SECTION( "pump draws are finite, scoped to the selected pump and container" ) {
+        const bool diesel = GENERATE( true, false );
+        here.ter_set( tile, ter_str_id( diesel ? "t_diesel_pump_a" : "t_gas_pump" ) );
+        here.i_clear( tile );
+        here.build_map_cache( 0, true );
+        inventory_snapshot empty_pump;
+        REQUIRE( empty_pump.read( server.handle( guest, here, browse ) ) );
+        CHECK_FALSE( empty_pump.water_source );
+        REQUIRE( empty_pump.pump_charges == 0 );
+        const itype_id fuel( diesel ? "diesel" : "gasoline" );
+        auto &stock = here.add_item_or_charges( tile, item( fuel, calendar::turn, 500 ) );
+        stock.realtime_item_id = 10103252;
+        server.next_request = {};
+        REQUIRE( panel.read( server.handle( guest, here, browse ) ) );
+        REQUIRE( panel.pump_charges == 500 );
+        const auto row = std::find_if( panel.details.begin(), panel.details.end(), []( const auto &entry ) {
+            return entry.id == 10103250;
+        } );
+        REQUIRE( row != panel.details.end() );
+        REQUIRE( row->source_liquid == fuel.str() );
+        REQUIRE( row->supplies.size() == 1 );
+        panel.request( row - panel.details.begin(), "draw_supply", 0, 100 );
+        server.next_request = {};
+        SECTION( "another customer changed the stock" ) {
+            --stock.charges;
+            server.handle( guest, here, panel.pending );
+            CHECK_FALSE( guest.activity );
+            CHECK( stock.charges == 499 );
+            CHECK( guest.get_wielded_item()->empty() );
+        }
+        SECTION( "the native spill roll runs only on commit" ) {
+            restore_on_out_of_scope restore_rng( rng_get_engine() );
+            rng_get_engine().seed( 6231 );
+            server.handle( guest, here, panel.pending );
+            CHECK_FALSE( guest.activity );
+            CHECK( guest.get_wielded_item()->empty() );
+            const int remaining = here.i_at( tile ).empty() ? 0 : here.i_at( tile ).only_item().charges;
+            CHECK( remaining < 500 );
+            REQUIRE( here.i_at( guest.pos_bub( here ) ).size() == 1 );
+            const auto &spill = here.i_at( guest.pos_bub( here ) ).only_item();
+            CHECK( spill.typeId() == fuel );
+            CHECK( spill.charges + remaining == 500 );
+        }
+        SECTION( "finish the agreed quantity" ) {
+            restore_on_out_of_scope restore_rng( rng_get_engine() );
+            rng_get_engine().seed( 424242 );
+            server.handle( guest, here, panel.pending );
+            REQUIRE( guest.activity );
+            for( int i = 0; i < 200 && guest.activity; ++i ) {
+                sim.step( 50ms, {} );
+            }
+            REQUIRE_FALSE( guest.activity );
+            REQUIRE( here.i_at( tile ).size() == 1 );
+            CHECK( here.i_at( tile ).only_item().charges == 400 );
+            REQUIRE_FALSE( guest.get_wielded_item()->empty() );
+            CHECK( guest.get_wielded_item()->only_item().typeId() == fuel );
+            CHECK( guest.get_wielded_item()->only_item().charges == 100 );
+            CHECK_FALSE( host.activity );
+        }
+        return;
+    }
     SECTION( "finite source transfers only the selected amount" ) {
         here.ter_set( tile, ter_str_id( "t_floor" ) );
         here.furn_set( tile, furn_str_id( "f_toilet" ) );
@@ -17166,8 +17241,10 @@ TEST_CASE( "multiplayer_environment_deltas_are_atomic_and_independent_of_map_act
     REQUIRE( client.environment );
     CHECK( client.environment->seed == initial.seed );
     CHECK( client.environment->centigrade_hundredths == -124 );
+    CHECK( client.environment->wind_speed == 12 );
     auto later = initial;
     later.turn += 50;
+    later.wind_speed = 38;
     later.lightning = false;
     later.weather = "cloudy";
     const auto delta = packet( later, initial, 2 );
@@ -17177,6 +17254,7 @@ TEST_CASE( "multiplayer_environment_deltas_are_atomic_and_independent_of_map_act
     CHECK( client.environment->weather == "cloudy" );
     CHECK_FALSE( client.environment->lightning );
     CHECK( client.environment->wind_direction == 315 );
+    CHECK( client.environment->wind_speed == 38 );
     CHECK( client.environment->turn == later.turn );
     auto invalid = later;
     invalid.season = NUM_SEASONS;
@@ -17188,7 +17266,15 @@ TEST_CASE( "multiplayer_environment_deltas_are_atomic_and_independent_of_map_act
     REQUIRE( client.apply_poses( event ) );
     REQUIRE( client.history.size() == 1 );
     CHECK( client.history.back().text == "Weather changed" );
+    CHECK( client.environment->wind_speed == 38 );
     CHECK( client.environment->turn == later.turn );
+    auto turned = later;
+    turned.wind_direction = 135;
+    const auto turn_delta = packet( turned, later, 4 );
+    CHECK( turn_delta.find( "wind_speed" ) == std::string::npos );
+    REQUIRE( client.apply_poses( turn_delta ) );
+    CHECK( client.environment->wind_direction == 135 );
+    CHECK( client.environment->wind_speed == 38 );
 }
 
 TEST_CASE( "multiplayer_remote_weather_is_scoped_to_the_active_map", "[direct_lobby][mp_region]" )
@@ -18956,6 +19042,103 @@ TEST_CASE( "guest_context_checks_trap_identity_and_actor", "[mp_context_menu]" )
     CHECK( offer.interact( guest, request, nullptr, nullptr, &sim ) == !stale );
     CHECK( area.tr_at( p ).loadid == trap_id( stale ? "tr_beartrap" : "tr_null" ) );
     CHECK( host.pos_abs() == home );
+}
+
+TEST_CASE( "guest_connects_an_appliance_without_prompting_the_host", "[mp_context_menu][mp_grid]" )
+{
+    using namespace fp3d_multiplayer;
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    avatar &host = get_avatar();
+    host.setpos( get_map(), tripoint_bub_ms( 60, 60, 0 ) );
+    set_time_to_day();
+    auto &area = get_map();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 82263 ) );
+    const tripoint_bub_ms tile( 63, 63, 0 );
+    guest.setpos( area, tile + point::west );
+    guest.recalc_sight_limits();
+    realtime::native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                                            get_timed_events(), get_scent(), realtime::player_id{ 1 }, 30 );
+    const realtime::player_id remote{ 2 };
+    REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    const on_out_of_scope leave( [&] { sim.detach_guest( remote ); } );
+    area.ter_set( tile, ter_str_id( "t_floor" ) );
+    area.furn_set( tile, furn_str_id( "f_oven" ) );
+    area.build_map_cache( 0, true );
+    area.update_visibility_cache( 0 );
+    const auto pos = area.get_abs( tile );
+    peer_map offer;
+    offer.version = 1;
+    auto &cell = offer.cells[{ pos.x(), pos.y() }];
+    cell.first = "t_floor";
+    cell.second = "f_oven";
+    const auto request = string_format(
+                             R"({"sequence":1,"version":1,"token":0,"x":%d,"y":%d,"site":true})",
+                             pos.x(), pos.y() );
+    SECTION( "a deployed appliance can be plugged into a separate live grid" ) {
+        const auto bank = tile + point( -2, 0 );
+        area.ter_set( bank, ter_str_id( "t_floor" ) );
+        REQUIRE( place_appliance( area, bank, vpart_id( "ap_battery" ), guest ) );
+        REQUIRE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        sim.step( std::chrono::milliseconds( 50 ), {} );
+        const auto other = area.get_abs( bank );
+        const auto source = area.veh_at( tile );
+        const auto dest = area.veh_at( bank );
+        REQUIRE( source );
+        REQUIRE( dest );
+        REQUIRE_FALSE( source->vehicle().search_connected_vehicles( area ).count( &dest->vehicle() ) );
+        cell.second.clear();
+        cell.capture_appliance( *source, { 0, 0 } );
+        auto &next = offer.cells[{ other.x(), other.y() }];
+        next.first = "t_floor";
+        next.capture_appliance( *dest, { 0, 0 } );
+        REQUIRE( cell.grid );
+        REQUIRE( next.grid );
+        REQUIRE( cell.grid->id );
+        REQUIRE( next.grid->id );
+        const auto plug = string_format(
+                              R"({"sequence":2,"version":1,"token":0,"x":%d,"y":%d,"plug":[%d,%d]})",
+                              pos.x(), pos.y(), other.x(), other.y() );
+        offer.next_action = {};
+        SECTION( "connect once" ) {
+            REQUIRE( realtime::guest_at( guest.pos_abs() ) == &guest );
+            REQUIRE_FALSE( guest.activity );
+            REQUIRE( guest_sees_tile( guest, pos ) );
+            REQUIRE( guest_sees_tile( guest, other ) );
+            REQUIRE( cell.grid->id != next.grid->id );
+            REQUIRE( source->vehicle().avail_linkable_part( source->mount_pos(), true ) != -1 );
+            REQUIRE( dest->vehicle().avail_linkable_part( dest->mount_pos(), true ) != -1 );
+            const bool linked = offer.interact( guest, plug, nullptr, nullptr, &sim );
+            INFO( ( realtime::guest_notice( guest ) ? *realtime::guest_notice( guest ) : "No notice" ) );
+            CAPTURE( offer.last_action );
+            REQUIRE( linked );
+            CHECK( source->vehicle().search_connected_vehicles( area ).count( &dest->vehicle() ) );
+            offer.next_action = {};
+            CHECK_FALSE( offer.interact( guest, plug, nullptr, nullptr, &sim ) );
+        }
+        SECTION( "the selected connector was replaced" ) {
+            ++next.grid->id;
+            CHECK_FALSE( offer.interact( guest, plug, nullptr, nullptr, &sim ) );
+            CHECK_FALSE( source->vehicle().search_connected_vehicles( area ).count( &dest->vehicle() ) );
+        }
+    }
+    SECTION( "the host installs a live appliance at the selected site" ) {
+        REQUIRE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        REQUIRE_FALSE( area.has_furn( tile ) );
+        REQUIRE( area.veh_at( tile ) );
+        CHECK( area.veh_at( tile )->vehicle().is_appliance() );
+        CHECK_FALSE( host.activity );
+    }
+    SECTION( "a replaced appliance cannot be connected by the old menu" ) {
+        area.furn_set( tile, furn_str_id( "f_chair" ) );
+        CHECK_FALSE( offer.interact( guest, request, nullptr, nullptr, &sim ) );
+        CHECK_FALSE( area.veh_at( tile ) );
+        CHECK( area.furn( tile ).id() == furn_str_id( "f_chair" ) );
+    }
 }
 
 TEST_CASE( "guest_swipes_own_card_without_prompting_the_host", "[mp_context_menu]" )
@@ -30748,6 +30931,79 @@ TEST_CASE( "guest_receives_reach_hud_and_clears_it_on_weapon_change", "[realtime
                                ( poses + 1 ) ) );
     CHECK_FALSE( view.steadiness );
     CHECK( view.visible_aim_range( true, true, false ) == 8 );
+}
+
+TEST_CASE( "manual_npc_strike_binds_the_actor_and_target", "[mp_combat][mp_npc_strike]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 ); // solo, host, guest
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    const on_out_of_scope cleanup( [] { clear_npcs(); } );
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 85766 ) );
+    const tripoint_bub_ms site( 65, 65, 0 );
+    const auto other = site + point( -5, 0 );
+    host.setpos( here, role == 2 ? other : site );
+    guest.setpos( here, role == 2 ? site : other );
+    avatar &actor = role == 2 ? guest : host;
+    npc &person = spawn_npc( point_bub_ms( 65, 64 ), "test_talker" );
+    person.set_fac( faction_id( "no_faction" ) );
+    person.set_attitude( NPCATT_NULL );
+    person.add_effect( efftype_id( "npc_suspend" ), 5_minutes );
+    person.set_moves( -10000 );
+    actor.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const player_id local{ 1 }, remote{ 2 };
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 30 );
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    sim.step( 50ms, {} );
+    REQUIRE( actor.sees( here, person ) );
+    REQUIRE( person.realtime_entity_id() );
+    REQUIRE_FALSE( person.is_enemy() );
+    const auto player = role == 2 ? remote : local;
+    actor.recoil = 0;
+    player_command attack;
+    attack.sequence = 1;
+    attack.combat.primary_pressed = true;
+    attack.combat.melee_target.value = person.realtime_entity_id();
+    SECTION( "a deliberate click survives release on the same tick" ) {
+        player_command release;
+        release.sequence = 2;
+        sim.step( 50ms, { { player, attack }, { player, release } } );
+        CHECK( actor.recoil > 0 );
+        CHECK( person.is_enemy() );
+        CHECK( ( role == 2 ? sim.guest_attack_progress( remote ) : sim.local_attack_progress() ) );
+        if( role ) {
+            CHECK_FALSE( ( role == 2 ? sim.local_attack_progress() : sim.guest_attack_progress( remote ) ) );
+        }
+    }
+    SECTION( "automatic melee leaves a peaceful NPC alone" ) {
+        attack.combat.primary_pressed = false;
+        attack.combat.melee_target.value = 0;
+        attack.combat.auto_melee = true;
+        sim.step( 50ms, { { player, attack } } );
+        CHECK_FALSE( person.is_enemy() );
+        CHECK( actor.recoil == 0 );
+    }
+    SECTION( "a player id is not an NPC target" ) {
+        attack.combat.melee_target.value = actor.realtime_entity_id();
+        sim.step( 50ms, { { player, attack } } );
+        CHECK_FALSE( person.is_enemy() );
+        CHECK( actor.recoil == 0 );
+    }
 }
 
 TEST_CASE( "remote_primary_input_uses_native_melee_with_an_independent_deadline",

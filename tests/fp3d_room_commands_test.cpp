@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <string>
@@ -26,7 +27,10 @@
 #include "creature_tracker.h"
 #include "current_map.h"
 #include "fp3d_admission.h"
+#include "fp3d_modern_ui.h"
+#include "fp3d_identity.h"
 #include "fp3d_guest.h"
+#include "options.h"
 #include "options_helpers.h"
 #include "mutation.h"
 #include "skill.h"
@@ -50,6 +54,7 @@
 #include "fp3d_fast.h"
 #include "fp3d_fling.h"
 #include "fp3d_peer_view.h"
+#include "fp3d_peer_pixels.h"
 #include "fp3d_peer_vehicles.h"
 #include "fp3d_quick_menu.h"
 #include "fp3d_save_preview.h"
@@ -1231,6 +1236,40 @@ TEST_CASE( "combat_feedback_uses_each_witness_region", "[mp_remote_view][mp_sct]
 
 // Opt-in. Run two isolated user directories on the same loopback port.
 // Only the host creates a fixture. All guest observations cross the real wire.
+TEST_CASE( "multiplayer_mod_requests_are_bound_to_the_host_world", "[mp_mod_sync]" )
+{
+    using namespace fp3d_multiplayer::room_mods;
+    WORLD world( "mod-transfer" );
+    world.active_mod_order = { mod_id( "dda" ) };
+    const auto token = fp3d_identity::uuid();
+    REQUIRE_FALSE( token.empty() );
+    const std::string query = token + R"({"id":"test_data","world":"room","offset":-1})";
+    catalog host;
+    REQUIRE( mod_id( "test_data" ).is_valid() );
+    CHECK( host.reply( world, "room", query ) == token );
+    world.active_mod_order.emplace_back( "test_data" );
+    CHECK( host.reply( world, "other-room", query ) == token );
+    CHECK( host.reply( world, "room", token + R"({"id":"dda","world":"room","offset":-1})" ) == token );
+    CHECK( host.reply( world, "room", token + R"({"id":"../test_data","world":"room","offset":-1})" ) == token );
+    CHECK( host.reply( world, "room", token + R"({"id":"test_data","world":"room","offset":0})" ) == token );
+    CHECK( host.reply( world, "room", "not a transfer" ).empty() );
+    download client;
+    client.inspect( json_loader::from_string( R"({"mods":["dda","test_data"],"mod_sync":1})" ).get_object() );
+    CHECK( client.state() == stage::none );
+    client.inspect( json_loader::from_string( R"({"mods":["dda","missing_room_test"]})" ).get_object() );
+    CHECK( client.state() == stage::failed );
+    CHECK_FALSE( client.error().empty() );
+    client.start();
+    CHECK( client.state() == stage::failed );
+    client.inspect( json_loader::from_string( R"({"mods":["dda","missing_room_test"],"mod_sync":1})" ).get_object() );
+    CHECK( client.state() == stage::checking );
+    REQUIRE( client.list().size() == 1 );
+    CHECK( client.list().front().id == "missing_room_test" );
+    client.receive( token + "unsolicited" );
+    CHECK( client.state() == stage::checking );
+    CHECK( client.progress() == 0 );
+}
+
 TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]" )
 {
     using namespace fp3d_multiplayer;
@@ -1273,6 +1312,32 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         mods.emplace_back( "magiclysm" );
     }
     mods.emplace_back( "test_data" );
+    // This opt-in fixture runs with a fresh, separate --user-dir for each process.
+    const bool transfer = std::getenv( "CDDA_ROOM_TEST_MOD_SYNC" ) != nullptr;
+    const mod_id extra( "mp_transfer_fixture" );
+    const mod_id second( "mp_transfer_other" );
+    if( transfer ) {
+        REQUIRE_FALSE( extra.is_valid() );
+        REQUIRE_FALSE( second.is_valid() );
+        mods.push_back( extra );
+        mods.push_back( second );
+        if( role == "host" ) {
+            for( const auto &id : { extra, second } ) {
+                const auto folder = PATH_INFO::user_moddir_path().get_unrelative_path() / id.str();
+                REQUIRE( std::filesystem::create_directories( folder / "nested" ) );
+                std::ofstream( folder / "modinfo.json" ) <<
+                        R"([{"type":"MOD_INFO","name":"联机测试","id":")" << id.str() <<
+                        R"(","dependencies":["dda"]}])";
+                std::ofstream( folder / "nested" / "data.json", std::ios::binary ) <<
+                        "[" << std::string( id == extra ? 560000 : 200, ' ' ) << "]";
+                std::ofstream( folder / "skip.cmd" ) << "not mod data";
+                std::ofstream( folder / "private.txt" ) << "not mod data";
+            }
+            world_generator->get_mod_manager().refresh_mod_list();
+            REQUIRE( extra.is_valid() );
+            REQUIRE( second.is_valid() );
+        }
+    }
     const tripoint_rel_omt away( 31, 0, 0 );
     select_method( method::ip );
     fp3d_lan::configure( { false, 0, {} } );
@@ -1322,6 +1387,17 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
             area.ter_set( tripoint_bub_ms( 66, 64, 0 ), ter_str_id( "t_dirt" ) );
         }
         const tripoint_bub_ms sign( 67, 65, 0 );
+        const override_option no_sway( "FP3D_2D_VEGETATION", "false" );
+        const override_option manual_melee( "FP3D_REALTIME_AUTO_ATTACK", "false" );
+        restore_on_out_of_scope speed( get_weather().windspeed );
+        restore_on_out_of_scope wind_override( get_weather().windspeed_override );
+        restore_on_out_of_scope heading( get_weather().winddirection );
+        restore_on_out_of_scope heading_override( get_weather().wind_direction_override );
+        get_weather().wind_direction_override = 45;
+        get_weather().winddirection = 45;
+        get_weather().windspeed_override = 29;
+        get_weather().windspeed = 29;
+        area.ter_set( tripoint_bub_ms( 68, 64, 0 ), ter_str_id( "t_grass_tall" ) );
         area.furn_set( sign, furn_str_id( "f_sign_warning" ).id() );
         area.set_signage( sign, warning );
         const tripoint_bub_ms animal( 69, 63, 0 );
@@ -1787,7 +1863,20 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
             share_combat_text( *remote, *pet, 7, m_critical, {}, false );
             record_creature_impact( *pet, 7 );
             REQUIRE( acknowledged( "verified-remote-impact" ) );
-            enter_room_chat( "/tp Guest Host" );
+            // Verify the remote actor's own attack preference on a map that the host cannot see.
+        {
+            const swap_map context( *region );
+            auto &enemy = spawn_test_monster( "mon_zombie", region->get_bub( remote->pos_abs() + point::east ) );
+            enemy.set_moves( -1000000 );
+            enemy.add_effect( efftype_id( "tied" ), 1_days );
+            remote->recoil = 0;
+        }
+        REQUIRE( acknowledged( "verified-auto-melee" ) );
+        CHECK_FALSE( get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" ) );
+        CHECK( remote->recoil > 0 );
+        CHECK_FALSE( sim.local_attack_progress() );
+        CHECK( &get_map() == &area );
+        enter_room_chat( "/tp Guest Host" );
             server.checkpoint_changes( false );
             REQUIRE( square_dist( remote->pos_abs(), origin ) <= 3 );
             REQUIRE( acknowledged( "verified-back-home" ) );
@@ -1865,6 +1954,47 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     }
     REQUIRE( client.request() );
     receive( [&] { return client.choosing; } );
+    if( transfer ) {
+        using room_mods::stage;
+        auto &download = client.mod_download;
+        receive( [&] { return download.state() != stage::checking; } );
+        CAPTURE( download.error() );
+        REQUIRE( download.state() == stage::offered );
+        REQUIRE( download.list().size() == 2 );
+        CHECK( download.list()[0].id == extra.str() );
+        CHECK( download.list()[0].size > 560000 );
+        CHECK( download.list()[1].size > 200 );
+        CHECK( download.total() == download.list()[0].size + download.list()[1].size );
+        CHECK( download.progress() == 0 );
+        REQUIRE_FALSE( extra.is_valid() );
+        WORLD before( "guest-before" );
+        std::string missing;
+        CHECK( client.configure( before, {}, missing ) == join_check::missing_mod );
+        CHECK( missing == extra.str() );
+        download.start();
+        receive( [&] { return download.progress() > 0 || download.state() == stage::failed; } );
+        REQUIRE( download.state() == stage::downloading );
+        download.cancel();
+        REQUIRE( download.state() == stage::offered );
+        REQUIRE( download.progress() == 0 );
+        REQUIRE_FALSE( extra.is_valid() );
+        download.start();
+        receive( [&] { return download.state() != stage::downloading; } );
+        CAPTURE( download.error() );
+        REQUIRE( download.state() == stage::none );
+        REQUIRE( extra.is_valid() );
+        REQUIRE( second.is_valid() );
+        const auto root = PATH_INFO::user_moddir_path().get_unrelative_path();
+        for( const auto &id : { extra, second } ) {
+            const auto dir = id->path.get_unrelative_path();
+            CHECK( dir.parent_path().parent_path().lexically_normal() == root.lexically_normal() );
+            CHECK( std::filesystem::file_size( dir / "nested" / "data.json" ) ==
+                   ( id == extra ? 560002 : 202 ) );
+            CHECK_FALSE( std::filesystem::exists( dir / "skip.cmd" ) );
+            CHECK_FALSE( std::filesystem::exists( dir / "private.txt" ) );
+        }
+        std::cout << "Two missing mods installed, cancelled partial transfer discarded" << std::endl;
+    }
     if( alpha.is_valid() ) {
         REQUIRE( client.characters.empty() );
     } else {
@@ -1915,6 +2045,30 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     receive( [&] { return !client.admitted.id.empty(); } );
     receive( [&] { return !screen.players.empty() && !screen.terrain.cells.empty(); } );
     receive( [&] { return !screen.hud.body_regions.empty(); } );
+    {
+        // Even with the host's animation off, a guest can animate the received map.
+        REQUIRE( screen.environment );
+        REQUIRE( screen.environment->wind_speed == 29 );
+        REQUIRE( screen.environment->wind_direction == 45 );
+        const auto grass = std::find_if( screen.terrain.cells.begin(), screen.terrain.cells.end(),
+        []( const auto &entry ) { return entry.second.first == "t_grass_tall" && !entry.second.remembered; } );
+        REQUIRE( grass != screen.terrain.cells.end() );
+        const point_abs_ms pos( grass->first.first, grass->first.second );
+        const override_option animate( "ANIMATIONS", "true" );
+        const override_option sway( "FP3D_2D_VEGETATION", "true" );
+        fp3d_vegetation::wind wind;
+        bool left = false;
+        bool right = false;
+        for( int t = 0; t <= 1000; t += 50 ) {
+            wind.update( t, screen.environment->wind_speed, true );
+            const auto pose = peer_foliage( wind, grass->second, pos, false );
+            REQUIRE( pose.ground_cover );
+            left |= pose.bend < 0.f;
+            right |= pose.bend > 0.f;
+        }
+        CHECK( left );
+        CHECK( right );
+    }
     if( alpha.is_valid() ) {
         CHECK( client.admitted.name == "Mutant" );
         const auto key = view().members.front().connection_id;
@@ -2426,12 +2580,11 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
     receive( [&] { return screen.dashboard.autodrive_kmh == 60; } );
     screen.menu.reset();
     screen.inventory.reset();
-    const auto wheel_click = [&]( int slot ) {
-        screen.device_menu = screen.dashboard;
-        const auto entries = screen.device_menu->device_choices( true );
-        REQUIRE( entries.size() >= 2 );
-        screen.menu = fp3d_quick_menu::create_context( entries, "Vehicle devices", 100 );
-        const double angle = slot * 6.28318530718 / std::min<size_t>( 8, entries.size() );
+    const override_option manual_melee( "FP3D_REALTIME_AUTO_ATTACK", "false" );
+    const auto click_sector = [&]( size_t slot, size_t count ) {
+        REQUIRE( screen.menu );
+        REQUIRE( slot < count );
+        const double angle = slot * 6.28318530718 / count;
         ImGui::GetIO().AddMousePosEvent( 640 + 140 * std::sin( angle ), 360 - 140 * std::cos( angle ) );
         draw();
         ImGui::GetIO().AddMouseButtonEvent( 0, true );
@@ -2440,6 +2593,21 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         draw();
         client.service();
     };
+    const auto wheel_click = [&]( int slot ) {
+        screen.device_menu = screen.dashboard;
+        const auto entries = screen.device_menu->device_choices( true );
+        screen.menu = fp3d_quick_menu::create_context( entries, "Vehicle devices", 100 );
+        click_sector( slot, std::min<size_t>( 8, entries.size() ) );
+    };
+    for( bool enabled : { true, false } ) {
+        const auto sequence = screen.action_sequence;
+        wheel_click( 2 );
+        REQUIRE_FALSE( screen.menu );
+        CHECK_FALSE( screen.device_menu );
+        CHECK( get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" ) == enabled );
+        CHECK( screen.action_sequence == sequence );
+        CHECK( screen.dashboard.controls );
+    }
     wheel_click( 1 );
     REQUIRE( screen.menu );
     draw();
@@ -2716,6 +2884,33 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         look( peer_sight::all, 0, true, true );
         std::cout << "loopback guest verified independent camera, planar and overhead sight" << std::endl;
         confirm( "verified-remote-impact" );
+        receive( alert );
+        CHECK_FALSE( screen.attack_progress );
+        const auto set_auto_melee = [&]( bool expected ) {
+            const bool magic = std::find( mods.begin(), mods.end(), mod_id( "magiclysm" ) ) != mods.end();
+            const auto entries = fp3d_quick_menu::realtime_entries( magic );
+            const auto toggle = std::find_if( entries.begin(), entries.end(), []( const auto &row ) {
+                return row.command && std::string( row.command ) == fp3d_quick_menu::auto_attack_command;
+            } );
+            REQUIRE( toggle != entries.end() );
+            screen.open_quick_actions();
+            click_sector( toggle - entries.begin(), entries.size() );
+            REQUIRE_FALSE( screen.menu );
+            const bool enabled = get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" );
+            REQUIRE( enabled == expected );
+            const auto seq = ++screen.sequence;
+            const auto cmd = R"({"sequence":)" + std::to_string( seq ) +
+                             R"(,"tick":)" + std::to_string( screen.tick ) +
+                             R"(,"version":)" + std::to_string( screen.version ) +
+                             R"(,"x":0,"y":0,"heading":0,"stance":0)" +
+                             ( enabled ? R"(,"auto_melee":true})" : "}" );
+            REQUIRE( send_message( key, fp3d_net::kind::command, cmd ) );
+            receive( [&] { return screen.input_ack == seq && ( !enabled || screen.attack_progress ); } );
+        };
+        set_auto_melee( true );
+        set_auto_melee( false );
+        receive( [&] { return !screen.attack_progress; } );
+        confirm( "verified-auto-melee" );
         receive( [&] {
             return screen.players.size() == 2 && std::abs( screen.players.front().x - start ) < 8 &&
                    !screen.terrain.vehicles.empty() && pet() != screen.creatures.end();
@@ -2733,6 +2928,211 @@ TEST_CASE( "guest_room_admission_and_personal_menus", "[.mp_admission_loopback]"
         std::cout << "loopback guest verified remote map, 3D views, impacts and return" << std::endl;
     }
     REQUIRE( wait_for( [] { return view().error == issue::closed; }, 10s ) );
+}
+
+// Run with one host and four separate guest profiles over loopback.
+TEST_CASE( "five_player_room_checkpoints", "[.mp_five]" )
+{
+    using namespace fp3d_multiplayer;
+    using namespace std::chrono_literals;
+    using test_clock = std::chrono::steady_clock;
+    REQUIRE( std::getenv( "CDDA_ROOM_TEST_ROLE" ) );
+    REQUIRE( std::getenv( "CDDA_ROOM_TEST_PORT" ) );
+    const std::string role = std::getenv( "CDDA_ROOM_TEST_ROLE" );
+    const std::string port = std::getenv( "CDDA_ROOM_TEST_PORT" );
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    const on_out_of_scope quit_video( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Guest room QA", 1280, 720, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "software" ) );
+    REQUIRE( renderer );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    tileset_cache cache;
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    tilecontext->load_tileset( "retrodays", false, true, false, false );
+
+    const std::vector<mod_id> mods{ mod_id( "dda" ), mod_id( "test_data" ) };
+    select_method( method::ip );
+    fp3d_lan::configure( { false, 0, {} } );
+    fp3d_lan::set_identity_directory( PATH_INFO::user_dir_path().get_unrelative_path() );
+    const on_out_of_scope cleanup( [] { fp3d_multiplayer::stop(); } );
+    const auto wait_for = [&]( const auto &ready, auto timeout ) {
+        const auto until = test_clock::now() + timeout;
+        while( test_clock::now() < until ) {
+            fp3d_multiplayer::tick();
+            if( ready() ) {
+                return true;
+            }
+            std::this_thread::sleep_for( 10ms );
+        }
+        return false;
+    };
+    if( role == "host" ) {
+        REQUIRE( world_generator->active_world );
+        WORLD &world = *world_generator->active_world;
+        restore_on_out_of_scope restore_options( world.WORLD_OPTIONS );
+        restore_on_out_of_scope restore_mods( world.active_mod_order );
+        world.active_mod_order = mods;
+        world.load_options( json_loader::from_string( R"([
+            {"name":"WORLD_SIMULATION_MODE","value":"modern_realtime"},
+            {"name":"REALTIME_DAY_MINUTES","value":"50"}
+        ])" ).get_array() );
+        REQUIRE_FALSE( room_rules( world ).empty() );
+        fp3d_lan::create( "Host", static_cast<std::uint16_t>( std::stoi( port ) ), false, true );
+        fp3d_multiplayer::choose_save( "Five players" );
+        REQUIRE( view().host );
+        REQUIRE( begin_loading( world.folder_path().get_unrelative_path() ) );
+        finish_loading( true );
+        clear_map();
+        clear_avatar();
+        clear_npcs();
+        set_time_to_day();
+        auto &area = get_map();
+        auto &host = get_avatar();
+        host.setpos( area, tripoint_bub_ms( 65, 65, 0 ) );
+        item pistol( itype_id( "m1911" ) );
+        pistol.set_itype_variant( "m1911_MEU" );
+        area.add_item_or_charges( tripoint_bub_ms( 67, 66, 0 ), pistol );
+        area.build_map_cache( 0, true );
+        realtime::native_player_simulation sim( *g, area, host, get_creature_tracker(), get_weather(),
+                get_timed_events(), get_scent(), realtime::player_id{ 1 }, 50 );
+        realtime::local_transport transport;
+        realtime::game_session session( sim, transport );
+        admission_server server( sim, session );
+        sim.step( 50ms, {} );
+        server.initialize( sim.snapshot( realtime::player_id{ 1 }, {} ) );
+        REQUIRE( server.initialized() );
+        REQUIRE( wait_for( [] { return view().members.size() == 5; }, 90s ) );
+        int id = 0;
+        for( const auto &member : view().members ) {
+            if( member.host ) {
+                continue;
+            }
+            avatar guest;
+            clear_character( guest );
+            guest.setID( character_id( 75380 + ++id ) );
+            guest.name = member.name;
+            guest.setpos( area, tripoint_bub_ms( 65 + id, 65, 0 ) );
+            guest.set_wielded_item( item( itype_id( "hammer" ) ) );
+            character_record record;
+            record.world = world_id();
+            record.owner = member.player_id;
+            record.native_id = guest.getID().get_value();
+            record.name = guest.name;
+            record.profession = guest.prof->ident().str();
+            record.x = guest.pos_abs().x() + 0.5;
+            record.y = guest.pos_abs().y() + 0.5;
+            record.z = guest.posz();
+            REQUIRE( store_character( world.folder_path(), record, &guest, scenario::generic()->ident().str() ) );
+        }
+        realtime::fixed_step_scheduler scheduler;
+        auto previous_frame = test_clock::now();
+        const auto advance = [&] {
+            const auto now = test_clock::now();
+            const auto elapsed = now - previous_frame;
+            previous_frame = now;
+            if( elapsed >= scheduler.time_until_input_window() ) {
+                server.collect_motion();
+            }
+            scheduler.advance( session, elapsed, false,
+                               transport.has_input_edge( sim, sim.time().tick, sim.state_version() ) );
+            session.receive_events();
+            server.service();
+        };
+        REQUIRE( wait_for( [&] {
+            advance();
+            return realtime::online_guests().size() == 4;
+        }, 60s ) );
+        REQUIRE( server.living_players().size() == 5 );
+        std::cout << "All five players active" << std::endl;
+        ImGuiContext *previous = ImGui::GetCurrentContext();
+        ImGuiContext *context = ImGui::CreateContext();
+        ImGui::SetCurrentContext( context );
+        const on_out_of_scope restore_context( [&] {
+            ImGui::DestroyContext( context );
+            ImGui::SetCurrentContext( previous );
+        } );
+        ImGui::GetIO().IniFilename = nullptr;
+        ImGui::GetIO().DisplaySize = { 1280.f, 720.f };
+        restore_on_out_of_scope palette( windowsPalette );
+        restore_on_out_of_scope colors( get_all_colors() );
+        color_loader<SDL_Color>().load( windowsPalette );
+        init_colors();
+        REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+        const on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+        REQUIRE( ImGui::GetIO().Fonts->AddFontFromFileTTF( "data/font/unifont.ttf", 18, nullptr,
+                 ImGui::GetIO().Fonts->GetGlyphRangesChineseFull() ) );
+        auto profile = fp3d_modern_ui::open_realtime( host, area, 1, std::nullopt );
+        int draws = 0;
+        const auto render_profile = [&] {
+            ImGui_ImplSDLRenderer3_NewFrame();
+            ImGui::NewFrame();
+            fp3d_modern_ui::update_realtime( *profile, false, draws % 4 == 0, std::nullopt );
+            ImGui::LogToBuffer();
+            profile->draw();
+            const std::string text = GImGui->LogBuffer.c_str();
+            ImGui::LogFinish();
+            ImGui::Render();
+            SDL_RenderClear( renderer.get() );
+            ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+            SDL_RenderPresent( renderer.get() );
+            if( ++draws > 1 ) {
+                REQUIRE( text.find( fp3d_ui::text( "Skills", "技能" ) ) != std::string::npos );
+                REQUIRE( text.find( "  0 / 0" ) != std::string::npos );
+            }
+        };
+        for( int n = 0; n < 3; ++n ) {
+            const auto start = sim.time().tick.value;
+            REQUIRE( wait_for( [&] {
+                advance();
+                render_profile();
+                return sim.time().tick.value >= start + 450;
+            }, 60s ) );
+            REQUIRE( realtime::online_guests().size() == 4 );
+            REQUIRE( g->save() );
+            std::cout << "Saved tick " << sim.time().tick.value << ", profile frames " << draws << std::endl;
+        }
+        REQUIRE( wait_for( [&] {
+            advance();
+            return view().members.size() == 1;
+        }, 60s ) );
+        return;
+    }
+    admission_client client;
+    fp3d_multiplayer::join( "127.0.0.1:" + port, role );
+    const auto receive = [&]( const auto &ready ) {
+        const bool arrived = wait_for( [&] {
+            client.service();
+            return ready() || client.failed || !client.error.empty();
+        }, 90s );
+        CAPTURE( client.error, client.failed, static_cast<int>( view().error ) );
+        REQUIRE( arrived );
+        REQUIRE( ready() );
+    };
+    receive( [&] { return client.can_join(); } );
+    REQUIRE( client.request() );
+    receive( [&] { return client.choosing; } );
+    REQUIRE( client.characters.size() == 1 );
+    REQUIRE( client.characters.front().name == role );
+    {
+        WORLD temporary( "guest-test" );
+        std::string missing;
+        REQUIRE( client.configure( temporary, [] { return true; }, missing ) == join_check::ready );
+    }
+    restore_on_out_of_scope restore_world( world_generator->active_world );
+    world_generator->active_world = nullptr;
+    REQUIRE( client.enter( client.characters.front().id ) );
+    auto &screen = client.world_view;
+    receive( [&] { return !client.admitted.id.empty() && screen.players.size() == 5 &&
+                          !screen.terrain.cells.empty(); } );
+    const auto first = screen.tick;
+    receive( [&] { return screen.tick >= first + 1410; } );
+    CHECK( screen.players.size() == 5 );
+    CHECK( std::any_of( screen.terrain.cells.begin(), screen.terrain.cells.end(), []( const auto &entry ) {
+        return entry.second.item == "m1911" && entry.second.item_variant == "m1911_MEU";
+    } ) );
+    std::cout << role << " received ticks " << first << " to " << screen.tick << std::endl;
 }
 
 TEST_CASE( "window_title_distinguishes_menu_and_single_player", "[window_status]" )

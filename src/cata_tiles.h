@@ -22,6 +22,7 @@
 #include "fp3d_creature_walk.h"
 #endif
 #include "animation.h"
+#include "fp3d_vegetation.h"
 #include "calendar.h"
 #include "coordinates.h"
 #include "creature.h"
@@ -144,6 +145,10 @@ class texture
         std::shared_ptr<SDL_Texture> sdl_texture_ptr;
         SDL_Rect srcrect = { 0, 0, 0, 0 };
         std::shared_ptr<const sprite_alpha_mask> alpha;
+#if defined(ENABLE_FP3D)
+        // Normalized top and hinge of the visible crown, excluding atlas padding.
+        mutable std::pair<float, float> crown = { -1.f, 0.f };
+#endif
 
     public:
         texture( std::shared_ptr<SDL_Texture> ptr,
@@ -181,6 +186,7 @@ class texture
                                      flip );
         }
 #if defined(ENABLE_FP3D)
+        std::pair<float, float> crown_bounds() const;
         void draw_water_bed( ImDrawList &list, point origin, int width, int height, float opacity ) const;
         bool render_zombie_walk( const SDL_Renderer_Ptr &renderer, const SDL_FRect &rect,
                                  int variant, int frame, bool mirror,
@@ -196,8 +202,16 @@ class texture
             const float h = sdl_texture_ptr->h;
             const SDL_FColor white{ 1.0f, 1.0f, 1.0f, opacity };
             SDL_ScaleMode mode = SDL_SCALEMODE_NEAREST;
-            const float inset = guard_atlas && SDL_GetTextureScaleMode( sdl_texture_ptr.get(), &mode ) &&
-                                mode == SDL_SCALEMODE_LINEAR ? 0.5f : 0.f;
+            float inset = 0.f;
+            if( guard_atlas && SDL_GetTextureScaleMode( sdl_texture_ptr.get(), &mode ) ) {
+                if( mode == SDL_SCALEMODE_LINEAR ) {
+                    inset = .5f;
+                } else if( corners[0].y != corners[1].y &&
+                           std::string_view( SDL_GetRendererName( renderer.get() ) ) != "software" ) {
+                    // Rotated edges can round into the neighbouring atlas cell even with nearest sampling.
+                    inset = .03125f;
+                }
+            }
             const float left = ( srcrect.x + inset ) / w;
             const float right = ( srcrect.x + srcrect.w - inset ) / w;
             const float top = ( srcrect.y + inset ) / h;
@@ -340,6 +354,9 @@ class tileset
 
         tile_type &create_tile_type( const std::string &id, tile_type &&new_tile_type );
         const tile_type *find_tile_type( const std::string &id ) const;
+#if defined(ENABLE_FP3D)
+        bool character_ground_shadow( const tile_type &tile ) const;
+#endif
 
         /**
          * Looks up tile by id + season suffix AND just raw id
@@ -554,7 +571,9 @@ class cata_tiles
                              const ImVec2 *cursor = nullptr,
                              TILE_CATEGORY category = TILE_CATEGORY::NONE, uint64_t entity_id = 0,
                              int connections = -1, int rotation_override = -1, int walk_frame = -1,
-                             const std::string &evolving_from = {}, const fp3d_evolution::layer *growth = nullptr ) const;
+                             const std::string &evolving_from = {}, const fp3d_evolution::layer *growth = nullptr,
+                             fp3d_vegetation::pose foliage = {},
+                             const fp3d_sprite_walk::transform *stride = nullptr ) const;
         void draw_debris( const std::string &tile, float x, float y, float size, float ms,
                           unsigned seed, bool dim, ImDrawList *list = nullptr ) const;
         void draw_peer_water( ImDrawList &list, const std::string &id, point_abs_ms world,
@@ -654,10 +673,10 @@ class cata_tiles
             const tile_type &tile, const weighted_int_list<std::vector<int>> &svlist,
             const point &, unsigned int loc_rand, bool rota_fg, int rota, lit_level ll,
             bool apply_night_vision_goggles, int retract, int &height_3d, const point &offset,
-            bool prefer_vehicle_top );
+            bool prefer_vehicle_top, fp3d_vegetation::pose foliage = {} );
         bool draw_tile_at( const tile_type &tile, const point &, unsigned int loc_rand, int rota,
                            lit_level ll, bool apply_night_vision_goggles, int retract, int &height_3d,
-                           const point &offset, bool prefer_vehicle_top );
+                           const point &offset, bool prefer_vehicle_top, fp3d_vegetation::pose foliage );
 
         /* Tile Picking */
         void get_tile_values( int t, const std::array<int, 4> &tn, int &subtile, int &rotation,
@@ -967,6 +986,8 @@ class cata_tiles
         bool animate_sprite_steps = false;
         uint64_t sprite_walk_frame = 0;
         bool sprite_walk_frame_active = false;
+        fp3d_vegetation::wind plant_wind;
+        uint64_t next_wind_frame = 0;
         const Creature *drawing_occupant = nullptr;
         const monster *drawing_monster = nullptr;
         static std::vector<std::pair<tripoint_abs_ms, uint64_t>> collect_sprite_hits(

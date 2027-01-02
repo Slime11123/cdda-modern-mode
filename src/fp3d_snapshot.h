@@ -22,6 +22,7 @@
 #include "calendar.h"
 #include "map_scale_constants.h"
 #include "fp3d_sky.h"
+#include "fp3d_sprite_walk.h"
 #include "fp3d_weather.h"
 #include "fp3d_hud.h"
 #include "fp3d_furniture.h"
@@ -246,7 +247,7 @@ struct sprite {
     int field_intensity = 0;
     bool field_emissive = false;
     int walk_actor = -1;     // Stable character ID for optional presentation animation.
-    bool walk_eligible = false;
+    fp3d_sprite_walk::gait walk_gait = fp3d_sprite_walk::gait::idle;
     // Confirmed horizontal offset relative to the native tile centre.
     std::optional<std::array<float, 2>> realtime_offset = std::nullopt;
     float zombie_playback_rate = 1.f;

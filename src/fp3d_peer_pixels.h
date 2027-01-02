@@ -4,10 +4,29 @@
 
 #include "fp3d_peer_view.h"
 #include "fp3d_pixel_effects.h"
+#include "fp3d_vegetation.h"
 #include "imgui/imgui.h"
 
 namespace fp3d_multiplayer
 {
+bool draw_peer_outfit( ImDrawList &list, const peer_pose &pose, ImVec2 top, float size,
+                       lit_level light, bool night_vision, ImVec2 cursor, const fp3d_sprite_walk::pose &step );
+
+inline fp3d_vegetation::pose peer_foliage( const fp3d_vegetation::wind &wind, const peer_tile &cell,
+        point_abs_ms world, bool furniture )
+{
+    if( !wind.active() || cell.remembered ||
+        ( cell.pixel_light < 0 ? cell.covered : !( cell.pixel_light & 1 ) ) ) {
+        return {};
+    }
+    if( furniture ) {
+        const furn_str_id id( cell.second );
+        return id.is_valid() ? wind.sample( id.obj(), cell.second, world ) : fp3d_vegetation::pose{};
+    }
+    const ter_str_id id( cell.first );
+    return id.is_valid() ? wind.sample( id.obj(), cell.first, world ) : fp3d_vegetation::pose{};
+}
+
 // The guest has no local simulation map. Only cells drawn from the currently
 // visible snapshot can receive effects, cast shadows or transmit light.
 class peer_pixels

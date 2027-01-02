@@ -56,6 +56,7 @@
 #include "game_constants.h"
 #include "item.h"
 #include "item_group.h"
+#include "item_spawn_rate.h"
 #include "itype.h"
 #include "json.h"
 #include "json_loader.h"
@@ -6819,7 +6820,7 @@ void vehicle::place_spawn_items( map &here )
         }
     }
 
-    const float spawn_rate = get_option<float>( "ITEM_SPAWNRATE" );
+    const float spawn_rate = item_group::spawn_rate();
     for( const vehicle_item_spawn &spawn : type->item_spawns ) {
         int part = part_with_feature( spawn.pos, "CARGO", false );
         if( part < 0 ) {

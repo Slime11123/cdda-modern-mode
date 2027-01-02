@@ -1,6 +1,7 @@
 #include "fp3d_compositor.h"
 
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1521,6 +1522,128 @@ TEST_CASE( "guest_draws_monster_health_and_visible_badges", "[.][peer_badge_tile
     teammate( true, false );
     mate.z = 0;
     teammate( true, true );
+}
+
+TEST_CASE( "vegetation_uses_world_position_and_wind_rate_without_simulation_ticks",
+           "[peer_pixels][vegetation_wind]" )
+{
+    using namespace fp3d_multiplayer;
+    const override_option animations( "ANIMATIONS", "true" );
+    const override_option enabled( "FP3D_2D_VEGETATION", "true" );
+    const override_option weather( "FP3D_2D_WEATHER", "false" );
+    const auto random = rng_get_engine();
+    const auto turn = calendar::turn;
+    const point_abs_ms pos( -54000, 73000 );
+    const ter_str_id tree( "t_tree" );
+    const auto cycles = [&]( int speed, int frame_ms ) {
+        fp3d_vegetation::wind wind;
+        float previous = 0.f;
+        bool rising = false;
+        int peaks = 0;
+        for( int t = 0; t <= 10000; t += frame_ms ) {
+            wind.update( t, speed, true );
+            const float current = wind.sample( tree.obj(), tree.str(), pos ).bend;
+            peaks += rising && current < previous;
+            rising = t > 0 && current > previous;
+            previous = current;
+        }
+        return peaks;
+    };
+    CHECK( cycles( 0, 20 ) == 0 );
+    const int breeze = cycles( 5, 20 );
+    const int gust = cycles( 40, 20 );
+    CHECK( breeze >= 4 );
+    CHECK( gust > 2 * breeze );
+    CHECK( cycles( 40, 50 ) == gust );
+    CHECK( cycles( 80, 20 ) > gust );
+
+    // Both sides of the swing should reach equally far from upright.
+    for( const int mph : { 4, 48, 120 } ) {
+        CAPTURE( mph );
+        fp3d_vegetation::wind wind;
+        float left = 0.f;
+        float right = 0.f;
+        for( int t = 0; t <= 2500; t += 10 ) {
+            wind.update( t, mph, true );
+            const auto pose = wind.sample( tree.obj(), tree.str(), pos );
+            left = std::min( left, pose.bend );
+            right = std::max( right, pose.bend );
+        }
+        CHECK( left < 0.f );
+        CHECK( right > 0.f );
+        CHECK( right == Approx( -left ).margin( .0001f ) );
+        CHECK( right < .05f );
+    }
+    fp3d_vegetation::wind centered;
+    centered.update( 0, 48, true );
+    const auto upright = centered.sample( tree.obj(), tree.str(), point_abs_ms( 0, 0 ) );
+    CHECK( upright.bend == 0.f );
+    CHECK( upright.animated );
+
+    fp3d_vegetation::wind host, guest;
+    host.update( 1000, 25, true );
+    guest.update( 5000, 25, true );
+    peer_tile cell;
+    cell.first = "t_tree";
+    cell.second = "f_plant_mature";
+    cell.pixel_light = 1;
+    const auto terrain = [&] { return peer_foliage( guest, cell, pos, false ).bend; };
+    const auto planted = [&] { return peer_foliage( guest, cell, pos, true ).bend; };
+    REQUIRE( terrain() != 0.f );
+    CHECK( peer_foliage( guest, cell, pos, false ).tree );
+    CHECK_FALSE( peer_foliage( guest, cell, pos, true ).tree );
+    CHECK( terrain() == host.sample( tree.obj(), tree.str(), pos ).bend );
+    CHECK( terrain() != peer_foliage( guest, cell, point_abs_ms( -53999, 73000 ), false ).bend );
+    CHECK( planted() != 0.f );
+    cell.remembered = true;
+    CHECK( terrain() == 0.f );
+    CHECK( planted() == 0.f );
+    cell.remembered = false;
+    cell.pixel_light = 2;
+    CHECK( terrain() == 0.f );
+    cell.pixel_light = -1;
+    cell.covered = true;
+    CHECK( planted() == 0.f );
+    cell.covered = false;
+    CHECK( planted() != 0.f );
+    {
+        const override_option local_off( "FP3D_2D_VEGETATION", "false" );
+        guest.update( 5100, 25, true );
+        CHECK( terrain() == 0.f );
+        CHECK( host.sample( tree.obj(), tree.str(), pos ).bend != 0.f );
+    }
+    guest.update( 5200, 25, false );
+    CHECK( terrain() == 0.f );
+    guest.update( 5300, 25, true );
+    cell.first = "t_tree_young";
+    CHECK( peer_foliage( guest, cell, pos, false ).tree );
+    for( const auto &id : { "t_shrub", "t_tree_young", "t_grass_tall", "t_bamboo" } ) {
+        CAPTURE( id );
+        cell.first = id;
+        CHECK( terrain() != 0.f );
+    }
+    for( const auto &id : { "f_dandelion", "f_cattails", "f_plant_seedling", "f_planter_mature" } ) {
+        CAPTURE( id );
+        cell.second = id;
+        CHECK( planted() != 0.f );
+    }
+    for( const auto &id : { "t_floor", "t_tree_dead", "t_wall", "t_dirt", "t_grass", "t_grass_white",
+                            "t_grass_alien", "t_grass_golf" } ) {
+        CAPTURE( id );
+        cell.first = id;
+        CHECK( terrain() == 0.f );
+    }
+    for( const auto &id : { "f_plant_seed", "f_planter", "f_table", "f_lilypad" } ) {
+        cell.second = id;
+        CHECK( planted() == 0.f );
+    }
+    guest.update( 5400, 0, true );
+    CHECK_FALSE( guest.active() );
+    const override_option none( "ANIMATIONS", "false" );
+    guest.update( 5500, 40, true );
+    CHECK_FALSE( guest.active() );
+    CHECK( calendar::turn == turn );
+    CHECK( ( random == rng_get_engine() ) );
 }
 
 TEST_CASE( "guest_pixel_effects_use_visible_host_samples_and_local_options", "[peer_pixels]" )

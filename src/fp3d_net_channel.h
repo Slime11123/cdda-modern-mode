@@ -18,7 +18,7 @@ enum class kind : std::uint8_t {
     ping = 1, pong = 2, ready = 3, characters_request = 4, characters = 5,
     create = 6, resume = 7, command = 8, chat = 9, snapshot = 10, delta = 11,
     poses = 12, resync = 13, interact = 14, inventory = 15, roster = 16, creatures = 17, movement_sample = 18,
-    save_preview = 19
+    save_preview = 19, mod_request = 20, mod_reply = 21
 };
 
 struct message {

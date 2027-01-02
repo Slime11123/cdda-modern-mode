@@ -175,6 +175,7 @@ bool local_transport::has_input_edge( const simulation &authority, simulation_ti
         // discrete input. Do not retime the world on every render frame.
         if( move.x != state->movement.x || move.y != state->movement.y ||
             move.stance != state->movement.stance || move.brake != state->movement.brake ||
+            combat.auto_melee != state->combat.auto_melee ||
             combat.primary_pressed || combat.primary_held != state->combat.primary_held ||
             combat.aim_held != state->combat.aim_held || combat.reload_pressed ||
             combat.cancel_pressed || combat.cycle_fire_mode ) {

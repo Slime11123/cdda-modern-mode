@@ -49,6 +49,7 @@
 #include "gates.h"
 #include "item.h"
 #include "item_group.h"
+#include "item_spawn_rate.h"
 #include "itype.h"
 #include "iuse.h"
 #include "iuse_actor.h"
@@ -2237,7 +2238,7 @@ void npc::shop_restock()
         }
 
         // This removes some items according to item spawn scaling factor
-        const float spawn_rate = get_option<float>( "ITEM_SPAWNRATE" );
+        const float spawn_rate = item_group::spawn_rate();
         if( spawn_rate < 1 ) {
             ret.remove_if( [spawn_rate]( auto & ) {
                 return !( rng_float( 0, 1 ) < spawn_rate );

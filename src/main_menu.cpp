@@ -243,6 +243,11 @@ class multiplayer_preview : public cataimgui::window
                 if( join_flow.waiting ) {
                     return false;
                 }
+                if( join_flow.mod_download.state() == fp3d_multiplayer::room_mods::stage::downloading ) {
+                    join_flow.mod_download.cancel();
+                    return false;
+                }
+                join_flow.mod_download = {};
                 join_flow.error.clear();
                 join_flow.failed = false;
                 if( !join_flow.draft.empty() ) {
@@ -470,7 +475,9 @@ class multiplayer_preview : public cataimgui::window
                 ImGui::Spacing();
                 if( in_room ) {
                     draw_room();
-                    draw_room_preview();
+                    if( join_flow.mod_download.state() == fp3d_multiplayer::room_mods::stage::none ) {
+                        draw_room_preview();
+                    }
                     if( lobby.host && direct && !lan ) {
                         draw_local_addresses();
                     }
@@ -628,7 +635,12 @@ class multiplayer_preview : public cataimgui::window
             };
             if( in_room ) {
                 ImGui::BeginDisabled( lobby.pending );
-                const bool leaving = ImGui::Button( fp3d_ui::text( "Leave room [Esc]", "离开房间 [Esc]" ) );
+                const bool transferring = join_flow.mod_download.state() ==
+                                           fp3d_multiplayer::room_mods::stage::downloading;
+                const bool leaving = ImGui::Button( transferring ?
+                                                     fp3d_ui::text( "Cancel download [Esc]", "取消下载 [Esc]" ) :
+                                                     join_flow.choosing ? fp3d_ui::text( "Back [Esc]", "返回 [Esc]" ) :
+                                                     fp3d_ui::text( "Leave room [Esc]", "离开房间 [Esc]" ) );
                 ImGui::EndDisabled();
                 if( leaving ) {
                     save_picker_open = false;
@@ -988,6 +1000,30 @@ class multiplayer_preview : public cataimgui::window
         void draw_enter_button( float width ) {
             const auto &lobby = fp3d_multiplayer::view();
             if( join_flow.choosing ) {
+                using fp3d_multiplayer::room_mods::stage;
+                using namespace world_panel_style;
+                auto &mods = join_flow.mod_download;
+                if( mods.state() == stage::offered || mods.state() == stage::failed ) {
+                    const bool retry = mods.state() == stage::failed;
+                    const char *name = retry ? fp3d_ui::text( "Retry", "重试" ) :
+                                       fp3d_ui::text( "Download & join", "下载并加入" );
+                    if( ImGui::GetItemRectSize().x + ImGui::CalcTextSize( name ).x +
+                        2 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x <= width ) {
+                        ImGui::SameLine();
+                    }
+                    ImGui::PushStyleColor( ImGuiCol_Button, color( primary ) );
+                    ImGui::PushStyleColor( ImGuiCol_ButtonHovered, color( primary_hover ) );
+                    ImGui::PushStyleColor( ImGuiCol_Border, color( accent ) );
+                    if( ImGui::Button( name ) ) {
+                        if( retry ) {
+                            join_flow.choosing = false;
+                            join_flow.request();
+                        } else {
+                            mods.start();
+                        }
+                    }
+                    ImGui::PopStyleColor( 3 );
+                }
                 return;
             }
             const auto *label = lobby.host ? fp3d_ui::text( "Start game", "开始游戏" ) :
@@ -1052,11 +1088,65 @@ class multiplayer_preview : public cataimgui::window
             ImGui::EndTable();
         }
 
+        void draw_mod_download() const {
+            using fp3d_multiplayer::room_mods::stage;
+            using fp3d_ui::text;
+            using namespace world_panel_style;
+            const auto &mods = join_flow.mod_download;
+            const auto size_label = []( size_t bytes ) {
+                if( bytes < 1024 ) {
+                    return std::to_string( bytes ) + " B";
+                }
+                return bytes < 1024 * 1024 ? string_format( "%.1f KiB", bytes / 1024.0 ) :
+                       string_format( "%.2f MiB", bytes / ( 1024.0 * 1024.0 ) );
+            };
+            ImGui::TextColored( color( accent ), "%s  %d", text( "Missing mods", "缺少的模组" ),
+                                static_cast<int>( mods.list().size() ) );
+            if( mods.state() == stage::checking ) {
+                ImGui::TextDisabled( "%s", text( "Checking sizes with host…", "正在向房主查询模组大小…" ) );
+            } else if( mods.state() == stage::failed ) {
+                ImGui::TextWrapped( "%s", mods.error().c_str() );
+            } else if( mods.state() == stage::downloading ) {
+                const auto label = size_label( mods.progress() ) + " / " + size_label( mods.total() );
+                ImGui::PushStyleColor( ImGuiCol_PlotHistogram, color( primary ) );
+                ImGui::ProgressBar( static_cast<float>( mods.progress() ) / mods.total(), ImVec2( -1.f, 0 ),
+                                    label.c_str() );
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::TextWrapped( "%s", text( "Only download from a trusted host. Installs in your mods folder and keeps existing files.",
+                                    "请只从信任的房主下载。模组将保存在你的 mods 目录中，已有文件会保留。" ) );
+                ImGui::TextColored( color( accent ), "%s  %s", text( "Total", "合计" ),
+                                    size_label( mods.total() ).c_str() );
+            }
+            ImGui::Spacing();
+            if( ImGui::BeginTable( "##room-mods", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH ) ) {
+                ImGui::TableSetupColumn( text( "Mod", "模组名称" ), ImGuiTableColumnFlags_WidthStretch );
+                ImGui::TableSetupColumn( text( "Size", "大小" ), ImGuiTableColumnFlags_WidthFixed,
+                                         ImGui::GetFontSize() * 7.f );
+                ImGui::TableHeadersRow();
+                for( const auto &mod : mods.list() ) {
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped( "%s", mod.name.c_str() );
+                    if( mod.id != mod.name ) {
+                        ImGui::TextDisabled( "%s", mod.id.c_str() );
+                    }
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted( mod.size ? size_label( mod.size ).c_str() :
+                                            mods.state() == stage::failed ? text( "Unavailable", "无法提供" ) : "…" );
+                }
+                ImGui::EndTable();
+            }
+        }
+
         void draw_room() {
             const auto &lobby = fp3d_multiplayer::view();
             if( !lobby.host && join_flow.choosing ) {
                 if( join_flow.waiting ) {
                     ImGui::TextUnformatted( fp3d_ui::text( "Waiting for host...", "等待房主确认…" ) );
+                    return;
+                }
+                if( join_flow.mod_download.state() != fp3d_multiplayer::room_mods::stage::none ) {
+                    draw_mod_download();
                     return;
                 }
                 const auto &error = join_flow.error;
@@ -1206,6 +1296,11 @@ class multiplayer_preview : public cataimgui::window
                 if( saves.empty() && !save_picker_open ) {
                     ImGui::TextDisabled( "%s", fp3d_ui::text( "Create a world from the menu above.",
                                          "暂无现代实时存档，可从上方菜单创建新世界。" ) );
+                }
+                if( chosen_save >= 0 && !save_picker_open ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text(
+                        "Guests can download supported mods enabled in this save from your computer.",
+                        "开局后，访客可从你的电脑下载此存档启用且支持传输的模组。" ) );
                 }
             } else {
                 if( !lobby.members.empty() &&
@@ -1448,6 +1543,7 @@ static std::optional<host_selection> show_multiplayer_preview(
     const std::optional<host_selection> &previous )
 {
     multiplayer_preview panel( saved_multiplayer_name(), previous );
+    fp3d_eos::directory_panel_scope directory_panel( true );
     const on_out_of_scope clear_chat( [] {
         if( !fp3d_multiplayer::view().host ) {
             fp3d_eos::forget_password();
@@ -1471,6 +1567,7 @@ static std::optional<host_selection> show_multiplayer_preview(
         const bool was_playing = !panel.join_flow.admitted.id.empty();
         panel.join_flow.service();
         const bool admitted = !panel.join_flow.admitted.id.empty();
+        directory_panel.set_guest_admitted( admitted );
         fp3d_eos::set_activity( admitted ? fp3d_eos::activity::multiplayer : fp3d_eos::activity::online );
         if( !was_playing && !panel.join_flow.admitted.id.empty() ) {
             fp3d_compositor::apply_world_entry_preferences();
@@ -2433,6 +2530,7 @@ bool main_menu::opening_screen()
     // The backdrop is optional: show the menu as soon as its own data is ready.
     // The regular presentation path polls for a validated live frame.
     loading_ui::end_startup();
+    const fp3d_eos::directory_panel_scope directory_panel( true );
     set_main_menu_demo_active( show_title );
     bool first_menu_presentation = true;
 #endif

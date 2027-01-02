@@ -1,4 +1,5 @@
 #include "item_group.h"
+#include "item_spawn_rate.h"
 
 #include <algorithm>
 #include <functional>
@@ -282,11 +283,14 @@ std::size_t Single_item_creator::create( ItemList &list,
                       modifier_count.first, modifier_count.second );
         }
     }
-    float spawn_rate = get_option<float>( "ITEM_SPAWNRATE" );
+    // Only leaf items subject to spawn scaling need a world option. In
+    // particular, assembling unscaled item groups during data loading does not.
+    const bool scale = type == S_ITEM && cnt > 0 && ( flags & spawn_flags::use_spawn_rate );
+    const float spawn_rate = scale ? item_group::spawn_rate() : 1.0f;
     for( ; cnt > 0; cnt-- ) {
         if( type == S_ITEM ) {
             item itm = create_single_without_container( birthday, rec );
-            if( flags & spawn_flags::use_spawn_rate && !itm.has_flag( STATIC( flag_id( "MISSION_ITEM" ) ) ) &&
+            if( scale && !itm.has_flag( STATIC( flag_id( "MISSION_ITEM" ) ) ) &&
                 rng_float( 0, 1 ) > spawn_rate ) {
                 continue;
             }

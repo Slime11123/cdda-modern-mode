@@ -323,6 +323,7 @@ struct peer_pose {
     std::optional<float> attack_progress = {};
     std::optional<realtime::furniture_drag> drag = {};
     static int posture( const Character &who, const map &area );
+    static fp3d_sprite_walk::gait walking_gait( int posture );
 };
 
 struct creature_pose : peer_pose {
@@ -599,6 +600,8 @@ struct peer_view {
         std::optional<float> pitch;
     };
     std::optional<pointer_action> pressed_action;
+    // Consumed once, through the same reliable command as a manual swing.
+    std::uint64_t confirmed_npc_attack = 0;
     std::optional<std::chrono::steady_clock::time_point> secondary_press;
     right_camera_drag map_drag;
     modern_2d_camera map_pan;
@@ -671,6 +674,8 @@ struct peer_view {
     std::vector<std::pair<std::string, std::string>> variant_rows;
     std::optional<std::string> install_variant;
     std::vector<std::pair<std::string, std::string>> field_rows;
+    // Keep labels and absolute endpoints alive for the entire connection menu.
+    std::vector<std::pair<std::pair<int, int>, std::string>> grid_rows;
     std::vector<std::pair<std::uint64_t, std::string>> tinder_rows;
     std::vector<std::pair<std::string, std::string>> spell_rows;
     std::uint64_t spell_entity = 0;

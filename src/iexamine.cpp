@@ -740,6 +740,24 @@ void iexamine::nanofab( Character &you, const tripoint_bub_ms &examp )
     }
 }
 
+bool realtime::spill_pump_fuel( Character &who, map &here, const tripoint_bub_ms &pump, item &fuel )
+{
+    /// @note \EFFECT_DEX decreases chance and volume of fuel spills.
+    if( !one_in( 10 + who.get_dex() ) ) {
+        return false;
+    }
+    add_msg( m_bad, _( "You accidentally spill the %s." ), fuel.type_name() );
+    const int maximum = std::max( 1, fuel.charges_per_volume( units::from_liter( 1 ) ) );
+    item spill = fuel.split( rng( 1, maximum * 8.0 / std::max( 1, who.get_dex() ) ) );
+    if( spill.is_null() ) {
+        here.add_item_or_charges( who.pos_bub( here ), fuel );
+        here.i_rem( pump, &fuel );
+    } else {
+        here.add_item_or_charges( who.pos_bub( here ), spill );
+    }
+    return true;
+}
+
 /// @brief Use "gas pump."
 /// @details Will pump any liquids on tile.
 void iexamine::gaspump( Character &you, const tripoint_bub_ms &examp )
@@ -789,22 +807,8 @@ void iexamine::gaspump( Character &you, const tripoint_bub_ms &examp )
             if( live && supply.get_item() != &*item_it ) {
                 return;
             }
-            /// @note \EFFECT_DEX decreases chance of spilling gas from a pump
-            if( one_in( 10 + you.get_dex() ) ) {
-                add_msg( m_bad, _( "You accidentally spill the %s." ), item_it->type_name() );
-                static const auto max_spill_volume = units::from_liter( 1 );
-                const int max_spill_charges = std::max( 1, item_it->charges_per_volume( max_spill_volume ) );
-                /// @note \EFFECT_DEX decreases amount of gas spilled, if gas is spilled from pump
-                const int qty = rng( 1, max_spill_charges * 8.0 / std::max( 1, you.get_dex() ) );
-
-                item spill = item_it->split( qty );
-                if( spill.is_null() ) {
-                    here.add_item_or_charges( you.pos_bub(), *item_it );
-                    items.erase( item_it );
-                } else {
-                    here.add_item_or_charges( you.pos_bub(), spill );
-                }
-
+            if( realtime::spill_pump_fuel( you, here, examp, *item_it ) ) {
+                return;
             } else if( live ) {
                 realtime::draw_map_liquid( you, here, examp, supply );
             } else {

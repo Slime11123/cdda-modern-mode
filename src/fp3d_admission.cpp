@@ -30,6 +30,7 @@
 #include "iuse_software.h"
 #include "realtime_modal_input.h"
 #include "character_id.h"
+#include "crash.h"
 #include "fp3d_guest.h"
 #include "fp3d_ui_language.h"
 #include "fp3d_abilities.h"
@@ -88,7 +89,9 @@ using clock_type = std::chrono::steady_clock;
 
 // The packet format and native character schema evolve independently.
 // CRC is a compatibility check for installed game data, not authentication.
-constexpr int room_protocol = 5;
+// Protocol 5 was shared by two incompatible builds. Older receivers
+// cannot decode cell_art, item variants or the new inventory row layout.
+constexpr int room_protocol = 6;
 
 std::map<std::string, std::string> room_options( const WORLD &world )
 {
@@ -224,6 +227,7 @@ std::string character_list( const WORLD &world, const std::string &owner, const 
     out.member( "world", world_id() );
     write_rules( out, digest );
     out.member( "mods", world.active_mod_order );
+    out.member( "mod_sync", 1 );
     out.member( "options" );
     out.start_array();
     const auto option = [&]( const std::string &key, const std::string &value ) {
@@ -419,6 +423,9 @@ std::vector<std::pair<const avatar *, std::string>> admission_server::visible_gu
 
 void admission_server::publish( active_guest &viewer, const std::string &key )
 {
+    const scoped_crash_stage crash( "host publishing (guests, endpoint, tick)",
+                                    static_cast<int>( guests.size() ), static_cast<int>( viewer.endpoint.value ),
+                                    static_cast<int>( authority.time().tick.value ) );
     const auto now = clock_type::now();
     const realtime::scoped_player_messages personal( viewer.player.get() );
     map &area = authority.guest_map( viewer.endpoint );
@@ -1347,6 +1354,9 @@ bool admission_server::prepare_item_save()
     if( !server->ensure_item_index() ) {
         return false;
     }
+    const scoped_crash_stage crash( "host saving items (guests, peers, tick)",
+                                    static_cast<int>( server->guests.size() ), static_cast<int>( server->peers.size() ),
+                                    static_cast<int>( server->authority.time().tick.value ) );
     // save_maps() runs before the character files, so allocate the part
     // identifiers while the vehicles are still going to be serialized.
     realtime::remember_seat( reality_bubble(), get_avatar() );
@@ -1382,6 +1392,9 @@ bool admission_server::prepare_item_save()
 
 bool admission_server::save_guest( active_guest &guest, realtime::pending_game_save *pending )
 {
+    const scoped_crash_stage crash( "host saving (guests, endpoint, tick)",
+                                    static_cast<int>( guests.size() ), static_cast<int>( guest.endpoint.value ),
+                                    static_cast<int>( authority.time().tick.value ) );
     if( !world_generator->active_world || !ensure_item_index() || !items->identify( *guest.player ) ) {
         return false;
     }
@@ -1828,6 +1841,7 @@ void admission_server::submit_input( active_guest &guest, const std::string &pay
                 command.combat.melee_target.value = id;
             }
             command.combat.cycle_fire_mode = obj.get_bool( "cycle_mode", false );
+            command.combat.auto_melee = obj.get_bool( "auto_melee", false );
             if( obj.get_bool( "thrust", false ) ) {
                 if( !obj.has_member( "primary" ) || obj.has_member( "aim" ) ||
                     command.combat.melee_target.value ||
@@ -1922,6 +1936,7 @@ void admission_server::collect_motion()
         command.movement.stance = static_cast<realtime::movement_stance>( held->stance );
         command.movement.brake = held->brake && guest.player->controlling_vehicle;
         command.movement.heading_degrees = held->camera;
+        command.combat.auto_melee = held->auto_melee;
         command.view_heading_degrees = std::remainder(
             std::atan2( held->y, held->x ) * 57.295779513 + held->camera, 360. );
         update_sight_heading( command, guest.sight );
@@ -1936,8 +1951,14 @@ void admission_server::service()
     if( !initialized() || !view().host || !world_generator->active_world ) {
         return;
     }
+    const scoped_crash_stage crash( "host service (guests, peers, tick)",
+                                    static_cast<int>( guests.size() ), static_cast<int>( peers.size() ),
+                                    static_cast<int>( authority.time().tick.value ) );
     const auto now = clock_type::now();
     if( now >= next_item_refresh ) {
+        const scoped_crash_stage refresh( "host item refresh (guests, prune, tick)",
+                                          static_cast<int>( guests.size() ), now >= next_item_prune,
+                                          static_cast<int>( authority.time().tick.value ) );
         next_item_refresh = now + std::chrono::seconds( 1 );
         if( ensure_item_index() ) {
             if( now >= next_item_prune ) {
@@ -2133,6 +2154,13 @@ void admission_server::service()
             if( request && request->type == kind::command && request->payload.size() <= 512 &&
                 guests.count( key ) ) {
                 submit_input( *guests.at( key ), request->payload );
+            } else if( request->type == kind::mod_request && !guests.count( key ) ) {
+                const auto reply = shared_mods.reply( *world_generator->active_world, world_id(),
+                                                      request->payload );
+                if( !reply.empty() ) {
+                    send_message( key, kind::mod_reply, reply );
+                }
+                break;
             } else if( request && request->type == kind::characters_request && !guests.count( key ) ) {
                 const auto &world = *world_generator->active_world;
                 const std::string prefix = "delete:" + world_id() + ":";
@@ -2402,6 +2430,9 @@ void admission_client::service()
     if( !running_program ) {
         world_view.service_menu( connection );
     }
+    if( choosing && !rejoining && !waiting && admitted.id.empty() ) {
+        mod_download.tick( connection, world_id );
+    }
     if( world_view.return_to_lobby ) {
         leave();
         chat::clear();
@@ -2426,7 +2457,11 @@ void admission_client::service()
             return;
         }
         try {
-            if( msg->type == kind::save_preview ) {
+            if( msg->type == kind::mod_reply ) {
+                if( choosing && !rejoining && !waiting && admitted.id.empty() ) {
+                    mod_download.receive( msg->payload );
+                }
+            } else if( msg->type == kind::save_preview ) {
                 if( admitted.id.empty() ) {
                     save_preview = msg->payload == "-" ? nullptr :
                                    std::make_shared<const std::string>( std::move( msg->payload ) );
@@ -2481,6 +2516,12 @@ void admission_client::service()
                     obj.get_member( "host" ).get_uint64() && std::isfinite( obj.get_float( "x" ) ) &&
                     std::isfinite( obj.get_float( "y" ) ) ) {
                     const auto save = fp3d_net::room_save_label( obj.get_string( "save", "" ) );
+                    if( !world_id.empty() && world_id != id ) {
+                        mod_download = {};
+                        choosing = false;
+                        settings.clear();
+                        accepted_rules.clear();
+                    }
                     world_id = id;
                     confirmed_save = save;
                     lobby_states.erase( connection );
@@ -2553,6 +2594,9 @@ void admission_client::service()
                         return;
                     }
                     accepted_rules = resume->rules;
+                } else if( obj.get_int( "protocol", -1 ) == room_protocol &&
+                           obj.get_int( "save_version", -1 ) == savegame_version ) {
+                    mod_download.inspect( obj );
                 }
                 settings = msg->payload;
                 characters = std::move( rows );
@@ -2610,6 +2654,7 @@ bool admission_client::request()
         return false;
     }
     entering = false;
+    mod_download = {};
     error.clear();
     waiting = send_message( connection, kind::characters_request, world_id );
     failed = !waiting;

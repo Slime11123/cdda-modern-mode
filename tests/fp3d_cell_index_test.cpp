@@ -5726,6 +5726,56 @@ TEST_CASE( "fp3d_monster_hit_uses_tileset_and_follows_only_the_struck_actor",
     CHECK( active.empty() );
 }
 
+TEST_CASE( "fp3d_realtime_billboard_walk_uses_cached_offsets_and_full_entity_ids",
+           "[fp3d][sprite_walk][gpu_presentation]" )
+{
+    SDL_Surface_Ptr surface( CreateSurfaceWithFormat( 0, 128, 128, 32, SDL_PIXELFORMAT_RGBA8888 ) );
+    REQUIRE( surface );
+    SDL_Renderer_Ptr renderer( SDL_CreateSoftwareRenderer( surface.get() ) );
+    REQUIRE( renderer );
+    fp3d_materials::set_tileset( std::make_shared<tileset>(), renderer );
+    on_out_of_scope cleanup( [] { fp3d_materials::release(); } );
+    fp3d_snapshot::scene_snapshot scene;
+    scene.origin = tripoint_abs_ms( 64, 64, 0 );
+    auto &actor = scene.sprites.emplace_back();
+    actor.is_avatar = GENERATE( false, true );
+    actor.kind = fp3d_snapshot::sprite_kind::character;
+    actor.id = actor.is_avatar ? "player_male" : "npc_female";
+    actor.position = scene.origin + tripoint_rel_ms( 0, -4, 0 );
+    actor.height = 1.8f;
+    actor.creature_entity_id = ( uint64_t{ 1 } << 34 ) + 5;
+    using fp3d_sprite_walk::gait;
+    const bool running = GENERATE( false, true );
+    actor.walk_gait = running ? gait::run : gait::walk;
+    fp3d_sprite_walk::tracker walk;
+    const auto view = fp3d_camera::orbit_pose( {}, 0, -4 );
+    const auto vertex = [&]( uint64_t now, float x ) {
+        actor.realtime_offset = std::array<float, 2>{ x, 0.f };
+        const auto world = fp3d_gpu_world_qa::prepare( scene, view, true, 512, 512, false, false,
+                           false, false, nullptr, nullptr, nullptr, false, nullptr, nullptr, 1.f,
+                           nullptr, nullptr, nullptr, nullptr, false, false, nullptr, false, false, false,
+                           { x, 0.f }, false, true, {}, 0, false, nullptr, 1.f, false, &walk, now );
+        REQUIRE( world );
+        REQUIRE( world->priority_actors.size() == 1 );
+        const auto &draw = world->priority_actors.front();
+        CHECK( world->instances[draw.first_instance].offset[0] == Approx( x ) );
+        const auto &mesh = world->geometry;
+        return mesh.vertices[mesh.indices[draw.first_index]].position;
+    };
+    const auto idle = vertex( 100, 0.f );
+    CHECK( vertex( 116, .1f ) == idle );
+    CHECK( vertex( 172, .2f ) != idle );
+    CHECK( ( vertex( 228, .2f ) == idle ) == running );
+    CHECK( vertex( 340, .2f ) == idle );
+    // A fast roster refresh may shift the instance by a fraction of a pixel.
+    // The resting billboard itself must not start a new stride.
+    CHECK( vertex( 356, .20048f ) == idle );
+    CHECK( vertex( 412, .2f ) == idle );
+    actor.walk_gait = gait::idle;
+    CHECK( vertex( 428, .3f ) == idle );
+    CHECK( vertex( 484, .4f ) == idle );
+}
+
 TEST_CASE( "fp3d_status_badges_form_a_column_in_both_3d_views",
            "[fp3d][gpu_presentation][status_badges]" )
 {

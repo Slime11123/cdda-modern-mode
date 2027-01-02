@@ -49,7 +49,7 @@ std::string encode_input( const held_motion &in )
     out.put( in.x + 1, 1 );
     out.put( in.y + 1, 1 );
     out.put( in.stance, 1 );
-    out.put( in.brake, 1 );
+    out.put( ( in.brake ? 1 : 0 ) | ( in.auto_melee ? 2 : 0 ), 1 );
     out.put( std::llround( std::remainder( in.camera, 360. ) * 100 ), 2 );
     return out.data;
 }
@@ -66,10 +66,11 @@ std::optional<held_motion> decode_input( std::string_view data )
     m.x = static_cast<int>( r.get( 1 ) ) - 1;
     m.y = static_cast<int>( r.get( 1 ) ) - 1;
     m.stance = r.get( 1 );
-    const auto brake = r.get( 1 );
-    m.brake = brake != 0;
+    const auto flags = r.get( 1 );
+    m.brake = ( flags & 1 ) != 0;
+    m.auto_melee = ( flags & 2 ) != 0;
     m.camera = r.number( 2 ) * .01;
-    if( !m.sequence || m.x > 1 || m.y > 1 || m.stance > 1 || brake > 1 || std::abs( m.camera ) > 180 ) {
+    if( !m.sequence || m.x > 1 || m.y > 1 || m.stance > 1 || flags > 3 || std::abs( m.camera ) > 180 ) {
         return {};
     }
     return m;

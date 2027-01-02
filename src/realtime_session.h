@@ -126,6 +126,8 @@ struct combat_intent {
     entity_id melee_target;
     // A single targeted mutation press, never a held weapon or an item supplied by a client.
     std::string ranged_mutation;
+    // Per-player consent for this sample. Only the authority chooses an automatic target.
+    bool auto_melee = false;
 };
 
 struct player_command {

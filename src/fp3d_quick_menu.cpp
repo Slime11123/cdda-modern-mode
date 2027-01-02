@@ -21,6 +21,7 @@
 #include "imgui/imgui.h"
 #include "input_context.h"
 #include "map.h"
+#include "options.h"
 #include "output.h"
 #include "sdltiles.h"
 #include "ui_manager.h"
@@ -230,8 +231,14 @@ class wheel : public cataimgui::window
                                               center.y + font * ( pages() > 1 ? 1.5f : .3f ) ) );
             if( ImGui::Button( fp3d_ui::text( "Back", "返回" ), ImVec2( inner * 1.3f, font * 1.4f ) ) ) { is_open = false; }
             if( selected >= 0 ) {
-                text( native_options.empty() ? options[selected].description : options[selected].label,
-                      center.x, center.y + outer + font, white );
+                // Native labels can span two lines in the sector. Keep the footer on one line.
+                if( native_options.empty() ) {
+                    text( options[selected].description, center.x, center.y + outer + font, white );
+                } else {
+                    std::string hint = options[selected].label;
+                    std::replace( hint.begin(), hint.end(), '\n', ' ' );
+                    text( hint.c_str(), center.x, center.y + outer + font, white );
+                }
             }
             text( pages() > 1 ? fp3d_ui::text( "Click to act / Scroll or PgUp and PgDn to change pages / Esc to close", "点击执行 / 滚轮或 PgUp、PgDn 翻页 / Esc 返回" ) :
                   fp3d_ui::text( "Click to act / Arrow keys to select / Enter to confirm / Esc to close", "点击执行 / 方向键选择 / Enter 确认 / Esc 返回" ), center.x, center.y + outer + font * 2.3f,
@@ -252,7 +259,7 @@ class wheel : public cataimgui::window
                            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground |
                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse ),
             scale( std::clamp( percent, 100, 150 ) / 100.0f ),
-            slots_per_page( std::clamp( slots, 8, 9 ) ), heading( caption ) {
+            slots_per_page( std::clamp( slots, 8, realtime_slots ) ), heading( caption ) {
             use_default_theme = false;
             for( const auto &choice : choices ) {
                 if( choice.visible ) {
@@ -535,10 +542,53 @@ std::vector<entry> entries( bool include_character_actions )
     return result;
 }
 
+entry auto_attack_entry()
+{
+    const bool enabled = get_option<bool>( auto_attack_command );
+    return { enabled ? fp3d_ui::text( "Auto attack\n [Enabled]", "自动攻击\n[已开启]" ) :
+             fp3d_ui::text( "Auto attack\n [Disabled]", "自动攻击\n[已关闭]" ),
+             enabled ? fp3d_ui::text( "Disable automatic melee attacks.", "点击关闭自动近战攻击。" ) :
+             fp3d_ui::text( "Automatically melee the nearest visible hostile in reach.",
+                            "点击开启，自动近战攻击范围内最近的可见敌对怪物。" ),
+             ACTION_NULL, auto_attack_command };
+}
+
+const char *toggle_auto_attack()
+{
+    // This is the local F5 preference. The usual combat input carries it to the host.
+    get_options().get_option( auto_attack_command ).setNext();
+    get_options().save();
+    return get_option<bool>( auto_attack_command ) ?
+           fp3d_ui::text( "Auto attack enabled.", "自动攻击已开启。" ) :
+           fp3d_ui::text( "Auto attack disabled.", "自动攻击已关闭。" );
+}
+
+std::vector<entry> realtime_entries( bool magiclysm )
+{
+    std::vector<entry> choices;
+    choices.reserve( realtime_slots );
+    for( const entry &option : entries() ) {
+        if( option.action != ACTION_THROW ) {
+            choices.push_back( option );
+        }
+    }
+    choices.push_back( { fp3d_ui::text( "Held item", "手上物品" ),
+                         fp3d_ui::text( "Quick wield, use, drop or stow an item.", "快速持握、使用、放下或收纳物品。" ),
+                         ACTION_NULL, "FP3D_HELD_ITEM" } );
+    choices.push_back( auto_attack_entry() );
+    if( magiclysm ) {
+        choices.push_back( { fp3d_ui::text( "Magiclysm", "大魔法" ),
+                             fp3d_ui::text( "Open the shared Magiclysm spell page.",
+                                            "打开共用的大魔法页面。" ),
+                             ACTION_NULL, "FP3D_MAGIC_MENU" } );
+    }
+    return choices;
+}
+
 int sector_at( float x, float y, float inner_radius, float outer_radius, int count )
 {
     if( !std::isfinite( x ) || !std::isfinite( y ) || inner_radius < 0 ||
-        outer_radius <= inner_radius || count < 1 || count > 9 ) {
+        outer_radius <= inner_radius || count < 1 || count > realtime_slots ) {
         return -1;
     }
     const float radius = std::hypot( x, y );
@@ -663,9 +713,9 @@ entry assist_entry( bool stop )
 }
 
 std::unique_ptr<cataimgui::window> create_context( const std::vector<entry> &choices,
-        const std::string &heading, int scale_percent )
+        const std::string &heading, int scale_percent, int slots_per_page )
 {
-    auto panel = std::make_unique<wheel>( choices, heading, scale_percent );
+    auto panel = std::make_unique<wheel>( choices, heading, scale_percent, slots_per_page );
     panel->enable_frame_input();
     return panel;
 }

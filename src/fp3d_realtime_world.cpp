@@ -2393,6 +2393,12 @@ bool game::run_realtime_world( int day_minutes )
                 quick_action = ACTION_LOOT;
             }
             command.combat.reload_pressed |= quick_action == ACTION_RELOAD_WIELDED;
+            command.combat.auto_melee = get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" ) &&
+                                        !quick_action && !mutation && !chosen_spell && !weapon_mode::wheel_open &&
+                                        !input.aim_held && !( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_RMASK ) &&
+                                        !input.interact_pressed && !input.interact_gesture.holding() &&
+                                        !input.reload_gesture.holding() && !input.actions_pressed &&
+                                        !input.wait_pressed && !fp3d_multiplayer::chat::typing();
             if( fp3d_compositor::view_3d() && !fp3d_compositor::overhead() ) {
                 command.view_heading_degrees = fp3d_compositor::movement_heading();
             } else if( command.combat.aim_point ) {
@@ -2645,6 +2651,9 @@ bool game::run_realtime_world( int day_minutes )
                           command.combat.primary_pressed || command.combat.primary_held ||
                           command.combat.aim_held || command.combat.cancel_pressed ||
                           command.combat.reload_pressed || command.combat.cycle_fire_mode;
+        if( command.local_interaction ) {
+            command.combat.auto_melee = false;
+        }
         session.submit( local_player, command );
         const realtime::frame_update frame = advance_world(
                 std::chrono::duration_cast<std::chrono::nanoseconds>( elapsed ), false );
@@ -3231,26 +3240,17 @@ bool game::run_realtime_world( int day_minutes )
             !u.is_dead_state() ) {
             authority.cancel_local_travel();
             publish_presentation( false );
-            auto entries = fp3d_quick_menu::entries( false );
-            entries.push_back( { fp3d_ui::text( "Held item", "手上物品" ),
-                                fp3d_ui::text( "Quick wield, use, drop or stow an item.", "快速持握、使用、放下或收纳物品。" ),
-                                ACTION_NULL, "FP3D_HELD_ITEM" } );
-            if( fp3d_modern_ui::magiclysm_enabled() ) {
-                entries.push_back( { fp3d_ui::text( "Magiclysm", "大魔法" ),
-                                     fp3d_ui::text( "Open the shared Magiclysm spell page.",
-                                                    "打开共用的大魔法页面。" ),
-                                     ACTION_NULL, "FP3D_MAGIC_MENU" } );
-            }
-            for( auto &entry : entries ) {
-                entry.visible = entry.action != ACTION_THROW;
-            }
+            const auto entries = fp3d_quick_menu::realtime_entries( fp3d_modern_ui::magiclysm_enabled() );
             const auto choice = run_live_menu( [&] {
                 return fp3d_quick_menu::show_context( entries,
-                                                      fp3d_ui::text( "Quick Actions", "快捷行动" ), 9 );
+                                                      fp3d_ui::text( "Quick Actions", "快捷行动" ),
+                                                      fp3d_quick_menu::realtime_slots );
             }, no_target );
             if( choice && !realtime_interaction_interrupted && !u.is_dead_state() ) {
                 if( tile_command( *choice ) == "FP3D_PICKUP_LONG" || choice->action == ACTION_PICKUP ) {
                     request_pickup();
+                } else if( tile_command( *choice ) == fp3d_quick_menu::auto_attack_command ) {
+                    add_msg( m_info, "%s", fp3d_quick_menu::toggle_auto_attack() );
                 } else if( tile_command( *choice ) == "FP3D_HELD_ITEM" ) {
                     open_panel( fp3d_modern_ui::held_item_page );
                 } else if( tile_command( *choice ) == "FP3D_PANEL" ) {

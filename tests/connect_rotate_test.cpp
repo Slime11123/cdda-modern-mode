@@ -21,11 +21,21 @@
 #include <cstdlib>
 #include <filesystem>
 #include <set>
+#include <utility>
 #include <vector>
+#include "cached_options.h"
 #include "cata_path.h"
 #include "cata_scope_helpers.h"
+#include "fp3d_peer_pixels.h"
+#include "fp3d_snapshot.h"
+#include "imgui/imgui_impl_sdlrenderer3.h"
 #include "lightmap.h"
+#include "item.h"
 #include "monster.h"
+#include "mutation.h"
+#include "npc.h"
+#include "options_helpers.h"
+#include "output.h"
 #include "sdltiles.h"
 #include "tile_variation.h"
 #endif
@@ -38,6 +48,14 @@ class cata_tiles_test_helper
 {
     public:
 #if defined(ENABLE_FP3D)
+        static void draw_plant( cata_tiles &tiles, const fp3d_vegetation::wind &wind,
+                                const tripoint_bub_ms &pos, point screen, const std::string &id, TILE_CATEGORY layer ) {
+            tiles.o = pos.raw().xy();
+            tiles.op = screen;
+            tiles.plant_wind = wind;
+            tiles.draw_from_id_string( id, layer, "", pos, 0, 0, lit_level::LIT, false );
+        }
+
         static void draw_zombie( cata_tiles &tiles, const monster &body, bool hit ) {
             const tripoint_bub_ms pos( 64, 64, 0 );
             tiles.o = pos.raw().xy();
@@ -52,6 +70,18 @@ class cata_tiles_test_helper
                                                lit_level::LIT, false ) );
             tiles.drawing_monster = nullptr;
             tiles.void_hit();
+        }
+
+        static bool draw_walker( cata_tiles &tiles, Character &who, point screen, uint64_t now ) {
+            const auto pos = who.pos_bub();
+            tiles.o = pos.raw().xy();
+            tiles.op = screen;
+            tiles.animate_sprite_steps = true;
+            tiles.sprite_walk_frame = now;
+            tiles.sprite_walk_frame_active = false;
+            int height = 0;
+            REQUIRE( tiles.draw_critter_sprite( pos, lit_level::LIT, height, {}, &who, true ) );
+            return tiles.sprite_walk_frame_active;
         }
 
         static auto overlapping_sprites( const point &pixel ) {
@@ -81,6 +111,349 @@ class cata_tiles_test_helper
 };
 
 #if defined(ENABLE_FP3D)
+TEST_CASE( "2d_vegetation_bends_above_the_roots_in_sdl_and_guest_tiles", "[.][vegetation_tiles]" )
+{
+    using namespace fp3d_multiplayer;
+    const override_option animate( "ANIMATIONS", "true" );
+    const override_option sway( "FP3D_2D_VEGETATION", "true" );
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const char *folder = std::getenv( "CDDA_VEGETATION_PREVIEW" );
+    const std::string pack = udp ? "UNDEAD_PEOPLE_BASE" : "UltimateCataclysm";
+    restore_on_out_of_scope names( TILESETS );
+    TILESETS.insert_or_assign( pack, udp ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / pack );
+    constexpr int size = 48;
+    constexpr int width = 6 * size;
+    constexpr int height = 5 * size;
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Vegetation", width, height, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    SDL_SetDefaultTextureScaleMode( renderer.get(), SDL_SCALEMODE_NEAREST );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    tileset_cache cache;
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    cata_tiles &tiles = *tilecontext;
+    tiles.load_tileset( pack, false, false, false );
+    tiles.set_draw_scale( 24 );
+    REQUIRE( tiles.get_tile_width() == size );
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [previous] {
+        ImGui::DestroyContext();
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = { width, height };
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    clear_avatar();
+    clear_map();
+    map &here = get_map();
+    const tripoint_bub_ms origin( 60, 60, 0 );
+    here.ter_set( origin + point( 1, 2 ), ter_str_id( "t_tree" ) );
+    here.ter_set( origin + point( 4, 2 ), ter_str_id( "t_tree_pine" ) );
+    here.ter_set( origin + point( 3, 3 ), ter_str_id( "t_shrub" ) );
+    here.ter_set( origin + point( 0, 4 ), ter_str_id( "t_grass_tall" ) );
+    here.furn_set( origin + point( 1, 4 ), furn_str_id( "f_dandelion" ).id() );
+    here.furn_set( origin + point( 5, 4 ), furn_str_id( "f_cattails" ).id() );
+    here.build_map_cache( 0, true );
+    REQUIRE( here.is_outside( origin ) );
+    for( const bool peer : { false, true } ) {
+        SDL_Surface_Ptr calm;
+        for( const int mph : { 0, 4, 48 } ) {
+            CAPTURE( peer, mph, pack );
+            fp3d_vegetation::wind wind;
+            SDL_Surface_Ptr first;
+            std::vector<float> initial_rows;
+            int changed = 0;
+            for( int frame = 0; frame <= ( folder ? 90 : 16 ); ++frame ) {
+                wind.update( frame * 50, mph, true );
+                REQUIRE( SDL_RenderClear( renderer.get() ) );
+                ImGui_ImplSDLRenderer3_NewFrame();
+                ImGui::NewFrame();
+                auto &list = *ImGui::GetBackgroundDrawList();
+                for( int y = 0; y < 5; ++y ) {
+                    for( int x = 0; x < 6; ++x ) {
+                        const auto p = origin + point( x, y );
+                        const auto world = here.get_abs( p ).xy();
+                        const point at( x * size, y * size );
+                        peer_tile cell;
+                        cell.first = here.ter( p ).id().str();
+                        cell.second = here.has_furn( p ) ? here.furn( p ).id().str() : "";
+                        cell.pixel_light = fp3d_pixel_effects::sample_light( here, here.get_cache_ref( 0 ), p );
+                        const auto draw = [&]( bool furn ) {
+                            const auto &id = furn ? cell.second : cell.first;
+                            const auto layer = furn ? TILE_CATEGORY::FURNITURE : TILE_CATEGORY::TERRAIN;
+                            if( peer ) {
+                                tiles.draw_peer_tile( list, id, at.x, at.y, size, false, lit_level::LIT, false,
+                                                      nullptr, layer, 0, 15, 0, -1, {}, nullptr,
+                                                      peer_foliage( wind, cell, world, furn ) );
+                            } else {
+                                cata_tiles_test_helper::draw_plant( tiles, wind, p, at, id, layer );
+                            }
+                        };
+                        draw( false );
+                        if( !cell.second.empty() ) {
+                            draw( true );
+                        }
+                    }
+                }
+                if( peer ) {
+                    // The shared foliage mesh may move vertices only along screen X.
+                    std::vector<float> rows;
+                    for( const auto &vertex : list.VtxBuffer ) {
+                        rows.push_back( vertex.pos.y );
+                    }
+                    if( frame == 0 ) {
+                        REQUIRE_FALSE( rows.empty() );
+                        initial_rows = rows;
+                    } else {
+                        REQUIRE( rows == initial_rows );
+                    }
+                }
+                ImGui::Render();
+                ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+                SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+                REQUIRE( pixels );
+                if( !calm ) {
+                    calm.reset( SDL_DuplicateSurface( pixels.get() ) );
+                    REQUIRE( calm );
+                }
+                // Compare whole regions, including the exposed trunk above ground.
+                const auto unchanged = [&]( const SDL_Surface &reference, int column, int y0, int y1 ) {
+                    const int x = column * size * 4;
+                    for( int y = y0; y < y1; ++y ) {
+                        const auto *a = static_cast<const Uint8 *>( reference.pixels ) + reference.pitch * y + x;
+                        const auto *b = static_cast<const Uint8 *>( pixels->pixels ) + pixels->pitch * y + x;
+                        if( !std::equal( a, a + size * 4, b ) ) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                CAPTURE( frame );
+                REQUIRE( unchanged( *calm, 2, 4 * size, height ) ); // Short grass.
+                REQUIRE( unchanged( *calm, 0, 4 * size, height ) ); // Below the tall grass tips.
+                REQUIRE( unchanged( *calm, 1, 7 * size / 4, 3 * size ) ); // Deciduous tree.
+                REQUIRE( unchanged( *calm, 4, 7 * size / 4, 3 * size ) ); // Pine.
+                if( folder ) {
+                    const auto name = std::string( peer ? "guest-" : "local-" ) +
+                                      std::to_string( mph ) + "-" + std::to_string( frame ) + ".bmp";
+                    REQUIRE( SDL_SaveBMP( pixels.get(), ( std::filesystem::u8path( folder ) / name ).string().c_str() ) );
+                }
+                if( !first ) {
+                    first = std::move( pixels );
+                    continue;
+                }
+                changed += !unchanged( *first, 1, size / 2, 3 * size / 2 );
+            }
+            CHECK( ( changed > 0 ) == ( mph > 0 ) );
+        }
+    }
+
+    // The ordinary map draw must keep animating even while standing still.
+    set_time_to_day();
+    auto &you = get_avatar();
+    you.setpos( here, origin + point( 2, 2 ) );
+    fp3d_snapshot::prepare_view( you, here );
+    restore_on_out_of_scope restore_x( POSX );
+    restore_on_out_of_scope restore_y( POSY );
+    restore_on_out_of_scope restore_speed( get_weather().windspeed );
+    POSX = 2;
+    POSY = 2;
+    const auto redraws = [&]( int mph ) {
+        get_weather().windspeed = mph;
+        std::multimap<point, formatted_text> strings;
+        color_block_overlay_container blocks;
+        tiles.draw( point::zero, you.pos_bub(), width, height, strings, blocks );
+        return tiles.sprite_walk_redraw_due( SDL_GetTicks() + 100 );
+    };
+    CHECK_FALSE( redraws( 0 ) );
+    CHECK( redraws( 24 ) );
+    here.ter_set( origin + point( 1, 2 ), ter_str_id( "t_grass" ) );
+    here.ter_set( origin + point( 4, 2 ), ter_str_id( "t_grass" ) );
+    here.ter_set( origin + point( 3, 3 ), ter_str_id( "t_grass" ) );
+    here.ter_set( origin + point( 0, 4 ), ter_str_id( "t_grass" ) );
+    here.furn_set( origin + point( 1, 4 ), furn_str_id::NULL_ID() );
+    here.furn_set( origin + point( 5, 4 ), furn_str_id::NULL_ID() );
+    fp3d_snapshot::prepare_view( you, here );
+    CHECK_FALSE( redraws( 48 ) );
+    here.ter_set( origin + point( 1, 2 ), ter_str_id( "t_tree" ) );
+    fp3d_snapshot::prepare_view( you, here );
+    CHECK( redraws( 24 ) );
+    const override_option off( "FP3D_2D_VEGETATION", "false" );
+    CHECK_FALSE( redraws( 24 ) );
+}
+
+TEST_CASE( "realtime_sprite_walk_lands_on_original_outfit_in_both_renderers", "[.][sprite_walk_pixels]" )
+{
+    using namespace fp3d_multiplayer;
+    const char *udp = std::getenv( "CDDA_TEST_UDP_TILESET" );
+    const char *folder = std::getenv( "CDDA_WALK_PREVIEW" );
+    const bool player_runs = GENERATE( false, true );
+    const bool take_turns = GENERATE( false, true );
+    const std::string pack = udp ? "UNDEAD_PEOPLE_BASE" : "UltimateCataclysm";
+    restore_on_out_of_scope names( TILESETS );
+    TILESETS.insert_or_assign( pack, udp ? cata_path( cata_path::root_path::unknown, udp ) :
+                               PATH_INFO::gfxdir() / pack );
+    constexpr int size = 128;
+    constexpr int width = 448;
+    constexpr int height = 216;
+    REQUIRE( SDL_InitSubSystem( SDL_INIT_VIDEO ) );
+    on_out_of_scope quit( [] { SDL_QuitSubSystem( SDL_INIT_VIDEO ); } );
+    SDL_Window_Ptr window( SDL_CreateWindow( "Sprite walk", width, height, SDL_WINDOW_HIDDEN ) );
+    REQUIRE( window );
+    SDL_Renderer_Ptr renderer( SDL_CreateRenderer( window.get(), "gpu" ) );
+    REQUIRE( renderer );
+    SDL_SetDefaultTextureScaleMode( renderer.get(), SDL_SCALEMODE_NEAREST );
+    GeometryRenderer_Ptr geometry = std::make_unique<DefaultGeometryRenderer>();
+    tileset_cache cache;
+    restore_on_out_of_scope restore_tiles( tilecontext );
+    tilecontext = std::make_shared<cata_tiles>( renderer, geometry, cache );
+    auto &tiles = *tilecontext;
+    tiles.load_tileset( pack, false, false, false );
+    tiles.set_draw_scale( 64 );
+    REQUIRE( tiles.get_tile_width() == size );
+    ImGuiContext *previous = ImGui::GetCurrentContext();
+    ImGui::CreateContext();
+    on_out_of_scope destroy( [previous] {
+        ImGui::DestroyContext();
+        ImGui::SetCurrentContext( previous );
+    } );
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().DisplaySize = { width, height };
+    REQUIRE( ImGui_ImplSDLRenderer3_Init( renderer.get() ) );
+    on_out_of_scope shutdown( [] { ImGui_ImplSDLRenderer3_Shutdown(); } );
+    clear_avatar();
+    clear_map();
+    clear_npcs();
+    set_time_to_day();
+    auto &you = get_avatar();
+    const auto old_id = you.realtime_entity_id();
+    on_out_of_scope cleanup( [&] {
+        you.set_realtime_entity_id( old_id );
+        you.set_realtime_tile_position( .5, .5 );
+        clear_npcs();
+        clear_avatar();
+    } );
+    restore_on_out_of_scope icons( show_creature_overlay_icons );
+    show_creature_overlay_icons = false;
+    const override_option shadows( "FP3D_2D_LIGHTING", "true" );
+    you.setpos( get_map(), tripoint_bub_ms( 65, 65, 0 ) );
+    avatar guest;
+    if( take_turns ) {
+        guest.set_body();
+        guest.normalize();
+        guest.setID( character_id( 85196 ) );
+        guest.setpos( get_map(), tripoint_bub_ms( 66, 65, 0 ) );
+    }
+    Character &other = take_turns ? static_cast<Character &>( guest ) :
+                       static_cast<Character &>( spawn_npc( point_bub_ms( 66, 65 ), "test_talker" ) );
+    const std::array<Character *, 2> actors{ &you, &other };
+    for( Character *who : actors ) {
+        const bool player = who == &you;
+        who->set_realtime_entity_id( player ? 11 : 12 );
+        const bool running = player == player_runs;
+        who->set_movement_mode( move_mode_id( running ? "run" : "walk" ) );
+        REQUIRE( who->is_running() == running );
+        who->male = !player;
+        who->facing = player ? FacingDirection::RIGHT : FacingDirection::LEFT;
+        who->clear_worn();
+        const trait_id hair( player ? "hair_long" : "hair_short" );
+        who->set_mutation( hair, hair->variant( player ? "black" : "red" ) );
+        for( const char *id : { "jeans", "sneakers", player ? "jacket_jean" : "jacket_army", "backpack" } ) {
+            REQUIRE( who->wear_item( item( itype_id( id ) ), false ) );
+        }
+    }
+    you.set_wielded_item( item( itype_id( "bat" ) ) );
+    // A randomly generated long gun can cover the shadow probe on the left.
+    other.set_wielded_item( item( itype_id( "crowbar" ) ) );
+    fp3d_snapshot::prepare_view( you, get_map() );
+    for( const bool peer : { false, true } ) {
+        fp3d_sprite_walk::tracker steps;
+        SDL_Surface_Ptr idle;
+        for( int frame = -1; frame <= ( take_turns ? 56 : 28 ); ++frame ) {
+            CAPTURE( pack, peer, player_runs, take_turns, frame );
+            const uint64_t now = 1000 + frame * 16;
+            SDL_SetRenderDrawColor( renderer.get(), 51, 63, 73, 255 );
+            REQUIRE( SDL_RenderClear( renderer.get() ) );
+            ImGui_ImplSDLRenderer3_NewFrame();
+            ImGui::NewFrame();
+            auto &list = *ImGui::GetBackgroundDrawList();
+            steps.begin_frame();
+            for( Character *who : actors ) {
+                const int local_frame = frame - ( take_turns && who != &you ? 28 : 0 );
+                const int travel = std::clamp( local_frame + 1, 0, 28 );
+                const int dx = who == &you ? travel : -travel;
+                const point at( who == &you ? 48 : 272, 48 );
+                // Alternate reliable and rounded fast coordinates even for the idle teammate.
+                const double noise = take_turns && peer && ( frame + 1 ) / 3 % 2 == 0 ? .00048 : 0.;
+                who->set_realtime_tile_position( .5 + double( dx ) / size + noise, .5 - noise );
+                const bool moving = local_frame >= 0 && local_frame < 28;
+                if( !peer ) {
+                    // Track the feet, cancelling only the sub-tile translation.
+                    CHECK( cata_tiles_test_helper::draw_walker( tiles, *who, at - point( dx, 0 ), now ) == moving );
+                } else {
+                    peer_pose pose;
+                    pose.id = who->realtime_entity_id();
+                    pose.flags = peer_pose::posture( *who, get_map() );
+                    pose.left = who->facing == FacingDirection::LEFT;
+                    pose.outfit = player_outfit::capture( *who );
+                    const auto &pos = who->realtime_tile_position();
+                    const auto step = steps.realtime( pose.id, pos[0], pos[1], 0, now,
+                                                      peer_pose::walking_gait( pose.flags ) );
+                    CHECK( step.active == moving );
+                    for( const auto &r : fp3d_pixel_effects::shadow_strips( at, size, size ) ) {
+                        list.AddRectFilled( { r.x, r.y }, { r.x + r.w, r.y + r.h }, IM_COL32( 5, 6, 19, 100 ) );
+                    }
+                    draw_peer_outfit( list, pose, { float( at.x ), float( at.y ) }, size, lit_level::LIT,
+                                      false, { -1, -1 }, step );
+                }
+            }
+            ImGui::Render();
+            ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+            SDL_Surface_Ptr pixels( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+            REQUIRE( pixels );
+            if( folder ) {
+                const auto name = std::string( peer ? "guest-" : "local-" ) +
+                                  ( take_turns ? "solo-" : "" ) +
+                                  ( player_runs ? "run-walk-" : "walk-run-" ) + std::to_string( frame ) + ".bmp";
+                REQUIRE( SDL_SaveBMP( pixels.get(), ( std::filesystem::u8path( folder ) / name ).string().c_str() ) );
+            }
+            if( !idle ) {
+                idle = std::move( pixels );
+            } else {
+                const auto unchanged = [&]( int x, int y, int w, int h ) {
+                    for( int row = y; row < y + h; ++row ) {
+                        const auto a = static_cast<const Uint8 *>( idle->pixels ) + idle->pitch * row + x * 4;
+                        const auto b = static_cast<const Uint8 *>( pixels->pixels ) + pixels->pitch * row + x * 4;
+                        if( !std::equal( a, a + w * 4, b ) ) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                for( const int x : { 0, width / 2 } ) {
+                    // At 16 ms per frame a runner lands twice per walking step.
+                    const int landing = ( x == 0 ) == player_runs ? 7 : 14;
+                    const bool stationary = take_turns && ( ( x == 0 ) != ( frame < 28 ) );
+                    CHECK( unchanged( x, 0, width / 2, height ) == ( stationary || frame % landing == 0 ) );
+                    // The exposed outer edge of the tileset shadow must not bob.
+                    CHECK( unchanged( x + 54, 120, 12, 52 ) );
+                    if( udp ) {
+                        // A rotated atlas corner used to sample the adjacent sprite.
+                        CHECK( unchanged( x + 160, 24, 22, 30 ) );
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE( "realtime_2d_zombie_hit_keeps_the_drawn_variant", "[.][undead_zombie_variant]" )
 {
     const char *path = std::getenv( "CATA_UNDEAD_TILESET_DIR" );

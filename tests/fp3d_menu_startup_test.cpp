@@ -15,6 +15,8 @@
 #include "cata_scope_helpers.h"
 #include "popup.h"
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_eos_directory_ui.h"
+#include "fp3d_main_menu_buttons.h"
 #include "fp3d_menu_demo.h"
 #include "options.h"
 #include "options_helpers.h"
@@ -62,9 +64,9 @@ TEST_CASE( "title worker shows creature actions even with every animation disabl
     const override_option background( fp3d_menu::background_option, "false" );
     const auto tileset = get_option<std::string>( "TILES" );
     const char *const animations[] = {
-        "FP3D_CREATURE_ANIMATION", "FP3D_CREATURE_ATTACK_ANIMATION", "FP3D_MONSTER_FALL",
-        "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_SPRITE_WALK_ANIMATION",
-        "ANIMATIONS", "ANIMATION_PROJECTILES", "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE"
+        "FP3D_CREATURE_ANIMATION", "FP3D_SPRITE_WALK_ANIMATION",
+        "ANIMATIONS", "ANIMATION_PROJECTILES", "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE",
+        "FP3D_2D_VEGETATION"
     };
     std::list<override_option> disabled;
     for( const char *id : animations ) {
@@ -96,6 +98,46 @@ TEST_CASE( "title demo dismisses realtime event popups without input", "[fp3d_me
     const auto result = event.query_once();
     CHECK_FALSE( result.wait_input );
     CHECK( result.action == "QUIT" );
+}
+
+TEST_CASE( "EOS roster follows title dialogs and guest admission", "[fp3d_menu_startup][eos_lobby]" )
+{
+    using fp3d_eos::directory_panel_scope;
+    const on_out_of_scope cleanup( [] {
+        fp3d_menu::set_title_link_input( false );
+        fp3d_eos::set_directory_name( {} );
+    } );
+    fp3d_eos::set_directory_name( "QA" );
+    CHECK_FALSE( directory_panel_scope::active() );
+    {
+        const directory_panel_scope title( true );
+        fp3d_menu::set_title_link_input( true );
+        CHECK( directory_panel_scope::active() );
+        fp3d_menu::set_title_link_input( false );
+        CHECK( directory_panel_scope::active() );
+        {
+            const directory_panel_scope create_character( false );
+            CHECK_FALSE( directory_panel_scope::active() );
+        }
+        CHECK( directory_panel_scope::active() );
+        {
+            directory_panel_scope room( true );
+            CHECK( directory_panel_scope::active() );
+            room.set_guest_admitted( false );
+            {
+                const directory_panel_scope create_guest( false );
+                CHECK_FALSE( directory_panel_scope::active() );
+            }
+            CHECK( directory_panel_scope::active() );
+            room.set_guest_admitted( true );
+            CHECK_FALSE( directory_panel_scope::active() );
+            room.set_guest_admitted( false );
+            CHECK( directory_panel_scope::active() );
+            room.set_guest_admitted( true );
+        }
+        CHECK( directory_panel_scope::active() );
+    }
+    CHECK_FALSE( directory_panel_scope::active() );
 }
 
 TEST_CASE( "title popups keep presenting while blocked on input", "[fp3d_menu_startup]" )

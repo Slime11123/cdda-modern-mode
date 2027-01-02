@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "cata_catch.h"
+#include "debug.h"
 #include "cata_scope_helpers.h"
 #include "cata_tiles.h"
 #include "fp3d_material_worker.h"
@@ -778,6 +779,25 @@ TEST_CASE( "fp3d_material_request_groups_preserve_distinct_recipes", "[fp3d][mat
 }
 
 #if defined(_WIN32)
+TEST_CASE( "guest_map_extensions_do_not_open_debug_prompts", "[fp3d][mp_world_art]" )
+{
+    fp3d_multiplayer::peer_view guest;
+    bool applied = false;
+    const std::string errors = capture_debugmsg_during( [&] {
+        applied = guest.apply_terrain(
+                      R"({"base":0,"version":1,"z":0,"cells":[],"future_art":[[1,2]]})", true );
+    } );
+    REQUIRE( applied );
+    CHECK( errors.empty() );
+    const std::string stale = capture_debugmsg_during( [&] {
+        applied = guest.apply_terrain(
+                      R"({"base":2,"version":3,"z":0,"cells":[],"cell_art":[[1,2,"",2]]})", false );
+    } );
+    CHECK_FALSE( applied );
+    CHECK( stale.empty() );
+    CHECK( guest.terrain.version == 1 );
+}
+
 TEST_CASE( "guest_cell_art_tracks_only_visible_replacements", "[fp3d][mp_world_art]" )
 {
     using namespace fp3d_multiplayer;

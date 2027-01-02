@@ -540,7 +540,11 @@ bool paint_sprite( const fp3d_snapshot::sprite &image, const SDL_Rect &slot,
         const bool monster_shadow = image.kind == fp3d_snapshot::sprite_kind::monster &&
                                     layers.empty() && !( symbol && *symbol ) &&
                                     ( fp3d_models::undead() || fp3d_models::family() );
-        const int background = ( image.kind == fp3d_snapshot::sprite_kind::held_item || monster_shadow ) &&
+        // A ground shadow baked into a moving billboard would hover and tilt with its owner.
+        const bool character_shadow = image.kind == fp3d_snapshot::sprite_kind::character &&
+                                      layers.empty() && selected->character_ground_shadow( tile );
+        const int background = ( image.kind == fp3d_snapshot::sprite_kind::held_item || monster_shadow ||
+                                 character_shadow ) &&
                                sprites.foreground >= 0 ? -1 : sprites.background;
         for( bool foreground : { false, true } ) {
             const int index = foreground ? sprites.foreground : background;

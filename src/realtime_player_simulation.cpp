@@ -174,9 +174,9 @@ watch::watch( const monster &subject ) : who( subject )
         identifiable( who ) ) {
         id = who.realtime_entity_id();
         before = who.type->id.str();
-        static const efftype_id downed( "downed" );
-        seen = get_option<bool>( "FP3D_MONSTER_EVOLUTION" ) && get_avatar().sees( get_map(), who ) &&
-               ( !who.has_effect( downed ) || !get_option<bool>( "FP3D_MONSTER_FALL" ) );
+        // Record the witnessed change even during knockdown. The renderer
+        // gives the fall priority while that pose is still active.
+        seen = get_option<bool>( "FP3D_CREATURE_ANIMATION" ) && get_avatar().sees( get_map(), who );
     }
 }
 
@@ -4242,7 +4242,7 @@ static void advance_liquid_job( avatar &actor, std::chrono::milliseconds elapsed
             if( !supply && targets.size() == 2 && targets.back() &&
                 targets.back().where() == item_location::type::map ) {
                 if( actor.activity.get_str_value( 1 ) == measured_map_tag ) {
-                    // Kegs and vats are sealed to ordinary pickup. Native transfer still
+                    // Kegs, vats and fuel pumps use dedicated draws. Native transfer still
                     // checks the saved fixture, stack identity, owner and range.
                     map &area = get_map();
                     const auto tile = targets.back().pos_bub( area );
@@ -4251,6 +4251,9 @@ static void advance_liquid_job( avatar &actor, std::chrono::milliseconds elapsed
                                  ( ( area.i_at( tile ).size() == 1 &&
                                      ( area.furn( tile )->keg_capacity > 0_ml ||
                                        vat_allows_draw( area, tile, *targets.back() ) ) ) ||
+                                   ( can_reach_door( actor, area, area.get_abs( tile ) ) &&
+                                     ( area.has_furn( tile ) ? area.furn( tile )->has_examine( iexamine::gaspump ) :
+                                       area.ter( tile )->has_examine( iexamine::gaspump ) ) ) ||
                                    ( area.accessible_items( tile ) &&
                                      ( area.furn( tile )->has_examine( iexamine::finite_water_source ) ||
                                        area.ter( tile )->has_examine( iexamine::finite_water_source ) ) ) ) &&
@@ -5624,7 +5627,8 @@ void native_player_simulation::update_guests( std::chrono::milliseconds elapsed,
         if( combat.primary_pressed || combat.primary_held || combat.aim_held ) {
             remote.stop_travel();
         }
-        if( combat.aim_held || combat.primary_pressed || combat.primary_held || combat.cycle_fire_mode ) {
+        if( combat.aim_held || combat.primary_pressed || combat.primary_held ||
+            combat.cycle_fire_mode || combat.auto_melee ) {
             const auto previous_deadline = remote.action.next_attack;
             const auto previous_facing = body.facing;
             update_combat( body, area, remote.entity, remote.action, combat, elapsed + bonus, true );
@@ -9625,7 +9629,12 @@ void native_player_simulation::update_combat( avatar &attacker, map &area, entit
         update_ranged( attacker, area, source, state, input, weapon, elapsed );
     } else {
         state.lower();
-        const bool swing = ( input.primary_pressed || input.primary_held ) &&
+        // Only an idle weapon can acquire a target. Never turn a manual aim,
+        // reload or selected target into an assisted attack.
+        const bool assist = input.auto_melee && !input.aim_held && !input.aim_point &&
+                            !input.melee_target.value && !input.reload_pressed && !input.cycle_fire_mode &&
+                            !attacker.controlling_vehicle && ( !weapon || !weapon->is_gun() );
+        const bool swing = ( input.primary_pressed || input.primary_held || assist ) &&
                            core.time().action_time >= state.next_attack;
         const bool braced = input.aim_held && modern_reach::range( attacker, weapon ) > 0;
         if( able && !input.cancel_pressed && ( swing || braced ) ) {
@@ -9647,6 +9656,7 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
     const item_location weapon = attacker.get_wielded_item();
     const int range = modern_reach::range( attacker, weapon );
     const bool braced = range && input.aim_held;
+    const bool automatic = swing && input.auto_melee && !input.primary_pressed && !input.primary_held;
     const melee_reach_profile reach = range ? polearm_attack( range, braced ) :
                                       weapon ? melee_reach_for( weapon->typeId().str(), weapon->reach_range( attacker ) ) :
                                       melee_reach_for( {}, 1 );
@@ -9657,7 +9667,7 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
     const double half_cone = reach.half_angle_degrees * pi / 180.0;
     const double cone_threshold = std::cos( half_cone );
     const native_collision_map terrain( area );
-    monster *target = nullptr;
+    Creature *target = nullptr;
     double nearest = reach.max_distance;
     // A sprite hit already supplied a corrected bearing. For bare camera
     // rays, reject candidates above or below the visible attack corridor.
@@ -9668,16 +9678,15 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
         const world_position tip{ origin.x + range * forward_x, origin.y + range * forward_y, origin.z };
         state.reach.status = has_clear_segment( origin, tip, terrain ) ? cue::empty : cue::blocked;
     }
-    const auto consider = [&]( const monster_motions::value_type &entry ) {
-        monster &candidate = *entry.second.actor;
-        if( candidate.is_dead() ) {
+    const auto consider = [&]( Creature &candidate, const world_position &position ) {
+        if( candidate.is_dead_state() ) {
             return;
         }
-        const world_position position = core.position_of( entry.first ).value();
         const double sx = position.x - origin.x;
         const double sy = position.y - origin.y;
         const double distance = std::hypot( sx, sy );
-        if( position.z != origin.z || sx * forward_x + sy * forward_y < distance * cone_threshold ) {
+        if( position.z != origin.z ||
+            ( !automatic && sx * forward_x + sy * forward_y < distance * cone_threshold ) ) {
             return;
         }
         if( pitch ) {
@@ -9693,8 +9702,12 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
             }
             return;
         }
+        if( automatic && ( !area.inbounds( candidate.pos_abs() ) ||
+                           attacker.attitude_to( candidate ) != Creature::Attitude::HOSTILE ) ) {
+            return;
+        }
         if( !has_clear_segment( origin, position, terrain ) ||
-            ( ( braced || input.melee_target.value ) && !attacker.sees( area, candidate ) ) ) {
+            ( ( automatic || braced || input.melee_target.value ) && !attacker.sees( area, candidate ) ) ) {
             return;
         }
         target = &candidate;
@@ -9708,7 +9721,18 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
         // different creature or consume the next valid click's cooldown.
         const auto picked = monsters.find( input.melee_target );
         if( picked != monsters.end() ) {
-            consider( *picked );
+            consider( *picked->second.actor, core.position_of( picked->first ).value() );
+        } else if( !automatic ) {
+            // Only a deliberate pick can initiate aggression. A player id,
+            // stale pick or obscured NPC must never become a free swing.
+            for( npc &person : owner.all_npcs() ) {
+                if( person.realtime_entity_id() == input.melee_target.value &&
+                    ( input.primary_pressed || ( input.primary_held && person.is_enemy() ) ) &&
+                    !person.is_hallucination() && area.inbounds( person.pos_abs() ) ) {
+                    consider( person, saved_position( person ) );
+                    break;
+                }
+            }
         }
         if( !target ) {
 #if defined(TILES) && defined(ENABLE_FP3D)
@@ -9721,11 +9745,22 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
         }
     } else {
         for( const auto &entry : monsters ) {
-            consider( entry );
+            consider( *entry.second.actor, core.position_of( entry.first ).value() );
+        }
+        // Aimed thrusts and directional swings may hit existing enemies.
+        // Keep automatic melee and incidental swings away from bystanders.
+        if( !automatic ) {
+            for( npc &person : owner.all_npcs() ) {
+                if( person.is_enemy() && !person.is_hallucination() && area.inbounds( person.pos_abs() ) &&
+                    person.posz() == attacker.posz() && square_dist( attacker.pos_abs(), person.pos_abs() ) <=
+                    static_cast<int>( std::ceil( reach.max_distance ) ) && attacker.sees( area, person ) ) {
+                    consider( person, saved_position( person ) );
+                }
+            }
         }
     }
 
-    if( !swing ) {
+    if( !swing || ( automatic && !target ) ) {
         return std::nullopt;
     }
     if( braced ) {
@@ -9744,7 +9779,17 @@ std::optional<std::chrono::milliseconds> native_player_simulation::update_melee(
         attacker.set_moves( before );
     } );
     if( target ) {
-        attacker.melee_attack_continuous( *target, braced || nearest > close_melee_distance );
+        if( automatic ) {
+            const auto delta = target->pos_abs() - attacker.pos_abs();
+            const int horizontal = owner.is_tileset_isometric() ? delta.x() + delta.y() : delta.x();
+            if( horizontal != 0 ) {
+                attacker.facing = horizontal < 0 ? FacingDirection::LEFT : FacingDirection::RIGHT;
+            }
+        }
+        if( attacker.melee_attack_continuous( *target, braced || nearest > close_melee_distance ) &&
+            target->is_npc() ) {
+            target->as_npc()->on_attacked( attacker );
+        }
     }
     const item_location current = attacker.get_wielded_item();
     const int spent = std::max( 0, before - attacker.get_moves() );

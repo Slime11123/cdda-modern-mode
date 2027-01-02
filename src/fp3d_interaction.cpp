@@ -1648,7 +1648,8 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
     } else if( !creature ) {
         const map_data_common_t &surface = here.has_furn( p ) ?
                                            static_cast<const map_data_common_t &>( furniture ) : terrain;
-        const bool examines = surface.has_examine( iexamine::water_source ) ||
+        const bool examines = surface.has_examine( "appliance_convert" ) ||
+                              surface.has_examine( iexamine::water_source ) ||
                               surface.has_examine( "cardreader" ) || ( !surface.has_examine( iexamine::none ) &&
                               !surface.has_examine( iexamine::invalid ) && surface.can_examine( p ) );
         if( vp ) {
@@ -1669,6 +1670,9 @@ std::vector<fp3d_quick_menu::entry> context_2d_entries( const tripoint_bub_ms &p
                                 ACTION_EXAMINE, nullptr, !you.is_mounted() } );
         } else if( examines || here.has_flag( ter_furn_flag::TFLAG_CONSOLE, p ) ) {
             const auto label = [&]() -> const char * {
+                if( surface.has_examine( "appliance_convert" ) ) {
+                    return fp3d_ui::text( "Connect to power grid", "连接电网" );
+                }
                 if( surface.has_examine( iexamine::chainfence ) ) {
                     return fp3d_ui::text( "Climb over obstacle", "翻越障碍物" );
                 }

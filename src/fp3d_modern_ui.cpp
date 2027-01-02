@@ -499,6 +499,11 @@ const char *install_gunmod_label()
     return fp3d_ui::text( "Gun modification", "枪械改造" );
 }
 
+const char *stow_held_item_label()
+{
+    return fp3d_ui::text( "Stow in a suitable pocket", "放到背包合适位置" );
+}
+
 // Fade UI surfaces independently from foreground labels, icons and outlines.
 class scoped_surface_opacity
 {
@@ -688,7 +693,13 @@ class panel : public cataimgui::window
         std::vector<std::pair<std::string, std::string>> needs;
         std::vector<std::pair<std::string, std::string>> effects;
         using skill_row = fp3d_multiplayer::character_profile::skill_row;
-        std::vector<skill_row> skills;
+        struct skill_line {
+            std::string name;
+            std::string label;
+            std::string description;
+            int exercise;
+        };
+        std::vector<skill_line> skills;
         bool character_dirty = true;
         bool recipes_loaded = false;
         std::map<crafting_category_id, std::string> recipe_categories;
@@ -1814,6 +1825,8 @@ class panel : public cataimgui::window
                                               bool supply = false ) {
                     const char *label = supply && remote && remote->tank_supply ?
                                         fp3d_ui::text( "Fill from vehicle", "从车辆装取" ) :
+                                        supply && peer && peer->pump_charges > 0 ?
+                                        fp3d_ui::text( "Use Fuel Pump", "从加油机取油" ) :
                                         supply && peer && !peer->keg_contents.empty() ?
                                         fp3d_ui::text( "Fill from vessel", "从设备装取液体" ) :
                                         supply ? fp3d_ui::text( "Fill from source", "从水源装取" ) :
@@ -2163,8 +2176,7 @@ class panel : public cataimgui::window
                                        you.can_takeoff( *loc ).success() );
                 const char *remove_hint = fp3d_ui::text( "This equipment cannot currently be removed.",
                                           "当前无法脱下这件装备，请先检查依赖它的其他装备。" );
-                if( wielded && ImGui::MenuItem( fp3d_ui::text( "Stow in a suitable pocket",
-                                                "放到背包合适位置" ) ) ) {
+                if( wielded && ImGui::MenuItem( stow_held_item_label() ) ) {
                     submit( kind::stow, index, {}, count );
                 }
                 if( !liquid && ( remote ? !entry.nearby : loc.held_by( you ) ) &&
@@ -3686,9 +3698,17 @@ class panel : public cataimgui::window
                     ImGui::PopID();
                 }
             }
-            if( nearby && peer && peer->water_source ) {
-                ImGui::TextWrapped( "%s", fp3d_ui::text( "Fill a carried container or right-click a dirty item to wash.",
+            if( nearby && peer && ( peer->water_source || peer->pump_charges >= 0 ) ) {
+                if( peer->pump_charges == 0 ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Pump empty. Buy fuel at the terminal first.",
+                                        "加油机内没有燃料，请先在终端购油。" ) );
+                } else if( peer->pump_charges > 0 ) {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Select a container to fill or right-click it for an amount.",
+                                        "选择随身容器取油，或右键容器指定数量。" ) );
+                } else {
+                    ImGui::TextWrapped( "%s", fp3d_ui::text( "Fill a carried container or right-click a dirty item to wash.",
                                     "选择随身容器装水，或右键脏物品洗涤。" ) );
+                }
                 bool found = false;
                 for( size_t i = 0; i < peer->details.size(); ++i ) {
                     const auto &row = peer->details[i];
@@ -3701,10 +3721,10 @@ class panel : public cataimgui::window
                         ImGui::PopID();
                     }
                 }
-                if( !found ) {
+                if( !found && peer->pump_charges != 0 ) {
                     ImGui::TextDisabled( "%s", fp3d_ui::text( "No suitable container.", "没有可用的防水容器。" ) );
                 }
-                if( ImGui::BeginCombo( "##water_wash", fp3d_ui::text( "Wash dirty items", "洗涤肮脏物品" ) ) ) {
+                if( peer->water_source && ImGui::BeginCombo( "##water_wash", fp3d_ui::text( "Wash dirty items", "洗涤肮脏物品" ) ) ) {
                     bool dirty = false;
                     for( size_t i = 0; i < peer->details.size(); ++i ) {
                         const auto &row = peer->details[i];
@@ -6491,6 +6511,19 @@ class panel : public cataimgui::window
             ImGui::Dummy( ImVec2( side, side ) );
         }
 
+        // Keep the searchable name separate. Build the display text only when
+        // the local or remote profile changes, outside ImGui's printf path.
+        void set_skills( std::vector<skill_row> rows ) {
+            skills.clear();
+            skills.reserve( rows.size() );
+            for( auto &row : rows ) {
+                std::string label = row.name + "  " + std::to_string( row.practical ) +
+                                    " / " + std::to_string( row.theory );
+                skills.push_back( { std::move( row.name ), std::move( label ),
+                                    std::move( row.description ), row.exercise } );
+            }
+        }
+
         void character_profile() {
             palette::title( fp3d_ui::text( "Character Profile", "人物档案" ) );
             portrait();
@@ -6531,8 +6564,13 @@ class panel : public cataimgui::window
             ImGui::InputTextWithHint( "##技能搜索", fp3d_ui::text( "Search skills", "搜索技能" ), &skill_search );
             for( const auto &row : skills ) {
                 if( lcmatch( row.name, skill_search ) ) {
-                    ImGui::TextWrapped( "%s  %d / %d", row.name.c_str(), row.practical, row.theory );
-                    ImGui::SetItemTooltip( "%s", row.description.c_str() );
+                    ImGui::PushTextWrapPos( 0.0f );
+                    ImGui::TextUnformatted( row.label.data(), row.label.data() + row.label.size() );
+                    ImGui::PopTextWrapPos();
+                    if( ImGui::BeginItemTooltip() ) {
+                        ImGui::TextUnformatted( row.description.data(), row.description.data() + row.description.size() );
+                        ImGui::EndTooltip();
+                    }
                     ratio_bar( row.exercise / 100.f, palette::accent );
                 }
             }
@@ -8663,7 +8701,7 @@ class panel : public cataimgui::window
             const auto size = ImGui::GetIO().DisplaySize;
             if( quick_hand && !placing ) {
                 const float w = std::min( size.x * .92f, 460.f * scale );
-                const float h = std::min( size.y * .88f, ( choose_container || choose_weapon ? 500.f : 400.f ) * scale );
+                const float h = std::min( size.y * .88f, ( choose_container || choose_weapon ? 500.f : 450.f ) * scale );
                 return { ( size.x - w ) / 2, ( size.y - h ) / 2, w, h };
             }
             return { size.x * .025f, size.y * .035f, size.x * .95f, size.y * .93f };
@@ -8812,7 +8850,7 @@ class panel : public cataimgui::window
                 }
                 const int count = peer ? peer->details[hand].count : held.location->count();
                 ImGui::TextWrapped( "%s", held.name.c_str() );
-                ImGui::BeginDisabled( activity_pending || ( peer && !peer->pending.empty() ) );
+                ImGui::BeginDisabled( busy );
                 using op = fp3d_inventory::operation_kind;
                 if( !choose_container ) {
                     if( yellow_button( fp3d_ui::text( "Use", "使用" ), ImVec2( -1, 40 * scale ) ) ) {
@@ -8823,6 +8861,9 @@ class panel : public cataimgui::window
                     }
                     if( yellow_button( fp3d_ui::text( "Drop here", "放到脚下" ), ImVec2( -1, 40 * scale ) ) ) {
                         submit( op::drop, hand, {}, count );
+                    }
+                    if( yellow_button( stow_held_item_label(), ImVec2( -1, 40 * scale ) ) ) {
+                        submit( op::stow, hand, {}, count );
                     }
                     if( yellow_button( fp3d_ui::text( "Choose carried container", "选择背包内容器" ),
                                        ImVec2( -1, 40 * scale ) ) ) {
@@ -9408,7 +9449,7 @@ class panel : public cataimgui::window
             ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
             if( peer && peer->health_revision != seen_health ) {
                 seen_health = peer->health_revision;
-                skills = peer->profile.skills;
+                set_skills( peer->profile.skills );
                 effects = peer->profile.effects;
                 needs = peer->profile.needs;
             }
@@ -9522,12 +9563,11 @@ class panel : public cataimgui::window
             portrait_checked = false;
             needs.clear();
             effects.clear();
-            skills.clear();
             fp3d_multiplayer::character_profile info;
             info.capture( you );
             needs = std::move( info.needs );
             effects = std::move( info.effects );
-            skills = std::move( info.skills );
+            set_skills( std::move( info.skills ) );
         }
         void refresh_items() {
             if( live_world ) {
@@ -9590,7 +9630,7 @@ class panel : public cataimgui::window
                     item_uses = std::move( peer->use_choices );
                     open_use = true;
                 }
-                skills = peer->profile.skills;
+                set_skills( peer->profile.skills );
                 effects = peer->profile.effects;
                 needs = peer->profile.needs;
                 remembered_page = quick_hand ? 0 : peer->page;

@@ -147,7 +147,6 @@ void mod_migrations::check()
 mod_manager::mod_manager()
 {
     refresh_mod_list();
-    set_usable_mods();
 }
 
 mod_manager::~mod_manager() = default;
@@ -203,6 +202,7 @@ void mod_manager::refresh_mod_list()
         mod_dependency_map[elem.second.ident] = std::vector<mod_id>( deps.begin(), deps.end() );
     }
     tree->init( mod_dependency_map );
+    set_usable_mods();
 }
 
 bool mod_manager::set_default_mods( const mod_id &ident )

@@ -17,6 +17,7 @@
 #if defined(TILES)
 #include "cata_imgui.h"
 #include "fp3d_hud.h"
+#include "fp3d_quick_menu.h"
 #include "fp3d_vehicle_panel.h"
 #include "fp3d_vehicle_status.h"
 #include "realtime_vehicle.h"
@@ -2916,6 +2917,12 @@ bool fp3d_interaction::vehicle_panel_target::build_device_menu(
             request( fp3d_ui::text( "Autodrive", "自动驾驶" ), driving_action::navigate );
         }
         request( fp3d_ui::text( "Speed limit", "自动驾驶限速" ), driving_action::speed_limit );
+    }
+    if( follow_seat && you.in_vehicle ) {
+        menu.add( fp3d_quick_menu::auto_attack_entry().label ).skip_locked_check().skip_theft_check()
+        .on_submit( [] {
+            add_msg( m_info, "%s", fp3d_quick_menu::toggle_auto_attack() );
+        } );
     }
     if( on_route ) {
         return !car->is_flying_in_air();

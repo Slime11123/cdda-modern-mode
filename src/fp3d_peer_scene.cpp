@@ -78,13 +78,11 @@ bool update_actor_pose( sprite &image, const peer_pose &pose,
     const bool character = image.kind == sprite_kind::character;
     bool changed = false;
     if( character ) {
-        const bool walking = !( pose.flags & ( fp3d_fling::mask | peer_pose::passenger | peer_pose::driving |
-                                              peer_pose::sleeping | peer_pose::dead | peer_pose::swimming |
-                                              peer_pose::prone ) );
+        const auto gait = peer_pose::walking_gait( pose.flags );
         const float height = player_sprite_height( pose.flags );
-        changed = image.height != height || image.walk_eligible != walking;
+        changed = image.height != height || image.walk_gait != gait;
         image.height = height;
-        image.walk_eligible = walking;
+        image.walk_gait = gait;
     }
     bool bleeding = false;
     size_t count = 0;
@@ -731,7 +729,7 @@ fp3d_snapshot::scene_snapshot capture_peer_scene( const peer_view &view,
                                 image.id != "unknown_monster";
                 image.fall_frame = pose.fall_frame;
                 image.attack_frame = pose.attack_frame;
-                if( !pose.evolution.from.empty() && get_option<bool>( "FP3D_MONSTER_EVOLUTION" ) ) {
+                if( !pose.evolution.from.empty() && get_option<bool>( "FP3D_CREATURE_ANIMATION" ) ) {
                     image.evolution = pose.evolution;
                 }
                 image.monster_sprite_roll = tile_variation::mix_seed( tile_variation::entity_seed( pose.id ) );

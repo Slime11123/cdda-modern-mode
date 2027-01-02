@@ -13,6 +13,7 @@
 #include "fp3d_survival_zoom.h"
 #endif
 
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <clocale>
@@ -35,6 +36,7 @@
 #include "generic_factory.h"
 #include "input_context.h"
 #include "input_popup.h"
+#include "item_spawn_rate.h"
 #include "json.h"
 #include "lang_stats.h"
 #include "line.h"
@@ -97,9 +99,8 @@ void fp3d_menu::enable_worker_animations()
 {
     for( const char *id : {
              "ANIMATIONS", "ANIMATION_PROJECTILES", "FP3D_SPRITE_WALK_ANIMATION",
-             "FP3D_CREATURE_ANIMATION", "FP3D_CREATURE_ATTACK_ANIMATION",
-             "FP3D_MONSTER_FALL", "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_MONSTER_EVOLUTION",
-             "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE"
+             "FP3D_CREATURE_ANIMATION",
+             "FP3D_2D_DEBRIS", "FP3D_2D_DOOR_SHAKE", "FP3D_2D_VEGETATION"
          } ) {
         get_options().get_option( id ).setValue( "true" );
     }
@@ -2223,6 +2224,9 @@ void options_manager::add_options_interface()
         add( "FP3D_2D_WATER", page_id, modern_option_text( "Flowing Water", "水面流动与微透明" ),
              modern_option_text( "Animate pixel ripples and show a hint of the bed through shallow water.",
                                  "水面泛起流动的像素波纹，浅水隐约透出水底纹理，深水和浑水透得更少。" ), false );
+        add( "FP3D_2D_VEGETATION", page_id, modern_option_text( "Vegetation Sway", "植被随风摇摆" ),
+             modern_option_text( "Outdoor treetops and leaves sway gently from side to side, faster in stronger winds. Trunks and ground stay still.",
+                                 "室外的树冠和叶片轻轻左右摇摆，风越大摆得越快，无风时静止。树干和地面保持不动。" ), false );
         add( "FP3D_2D_DEBRIS", page_id, modern_option_text( "Destruction Particles", "建筑破坏粒子" ),
              modern_option_text( "Show fragments when visible structures or furniture break in 2D. Always on in the animated menu background.",
                                  "2D 视角下，墙体、门窗、家具等被破坏时飞出像素碎块。主界面动态背景始终显示此效果。" ), false );
@@ -2239,31 +2243,14 @@ void options_manager::add_options_interface()
              modern_option_text( "Player and NPC Walking Animation", "玩家与 NPC 行走动画" ),
              modern_option_text( "Animate movement of player and NPC tile sprites.", "为玩家和 NPC 的贴图角色播放行走动画。" ),
              false );
-        add( "FP3D_CREATURE_ATTACK_ANIMATION", page_id,
-             modern_option_text( "Creature Attack Animation", "生物攻击动画" ),
-             modern_option_text( "Animate melee attacks, strikes against structures and furniture, and special abilities in realtime for UndeadPeople, UltiCa, AltiCa and ChibiUltica. Missing sprites keep their symbols and show skill effects.",
-                                 "实时制下，不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica 的生物会随攻击进度播放近战、砸门破墙、攻击家具设施和特殊技能动画。缺图时保留原字符并显示技能特效。" ), false );
-        add( "FP3D_MONSTER_DEATH", page_id,
-             modern_option_text( "Creature Death Animation", "生物死亡动画" ),
-             modern_option_text( "Show visible monsters collapsing on death in realtime. Excludes players and NPCs.",
-                                 "实时制下，生物死亡时播放倒下动作，衔接地上的尸体或残骸。不影响玩家和 NPC。" ), false );
-        add( "FP3D_CORPSE_REVIVAL", page_id,
-             modern_option_text( "Corpse Revival Animation", "尸体复活动画" ),
-             modern_option_text( "Show a revived creature stirring and getting up as its knockdown ends.",
-                                 "尸体成功复活后，随倒地时间播放抽动、撑地和起身动作。" ), false );
-        add( "FP3D_MONSTER_EVOLUTION", page_id,
-             modern_option_text( "Creature Evolution Animation", "生物进化动画" ),
-             modern_option_text( "Animate visible changes of form in realtime when both sprites are available.",
-                                 "实时制下，目睹生物进化时播放形态变化。进化前后均有原贴图时生效。" ), false );
-        add( "FP3D_MONSTER_FALL", page_id,
-             modern_option_text( "Monster Knockdown Animation", "怪物倒地动画" ),
-             modern_option_text( "Animate knockdowns and recovery in realtime with UndeadPeople, UltiCa, ChibiUltica or AltiCa.",
-                                 "使用 UDP、UltiCa、ChibiUltica 或 AltiCa 贴图时，在实时制中显示怪物摔倒、伏地和挣扎起身的动作。" ),
-             false );
         add( "FP3D_CREATURE_ANIMATION", page_id,
              modern_option_text( "Creature Animation", "生物动画" ),
-             modern_option_text( "Animate moving creatures in 2D and 3D with UndeadPeople, UltiCa, AltiCa or Chibi_Ultica. Skips NPCs, fallback sprites and unsupported artwork.", "在 2D 和 3D 中为移动的生物播放动画。支持不死人（UndeadPeople）、UltiCa、AltiCa 和 Chibi_Ultica。跳过 NPC、缺图替代和未适配的外观。" ),
-             false );
+             modern_option_text( "Animate creature movement, attacks, knockdowns, death, revival and evolution in 2D and 3D. Supports UDP, UltiCa, AltiCa and ChibiUltica.",
+                                 "统一控制 2D 和 3D 生物的移动、攻击、倒地、死亡、复活和进化动画。支持不死人（UDP）、UltiCa、AltiCa 和 ChibiUltica。" ), false );
+        add( "FP3D_REALTIME_AUTO_ATTACK", page_id,
+             modern_option_text( "Automatically attack nearby hostiles", "敌对生物靠近玩家时自动攻击" ),
+             modern_option_text( "In realtime, automatically melee the nearest visible hostile monster within reach. Does not chase or fire weapons. Applies only to your character.",
+                                 "自动近战攻击范围内最近的可见敌对怪物。不会追击或开枪。仅对自己的角色生效。" ), false );
         add( "FP3D_THIRD_PERSON_AVATAR_FADE", page_id, modern_option_text( "Fade Avatar Near Third-Person Camera", "第三人称镜头靠近时人物虚化" ),
              modern_option_text( "Fade the avatar when the third-person camera is very close. When off, preserve original opacity.", "开启时，第三人称镜头贴近人物会渐进虚化。关闭时，近距离保持模型原有透明度。" ),
              true );
@@ -3065,6 +3052,29 @@ void options_manager::add_options_graphics()
 
 }
 
+static constexpr float item_rate_min = 0.01f;
+static constexpr float item_rate_max = 10.0f;
+static constexpr float item_rate_default = 1.0f;
+
+float item_group::spawn_rate()
+{
+    const std::string key = "ITEM_SPAWNRATE";
+    if( has_option( key ) ) {
+        const auto &option = get_options().get_option( key );
+        if( option.getType() == "float" ) {
+            const float rate = option.value_as<float>();
+            if( rate >= item_rate_min && rate <= item_rate_max ) {
+                return rate;
+            }
+        }
+    }
+    static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+    if( !warned.test_and_set() ) {
+        DebugLog( D_WARNING, D_MAIN ) << "Missing or invalid ITEM_SPAWNRATE, using 1.0";
+    }
+    return item_rate_default;
+}
+
 void options_manager::add_options_world_default()
 {
     const auto add_empty_line = [&]() {
@@ -3092,7 +3102,8 @@ void options_manager::add_options_world_default()
          COPT_ALWAYS_HIDE
        );
 
-    add( "ITEM_SPAWNRATE", "world_default", translation(), translation(), 0.01, 10.0, 1.0, 0.01,
+    add( "ITEM_SPAWNRATE", "world_default", translation(), translation(),
+         item_rate_min, item_rate_max, item_rate_default, 0.01f,
          COPT_ALWAYS_HIDE
        );
 
@@ -4531,7 +4542,10 @@ void options_manager::deserialize( const JsonArray &ja )
                                                      "INITIAL_STAT_POINTS", "INITIAL_TRAIT_POINTS", "INITIAL_SKILL_POINTS", "MAX_TRAIT_POINTS",
                                                      "SKILL_TRAINING_SPEED", "PROFICIENCY_TRAINING_SPEED",
                                                      // 已撤回的现代 UI 全局缩放设置，避免旧 options.json 留下幽灵条目。
-                                                     "FP3D_UI_SCALE_AUTO", "FP3D_UI_SCALE_PERCENT"
+                                                     "FP3D_UI_SCALE_AUTO", "FP3D_UI_SCALE_PERCENT",
+            // Keep the existing Creature Animation preference, irrespective of old field order.
+            "FP3D_CREATURE_ATTACK_ANIMATION", "FP3D_MONSTER_FALL", "FP3D_MONSTER_DEATH",
+            "FP3D_CORPSE_REVIVAL", "FP3D_MONSTER_EVOLUTION"
                                                    };
 
         const std::string name = migrateOptionName( joOptions.get_string( "name" ) );

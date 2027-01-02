@@ -30,8 +30,14 @@ struct entry {
     std::string item_icon_id = {};
 };
 entry assist_entry( bool stop );
+// The realtime Q wheel fits the held item, auto attack and optional spells on one page.
+inline constexpr int realtime_slots = 10;
+inline constexpr char auto_attack_command[] = "FP3D_REALTIME_AUTO_ATTACK";
+entry auto_attack_entry();
+const char *toggle_auto_attack();
+std::vector<entry> realtime_entries( bool magiclysm );
 std::unique_ptr<cataimgui::window> create_context( const std::vector<entry> &choices,
-        const std::string &heading, int scale_percent );
+        const std::string &heading, int scale_percent, int slots_per_page = 8 );
 std::optional<entry> context_choice( cataimgui::window &menu );
 std::array<entry, 8> entries();
 std::vector<entry> entries( bool include_character_actions );

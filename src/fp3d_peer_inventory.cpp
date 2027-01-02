@@ -1036,6 +1036,35 @@ static std::optional<inventory_session::keg_offer> focused_keg( avatar &viewer, 
     return inventory_session::keg_offer{ item_location( map_cursor( tile ), &liquid ), liquid.charges, fixture };
 }
 
+// A pump dispenses only the first real liquid paid into it. Bind the stack
+// and its quantity to this menu so two visitors cannot reuse a quote.
+static std::optional<inventory_session::keg_offer> focused_pump( avatar &viewer, map &here,
+        const std::optional<tripoint_abs_ms> &focus )
+{
+    if( !focus || !here.inbounds( *focus ) || viewer.posz() != focus->z() ||
+        square_dist( viewer.pos_abs(), *focus ) > 1 ) {
+        return std::nullopt;
+    }
+    const auto tile = here.get_bub( *focus );
+    if( !( here.has_furn( tile ) ? here.furn( tile )->has_examine( iexamine::gaspump ) :
+           here.ter( tile )->has_examine( iexamine::gaspump ) ) ||
+        here.veh_at( tile ) || !guest_sees_tile( viewer, *focus ) ||
+        !realtime::can_reach_door( viewer, here, *focus ) ) {
+        return std::nullopt;
+    }
+    const auto fixture = here.ter( tile ).id().str() + "/" + here.furn( tile ).id().str();
+    for( item &liquid : here.i_at( tile ) ) {
+        if( liquid.made_of( phase_id::LIQUID ) ) {
+            if( liquid.charges > 0 && !liquid.has_infinite_charges() && liquid.is_owned_by( viewer, true ) ) {
+                return inventory_session::keg_offer{ item_location( map_cursor( tile ), &liquid ),
+                                                    liquid.charges, fixture };
+            }
+            break;
+        }
+    }
+    return inventory_session::keg_offer{ {}, 0, fixture };
+}
+
 static bool can_drink_from_keg( const inventory_session::keg_offer &keg )
 {
     return keg.liquid && keg.liquid->is_food() &&
@@ -2961,16 +2990,20 @@ bool apply( avatar &viewer, map &here, const JsonObject &obj, inventory_session 
     if( verb == "draw_supply" ) {
         player_activity draft;
         const auto keg = focused_keg( viewer, here, session.focus );
-        if( !( keg == session.keg ) ) {
+        auto pump = focused_pump( viewer, here, session.focus );
+        if( !( keg == session.keg ) || !( pump == session.pump ) ) {
             return false;
         }
-        const int limit = draw_supply( viewer, here, session.focus, keg, loc, draft );
+        const int limit = draw_supply( viewer, here, session.focus, pump ? pump : keg, loc, draft );
         if( limit <= 0 || quantity < 0 || quantity > limit || limit != obj.get_int( "capacity" ) ||
             viewer.pos_abs() != session.menu_origin || obj.get_member( "container" ).get_uint64() != loc->realtime_item_id ||
             draft.get_str_value( 2 ) != obj.get_string( "liquid" ) ||
             draft.get_str_value( 3 ) != obj.get_string( "terrain" ) ||
             draft.get_str_value( 4 ) != obj.get_string( "furniture" ) ) {
             return false;
+        }
+        if( pump && realtime::spill_pump_fuel( viewer, here, here.get_bub( *session.focus ), *pump->liquid ) ) {
+            return true;
         }
         return realtime::start_map_transfer( viewer, here, std::move( draft ), quantity ? quantity : limit );
     }
@@ -5195,6 +5228,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                         inventory_session::cell_offers &cells, inventory_session::game_offers &invitations,
                         const std::optional<tripoint_abs_ms> &focus,
                         std::optional<inventory_session::keg_offer> &keg,
+                        std::optional<inventory_session::keg_offer> &pump,
                         std::map<fp3d_inventory::pickup_source_key, fp3d_inventory::pickup_site> &sites,
                         realtime::corpse_batch &corpses, int turn = 0 )
 {
@@ -5463,6 +5497,10 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
             out.member( "water_source", true );
         }
     }
+    pump = focused_pump( viewer, here, focus );
+    if( pump ) {
+        out.member( "pump_charges", pump->amount );
+    }
     keg = focused_keg( viewer, here, focus );
     if( keg && !keg->liquid ) {
         out.member( "keg_empty", true );
@@ -5482,7 +5520,7 @@ static void write_rows( JsonOut &out, std::ostringstream &buffer, avatar &viewer
                 continue;
             }
             player_activity draft;
-            const int maximum = draw_supply( viewer, here, focus, keg, items[i], draft );
+            const int maximum = draw_supply( viewer, here, focus, pump ? pump : keg, items[i], draft );
             if( maximum > 0 ) {
                 out.start_array();
                 out.write( static_cast<int>( i ) );
@@ -8633,7 +8671,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         outfit_offers current_outfits;
         pour_offers current_pours;
         tank_offers current_tanks;
-        std::optional<keg_offer> current_keg;
+        std::optional<keg_offer> current_keg, current_pump;
         toolmod_offers current_toolmods;
         gunmod_offers current_gunmods;
         study_offers current_lessons;
@@ -8648,7 +8686,8 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
         write_rows( out, buffer, viewer, here, *this, current_containers, view, current, item_parts, current_styles, current_fixes,
                     current_documents, current_outfits, current_pours, current_tanks, current_toolmods,
                     current_gunmods, current_lessons, current_robots,
-                    current_recovery, current_operations, current_cells, current_invitations, focus, current_keg, current_sites, current_corpses );
+                    current_recovery, current_operations, current_cells, current_invitations, focus, current_keg,
+                    current_pump, current_sites, current_corpses );
         const auto rows = buffer.str().substr( start );
         const auto same_offer = []( const realtime::corpse_offer &a, const realtime::corpse_offer &b ) {
             return a.target && b.target && a.target == b.target && a.methods == b.methods;
@@ -8658,7 +8697,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             current_styles != styles || current_fixes != fixes ||
             current_operations != operations || current_cells != cells || current_invitations != invitations ||
             current_documents != documents || current_outfits != outfits || current_pours != pours ||
-            !( current_keg == keg ) || current_tanks != tanks || current_toolmods != toolmods ||
+            !( current_keg == keg ) || !( current_pump == pump ) || current_tanks != tanks || current_toolmods != toolmods ||
             current_gunmods != gunmods || current_lessons != lessons || current_robots != robots ||
             current_recovery.phones != recovery.phones || current_recovery.laptops != recovery.laptops ||
             current_recovery.program != recovery.program ||
@@ -8669,6 +8708,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
             pours = std::move( current_pours );
             tanks = std::move( current_tanks );
             keg = std::move( current_keg );
+            pump = std::move( current_pump );
             toolmods = std::move( current_toolmods );
             gunmods = std::move( current_gunmods );
             lessons = std::move( current_lessons );
@@ -9294,7 +9334,7 @@ std::string inventory_session::handle( avatar &viewer, map &here, const std::str
     placement_sites.clear();
     write_rows( out, buffer, viewer, here, *this, containers, view, items, item_parts, styles, fixes, documents,
                 outfits, pours, tanks, toolmods, gunmods, lessons, robots, recovery, operations, cells,
-                invitations, focus, keg, placement_sites, corpses, turn );
+                invitations, focus, keg, pump, placement_sites, corpses, turn );
     last_items = buffer.str().substr( start );
     if( open_controller ) {
         const auto controller = std::find( items.begin(), items.end(), open_controller );
@@ -10024,6 +10064,7 @@ bool inventory_snapshot::read_rows( const JsonObject &obj, const character_profi
             view.entries[index].corpse_busy = true;
         }
     }
+    pump_charges = obj.get_int( "pump_charges", -1 );
     water_source = obj.get_bool( "water_source", false );
     terminal_name = obj.get_string( "terminal", "" );
     terminal_options.clear();
@@ -10863,6 +10904,7 @@ bool inventory_snapshot::apply_items( fp3d_inventory::model &shown, std::set<siz
     keg_drinkable = refreshed->keg_drinkable;
     terminal_name = std::move( refreshed->terminal_name );
     terminal_options = std::move( refreshed->terminal_options );
+    pump_charges = refreshed->pump_charges;
     water_source = refreshed->water_source;
     keg_empty = refreshed->keg_empty;
     robots = std::move( refreshed->robots );

@@ -54,6 +54,8 @@ struct station_quote {
 };
 std::optional<station_quote> quote_fuel( Character &who, map &here, const tripoint_abs_ms &site,
                                         int number );
+// Roll only on a committed pump action, never when listing containers.
+bool spill_pump_fuel( Character &who, map &here, const tripoint_bub_ms &pump, item &fuel );
 bool pay_for_fuel( Character &who, map &here, const station_quote &quote, int liters );
 bool start_device_work( Character &who, map &here, const tripoint_bub_ms &site,
                         item_location tool, int selected_pump );

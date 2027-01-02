@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 #include <list>
 #include <set>
 #include <string>
@@ -6,11 +7,14 @@
 #include <vector>
 
 #include "cata_catch.h"
+#include "cata_scope_helpers.h"
 #include "cata_utility.h"
+#include "debug.h"
 #include "enums.h"
 #include "flag.h"
 #include "item.h"
 #include "item_group.h"
+#include "item_spawn_rate.h"
 #include "options.h"
 #include "options_helpers.h"
 #include "type_id.h"
@@ -23,6 +27,35 @@ static const itype_id itype_matches( "matches" );
 static const itype_id itype_rock( "rock" );
 static const itype_id itype_test_balloon( "test_balloon" );
 static const itype_id itype_test_rock( "test_rock" );
+
+TEST_CASE( "item_spawn_rate_follows_current_world", "[item_group][item_spawn_rate]" )
+{
+    auto &option = get_options().get_option( "ITEM_SPAWNRATE" );
+    const restore_on_out_of_scope restore( option );
+    for( const float rate : { 0.01f, 0.5f, 1.0f, 1.5f, 10.0f } ) {
+        option.setValue( rate );
+        CHECK( item_group::spawn_rate() == rate );
+    }
+    option.setValue( std::numeric_limits<float>::quiet_NaN() );
+    CHECK( item_group::spawn_rate() == 1.0f );
+}
+
+TEST_CASE( "item_spawn_rate_invalid_world_option", "[item_group][item_spawn_rate]" )
+{
+    auto &option = get_options().get_option( "ITEM_SPAWNRATE" );
+    const restore_on_out_of_scope restore( option );
+    option = options_manager::cOpt();
+    const Single_item_creator creator( "rock", Single_item_creator::S_ITEM, 100, "spawn rate test" );
+    for( const spawn_flags flags : { spawn_flags::none, spawn_flags::use_spawn_rate } ) {
+        Item_spawn_data::ItemList items;
+        Item_spawn_data::RecursionList rec;
+        const std::string errors = capture_debugmsg_during( [&] {
+            creator.create( items, calendar::turn, rec, flags );
+        } );
+        CHECK( errors.empty() );
+        CHECK( items.size() == 1 );
+    }
+}
 
 TEST_CASE( "truncate_spawn_when_items_dont_fit", "[item_group]" )
 {

@@ -6,6 +6,32 @@
 
 namespace fp3d_eos
 {
+// The title owns the public panel across all its child dialogs. A guest's
+// gameplay loop also lives inside the title, even when displaying a modal.
+class directory_panel_scope
+{
+    public:
+        explicit directory_panel_scope( bool show ) : previous( visible ) {
+            visible = show;
+        }
+        ~directory_panel_scope() {
+            visible = previous;
+        }
+        directory_panel_scope( const directory_panel_scope & ) = delete;
+        directory_panel_scope &operator=( const directory_panel_scope & ) = delete;
+
+        void set_guest_admitted( bool admitted ) {
+            visible = !admitted;
+        }
+        static bool active() {
+            return visible && directory_requested();
+        }
+
+    private:
+        inline static bool visible = false;
+        bool previous;
+};
+
 inline const char *directory_message()
 {
     if( view().status == connection::unavailable ) {

@@ -388,6 +388,181 @@ TEST_CASE( "debris_limit_coalescing_and_expiry", "[mp_debris]" )
     CHECK( events.empty() );
 }
 
+TEST_CASE( "modern_creature_animation_has_one_preference_and_auto_melee_is_opt_in", "[auto_melee]" )
+{
+    CHECK( get_options().get_option( "FP3D_REALTIME_AUTO_ATTACK" ).getDefaultValue() == "false" );
+    CHECK( get_options().get_option( "FP3D_CREATURE_ANIMATION" ).getDefaultValue() == "false" );
+    const override_option off( "FP3D_CREATURE_ANIMATION", "false" );
+    const override_option combat( "FP3D_REALTIME_AUTO_ATTACK", "false" );
+    const JsonArray legacy = json_loader::from_string( R"([
+        {"name":"FP3D_MONSTER_FALL","value":"false"},
+        {"name":"FP3D_CREATURE_ANIMATION","value":"true"},
+        {"name":"FP3D_CREATURE_ATTACK_ANIMATION","value":"false"},
+        {"name":"FP3D_REALTIME_AUTO_ATTACK","value":"true"}
+    ])" );
+    get_options().deserialize( legacy );
+    CHECK( get_option<bool>( "FP3D_CREATURE_ANIMATION" ) );
+    CHECK( get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" ) );
+    for( const char *old : { "FP3D_CREATURE_ATTACK_ANIMATION", "FP3D_MONSTER_FALL",
+                             "FP3D_MONSTER_DEATH", "FP3D_CORPSE_REVIVAL", "FP3D_MONSTER_EVOLUTION" } ) {
+        CAPTURE( old );
+        CHECK_FALSE( has_option( old ) );
+    }
+}
+
+TEST_CASE( "auto_melee_fast_channel_preserves_brake_and_reports_every_transition", "[auto_melee]" )
+{
+    using namespace fp3d_net;
+    fp3d_multiplayer::peer_view view;
+    held_motion held{ 7, 12, -1, 1, 0, false, -31.5 };
+    for( bool brake : { false, true } ) {
+        held.brake = brake;
+        for( bool attack : { false, true } ) {
+            held.auto_melee = attack;
+            auto packet = encode_input( held );
+            REQUIRE( packet.size() == 22 );
+            const auto decoded = decode_input( packet );
+            REQUIRE( decoded );
+            CHECK( decoded->brake == brake );
+            CHECK( decoded->auto_melee == attack );
+            view.last_held = *decoded;
+            CHECK_FALSE( view.input_changed( held, false, false ) );
+            held.auto_melee = !attack;
+            CHECK( view.input_changed( held, false, false ) );
+            packet[19] = 4;
+            CHECK_FALSE( decode_input( packet ) );
+        }
+    }
+}
+
+TEST_CASE( "auto_melee_uses_each_characters_own_visible_hostile_and_deadline", "[auto_melee]" )
+{
+    using namespace realtime;
+    using namespace std::chrono_literals;
+    const int role = GENERATE( 0, 1, 2 ); // solo, host, guest
+    CAPTURE( role );
+    clear_map();
+    clear_avatar();
+    clear_npcs();
+    set_time_to_day();
+    auto &here = get_map();
+    auto &host = get_avatar();
+    avatar guest;
+    guest.set_body();
+    guest.normalize();
+    guest.setID( character_id( 87456 ) );
+    const tripoint_bub_ms site( 65, 65, 0 );
+    const auto other = site + point( -5, 0 );
+    host.setpos( here, role == 2 ? other : site );
+    guest.setpos( here, role == 2 ? site : other );
+    avatar &actor = role == 2 ? guest : host;
+    const auto zombie_at = []( const tripoint_bub_ms &p ) -> monster & {
+        monster &z = spawn_test_monster( "mon_zombie", p );
+        z.set_moves( -10000 );
+        z.add_effect( efftype_id( "tied" ), 5_minutes );
+        return z;
+    };
+    monster &z = zombie_at( site + point::south );
+    if( role ) {
+        zombie_at( other + point::south );
+    }
+    host.recalc_sight_limits();
+    guest.recalc_sight_limits();
+    here.build_map_cache( 0, true );
+    here.update_visibility_cache( 0 );
+    const player_id local{ 1 }, remote{ 2 };
+    native_player_simulation sim( *g, here, host, get_creature_tracker(), get_weather(),
+                                  get_timed_events(), get_scent(), local, 30 );
+    if( role ) {
+        REQUIRE( sim.attach_guest( remote, guest, 0 ) );
+    }
+    player_command cmd;
+    const auto step = [&]() {
+        ++cmd.sequence;
+        sim.step( 50ms, { { role == 2 ? remote : local, cmd } } );
+    };
+    const auto progress = [&]() {
+        return role == 2 ? sim.guest_attack_progress( remote ) : sim.local_attack_progress();
+    };
+    step();
+    REQUIRE_FALSE( progress() );
+    REQUIRE( actor.sees( here, z ) );
+    REQUIRE( actor.attitude_to( z ) == Creature::Attitude::HOSTILE );
+    actor.recoil = 0;
+    cmd.combat.auto_melee = true;
+    SECTION( "an enemy behind the previous attack bearing triggers only this actor" ) {
+        step();
+        REQUIRE( progress() );
+        CHECK( actor.recoil > 0 );
+        if( role ) {
+            CHECK_FALSE( ( role == 2 ? sim.local_attack_progress() : sim.guest_attack_progress( remote ) ) );
+        }
+        actor.recoil = 0;
+        step();
+        CHECK( actor.recoil == 0 );
+        REQUIRE( progress() );
+        CHECK( *progress() > 0.f );
+    }
+    SECTION( "no swing or cooldown on a friendly creature" ) {
+        z.friendly = -1;
+        step();
+        CHECK_FALSE( progress() );
+        CHECK( actor.recoil == 0 );
+        z.friendly = 0;
+        step();
+        CHECK( progress() );
+    }
+    SECTION( "a neutral creature nearby and an enemy out of reach do not trigger a swing" ) {
+        z.anger = 0;
+        REQUIRE( actor.attitude_to( z ) == Creature::Attitude::NEUTRAL );
+        zombie_at( site + point( 0, 4 ) );
+        step();
+        CHECK_FALSE( progress() );
+        CHECK( actor.recoil == 0 );
+    }
+    SECTION( "a guest whose input timed out must not attack" ) {
+        if( role == 2 ) {
+            z.friendly = -1;
+            step();
+            for( int i = 0; i < 10; ++i ) {
+                sim.step( 50ms, {} );
+            }
+            z.friendly = 0;
+            sim.step( 50ms, {} );
+            CHECK_FALSE( progress() );
+            step();
+            CHECK( progress() );
+        }
+    }
+    SECTION( "an obstructed target cannot be hit" ) {
+        here.ter_set( site + point::south, ter_id( "t_wall" ) );
+        here.build_map_cache( 0, true );
+        step();
+        CHECK_FALSE( progress() );
+        CHECK( actor.recoil == 0 );
+    }
+    SECTION( "manual aim and cancel take priority" ) {
+        cmd.combat.aim_held = true;
+        step();
+        CHECK_FALSE( progress() );
+        cmd.combat.aim_held = false;
+        cmd.combat.cancel_pressed = true;
+        step();
+        CHECK_FALSE( progress() );
+        cmd.combat = {};
+        step();
+        CHECK_FALSE( progress() );
+    }
+    SECTION( "a loaded firearm is left alone" ) {
+        item gun( itype_id( "glock_19" ) );
+        gun.ammo_set( itype_id( "9mm" ), 10 );
+        actor.set_wielded_item( gun );
+        step();
+        CHECK_FALSE( progress() );
+        CHECK( actor.get_wielded_item()->ammo_remaining() == 10 );
+    }
+}
+
 TEST_CASE( "live_evolution_requires_a_witness_and_a_changed_appearance", "[monster_evolution]" )
 {
     using namespace realtime;
@@ -409,9 +584,7 @@ TEST_CASE( "live_evolution_requires_a_witness_and_a_changed_appearance", "[monst
     host.setpos( here, tripoint_bub_ms( 65, 65, 0 ) );
     guest.setpos( here, tripoint_bub_ms( 65, 63, 0 ) );
     const override_option evo( "EVOLUTION_INVERSE_MULTIPLIER", "1.0" );
-    const override_option no_attack( "FP3D_CREATURE_ATTACK_ANIMATION", "false" );
-    const override_option no_fall( "FP3D_MONSTER_FALL", "false" );
-    const override_option enabled( "FP3D_MONSTER_EVOLUTION", mode == 2 ? "false" : "true" );
+    const override_option enabled( "FP3D_CREATURE_ANIMATION", mode == 2 ? "false" : "true" );
     auto &z = spawn_test_monster( "mon_zombie", tripoint_bub_ms( 69, 65, 0 ) );
     auto &master = spawn_test_monster( "mon_zombie_master", tripoint_bub_ms( 70, 65, 0 ) );
     master.set_special( "UPGRADE", 1000 );
@@ -441,7 +614,7 @@ TEST_CASE( "live_evolution_requires_a_witness_and_a_changed_appearance", "[monst
         const auto id = z.realtime_entity_id();
         REQUIRE( id );
         const auto snap = creature_frame::capture( viewer, tick );
-        const override_option receiving( "FP3D_MONSTER_EVOLUTION", mode == 1 ? "false" : "true" );
+        const override_option receiving( "FP3D_CREATURE_ANIMATION", mode == 1 ? "false" : "true" );
         REQUIRE( client.apply_creatures( snap.encode( prev ) ) );
         REQUIRE( client.creatures.count( id ) );
         const auto &actor = client.creatures.at( id );
@@ -546,7 +719,7 @@ TEST_CASE( "monster_death_uses_witnessed_authority_and_local_settings", "[monste
             sim.detach_guest( player_id{ 2 } );
         }
     } );
-    const override_option enabled( "FP3D_MONSTER_DEATH", mode == 2 ? "false" : "true" );
+    const override_option enabled( "FP3D_CREATURE_ANIMATION", mode == 2 ? "false" : "true" );
     sim.step( 50ms, {} );
     const avatar &viewer = mode ? guest : host;
     const auto id = body.realtime_entity_id();
@@ -562,7 +735,7 @@ TEST_CASE( "monster_death_uses_witnessed_authority_and_local_settings", "[monste
     const auto delta = after.encode( before );
     CHECK( life::local.size() == ( mode == 2 ? 0U : 1U ) );
     REQUIRE_FALSE( after.rows.count( id ) );
-    const override_option receiving( "FP3D_MONSTER_DEATH", mode == 2 ? "true" : "false" );
+    const override_option receiving( "FP3D_CREATURE_ANIMATION", mode == 2 ? "true" : "false" );
     REQUIRE( client.apply_creatures( delta ) );
     CHECK_FALSE( client.creatures.count( id ) );
     CHECK( client.collapses.size() == ( mode == 2 ? 1U : 0U ) );
@@ -613,7 +786,7 @@ TEST_CASE( "successful_corpse_revival_only_replaces_the_initial_knockdown", "[mo
     const int release = GENERATE( 0, 1, 2 );
     CAPTURE( release );
     const bool immediate = release == 1;
-    const override_option revival( "FP3D_CORPSE_REVIVAL", "true" );
+    const override_option revival( "FP3D_CREATURE_ANIMATION", "true" );
     if( immediate ) {
         zombie->remove_effect( down );
     } else if( release == 2 ) {
@@ -702,11 +875,6 @@ TEST_CASE( "monster_falls_fit_the_authoritative_window", "[zombie_fall]" )
 {
     using namespace std::chrono_literals;
     using namespace realtime::monster_fall;
-    CHECK( get_options().get_option( "FP3D_MONSTER_FALL" ).getDefaultValue() == "false" );
-    override_option no_walk( "FP3D_CREATURE_ANIMATION", "false" );
-    override_option show_falls( "FP3D_MONSTER_FALL", "true" );
-    CHECK( get_option<bool>( "FP3D_MONSTER_FALL" ) );
-    CHECK_FALSE( get_option<bool>( "FP3D_CREATURE_ANIMATION" ) );
     track renewed{ 0ms, 0ms };
     CHECK( renewed.advance( 0ms, 2000ms ) == first );
     const int rising = renewed.advance( 1700ms, 300ms );
@@ -993,7 +1161,7 @@ TEST_CASE( "udp_nonhuman_attack_poses_survive_deltas_and_late_join", "[zombie_at
     const auto b = bear.realtime_entity_id();
     REQUIRE( a != 0 );
     REQUIRE( b != 0 );
-    override_option hide_locally( "FP3D_CREATURE_ATTACK_ANIMATION", "false" );
+    override_option hide_locally( "FP3D_CREATURE_ANIMATION", "false" );
     const int style = GENERATE( int( monster_attack::bite ), int( monster_attack::acid_spray ),
                                 int( monster_attack::scream ), int( monster_attack::discharge ),
                                 int( monster_attack::detonate ), int( monster_attack::shoot ),
@@ -1197,7 +1365,7 @@ TEST_CASE( "instant_and_removed_creatures_reach_each_realtime_viewer", "[special
     if( mode ) {
         REQUIRE( sim.attach_guest( player_id{ 2 }, guest, 0 ) );
     }
-    const override_option playback( "FP3D_CREATURE_ATTACK_ANIMATION", mode == 2 ? "false" : "true" );
+    const override_option playback( "FP3D_CREATURE_ANIMATION", mode == 2 ? "false" : "true" );
     const override_option pack( "TILES", "Chibi_Ultica" );
     const override_option no_spells( "FP3D_SPELL_EFFECTS", "false" );
     fx::reset();
@@ -1217,7 +1385,7 @@ TEST_CASE( "instant_and_removed_creatures_reach_each_realtime_viewer", "[special
         if( mode ) {
             auto update = creature_frame::capture( guest, tick );
             const auto wire = update.encode( previous );
-            const override_option receiving( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+            const override_option receiving( "FP3D_CREATURE_ANIMATION", "true" );
             REQUIRE( client.apply_creatures( wire ) );
             previous = update;
         }
@@ -1608,11 +1776,6 @@ TEST_CASE( "udp_short_sleeve_knuckle_outline_stays_on_the_fist", "[zombie_attack
 TEST_CASE( "udp_zombie_attack_returns_to_the_selected_static_tile", "[zombie_attack]" )
 {
     using namespace realtime::monster_attack;
-    CHECK( get_options().get_option( "FP3D_CREATURE_ATTACK_ANIMATION" ).getDefaultValue() == "false" );
-    override_option no_walk( "FP3D_CREATURE_ANIMATION", "false" );
-    override_option show( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
-    CHECK( get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ) );
-    CHECK_FALSE( get_option<bool>( "FP3D_CREATURE_ANIMATION" ) );
     for( int variant = 1; variant <= 35; ++variant ) {
         for( bool mirror : { false, true } ) {
             for( bool atlas : { false, true } ) {
@@ -1663,7 +1826,7 @@ TEST_CASE( "monster_obstacle_hit_matches_the_pose_and_visible_effects", "[monste
     guest.normalize();
     guest.setID( character_id( 87353 ) );
     guest.name = "Observer";
-    const override_option animate( "FP3D_CREATURE_ATTACK_ANIMATION", mode == 2 ? "false" : "true" );
+    const override_option animate( "FP3D_CREATURE_ANIMATION", mode == 2 ? "false" : "true" );
     const override_option debris( "FP3D_2D_DEBRIS", "true" );
     const override_option shake( "FP3D_2D_DOOR_SHAKE", "true" );
     const int dir = mode == 2 ? -1 : 1;
@@ -1724,7 +1887,7 @@ TEST_CASE( "monster_obstacle_hit_matches_the_pose_and_visible_effects", "[monste
             const auto frame = creature_frame::capture( guest, tick, &previous );
             CHECK( pending == !frame.debris.empty() );
             CHECK_FALSE( fp3d_debris::pending_after( guest.getID().get_value(), guest.posz(), frame.last_impact ) );
-            const override_option remote( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+            const override_option remote( "FP3D_CREATURE_ANIMATION", "true" );
             REQUIRE( client.apply_creatures( frame.encode( previous ) ) );
             REQUIRE( client.creatures.count( id ) );
             const auto &body = client.creatures.at( id );
@@ -1971,7 +2134,7 @@ TEST_CASE( "monster_specials_start_from_native_actions_and_reach_each_viewer",
     } );
     override_option no_spells( "FP3D_SPELL_EFFECTS", "false" );
     override_option pack( "TILES", "UltimateCataclysm" );
-    override_option playback( "FP3D_CREATURE_ATTACK_ANIMATION", mode == 2 ? "false" : "true" );
+    override_option playback( "FP3D_CREATURE_ANIMATION", mode == 2 ? "false" : "true" );
     peer_view client;
     creature_frame previous;
     std::uint64_t id = 0;
@@ -1989,7 +2152,7 @@ TEST_CASE( "monster_specials_start_from_native_actions_and_reach_each_viewer",
         if( mode ) {
             const auto update = creature_frame::capture( guest, tick );
             const auto wire = update.encode( previous );
-            const override_option guest_playback( "FP3D_CREATURE_ATTACK_ANIMATION", "true" );
+            const override_option guest_playback( "FP3D_CREATURE_ANIMATION", "true" );
             REQUIRE( client.apply_creatures( wire ) );
             if( winding || style != a::detonate ) {
                 REQUIRE( client.creatures.count( id ) );

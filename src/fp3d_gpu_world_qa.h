@@ -5363,7 +5363,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     const std::array<float, 3> up = overhead ? camera_up : std::array<float, 3>{ 0.f, 1.f, 0.f };
     const size_t first_sprite_batch = result.batches.size();
     enum class sprite_plane { world, actor, badge };
-    std::map<std::tuple<bool, sprite_plane, float, float, float, float, float, int, int, bool>,
+    std::map<std::tuple<bool, sprite_plane, float, float, float, float, float, float, float, int, int, bool>,
         Uint32> sprite_meshes;
     std::unordered_map<Uint32, Uint32> animated_counts;
     const auto sprite_count = [&]( Uint32 index ) -> Uint32 {
@@ -5373,13 +5373,14 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
     int growth_serial = 0;
     const auto sprite_mesh = [&]( bool bedding, fp3d_materials::sprite_quad quad,
                                   sprite_plane plane = sprite_plane::world,
-                                  float sway = 0.f, int variant = 0, int step = -1,
+                                  const fp3d_sprite_walk::transform &stride = {}, int variant = 0, int step = -1,
                                   bool mirror = false, const fp3d_evolution::layer *growth = nullptr ) {
         if( bedding ) {
             quad = {};
         }
         const auto [mesh, inserted] = sprite_meshes.emplace(
-                                          std::make_tuple( bedding, plane, quad.left, quad.right, quad.bottom, quad.top, sway,
+                                          std::make_tuple( bedding, plane, quad.left, quad.right, quad.bottom, quad.top,
+                                                  stride.sine, stride.dx, stride.dy,
                                                   variant, growth ? -2 - growth_serial++ : step, mirror ),
                                           result.geometry.indices.size() );
         if( inserted ) {
@@ -5426,10 +5427,14 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
                                 quad.top - y * ( quad.top - quad.bottom ) );
                     }, trim );
                 } else {
-                    corner( 0, 1, quad.left, quad.bottom );
-                    corner( 1, 1, quad.right, quad.bottom );
-                    corner( 1, 0, quad.right + sway, quad.top );
-                    corner( 0, 0, quad.left + sway, quad.top );
+                    const auto emit = [&]( float u, float v, float side, float rise ) {
+                        const auto vertex = stride.project( side, rise );
+                        corner( u, v, vertex.x, vertex.y );
+                    };
+                    emit( 0, 1, quad.left, quad.bottom );
+                    emit( 1, 1, quad.right, quad.bottom );
+                    emit( 1, 0, quad.right, quad.top );
+                    emit( 0, 0, quad.left, quad.top );
                 }
             }
             sprite.end();
@@ -5498,9 +5503,18 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const auto wave = fp3d_item_float::sample( image, now );
         const float base = rel.z() * fp3d_camera::floor_height + image.elevation + wave.lift;
         const bool vrm_avatar = image.is_avatar && replace_avatar;
-        const auto walk = sprite_walk && image.kind == sprite_kind::character && !vrm_avatar ?
-                          sprite_walk->update( image.walk_actor, image.position, walk_time, image.walk_eligible ) :
-                          fp3d_sprite_walk::pose{};
+        fp3d_sprite_walk::pose walk;
+        if( sprite_walk && image.kind == sprite_kind::character && !vrm_avatar ) {
+            if( image.realtime_offset ) {
+                // Cached peer scenes can advance the offset without changing image.position.
+                const auto &offset = *image.realtime_offset;
+                walk = sprite_walk->realtime( image.creature_entity_id, image.position.x() + double( offset[0] ),
+                                              image.position.y() + double( offset[1] ), image.position.z(),
+                                              walk_time, image.walk_gait );
+            } else {
+                walk = sprite_walk->update( image.walk_actor, image.position, walk_time, image.walk_gait );
+            }
+        }
         auto motion = image.realtime_offset.value_or( std::array<float, 2>{ walk.x, walk.y } );
         if( image.kind == fp3d_snapshot::sprite_kind::item ) {
             if( const auto *drag = moving_fixture( image.position ) ) {
@@ -5596,11 +5610,11 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         auto quad = loose.art.source ?
                     fp3d_materials::sprite_quad{ -.5f * loose.width, .5f * loose.width, 0, loose.height } :
                     fp3d_materials::sprite_billboard( image, uv );
-        const float sway = walk.sway * height;
-        quad.top += walk.stretch * ( quad.top - quad.bottom );
+        const auto stride = walk.placement( height );
+        const auto middle = stride.project( ( quad.left + quad.right ) * .5f, ( quad.bottom + quad.top ) * .5f );
         const auto center = fp3d_geometry::billboard_position( { visual_x, base, visual_y }, right, up,
-                            ( quad.left + quad.right + sway ) * .5f, ( quad.bottom + quad.top ) * .5f );
-        const float radius = std::max( height * .74f, std::hypot( quad.right - quad.left + std::abs( sway ),
+                            middle.x, middle.y );
+        const float radius = std::max( height * .74f, std::hypot( quad.right - quad.left,
                                        quad.top - quad.bottom ) * .5f );
         if( !sprite_view.contains( center[0] - pose.eye.x, center[1] - pose.eye.height,
                                    center[2] - pose.eye.y, radius ) ) {
@@ -5691,8 +5705,10 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
         const bool creature_sprite = image.kind == sprite_kind::character ||
                                      image.kind == sprite_kind::monster;
         if( !vrm_avatar && iris_opaque && !photon_roof_hidden && ( image.is_avatar || creature_sprite ) ) {
-            const float half_width = ( quad.right - quad.left + std::abs( sway ) ) * .5f;
-            const float half_height = ( quad.top - quad.bottom ) * .5f;
+            const float w = quad.right - quad.left;
+            const float h = quad.top - quad.bottom;
+            const float half_width = ( w * stride.cosine + h * std::abs( stride.sine ) ) * .5f;
+            const float half_height = ( h * stride.cosine + w * std::abs( stride.sine ) ) * .5f;
             std::array<float, 3> extent{};
             for( size_t i = 0; i < extent.size(); ++i ) {
                 extent[i] = std::abs( right[i] ) * half_width + std::abs( up[i] ) * half_height;
@@ -5765,7 +5781,7 @@ inline std::optional<prepared_world> prepare( const fp3d_snapshot::scene_snapsho
             }
         } else if( !vrm_avatar ) {
             mesh = sprite_mesh( bedding, quad, creature_sprite ? sprite_plane::actor : sprite_plane::world,
-                                sway, step >= 0 ? variant : 0, step,
+                                stride, step >= 0 ? variant : 0, step,
                                 step >= 0 && image.mirrored && !quad.symbol, growth );
         }
         fp3d_gpu::mesh_instance sprite;

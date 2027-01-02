@@ -5,6 +5,8 @@
 #include "fp3d_menu_demo.h"
 #include "fp3d_peer_vehicle.h"
 #include "fp3d_quick_menu.h"
+#include "options.h"
+#include "options_helpers.h"
 #include "fp3d_ui_language.h"
 #include "veh_utils.h"
 #include "fp3d_peer_scene.h"
@@ -854,14 +856,16 @@ TEST_CASE( "aircraft_device_wheel_preserves_server_rows", "[flight_wheel]" )
     dashboard.devices.push_back( { "FLIGHT_UP", "up", true } );
     dashboard.devices.push_back( { "FLIGHT_DOWN", "down", true } );
     const auto wheel = dashboard.device_choices( true );
-    REQUIRE( wheel.size() == 16 );
+    REQUIRE( wheel.size() == 17 );
     CHECK( wheel[0].switch_target == 12 );
     CHECK( wheel[1].switch_target == 13 );
-    CHECK( wheel[2].action == ACTION_CONTROL_VEHICLE );
+    REQUIRE( wheel[2].command );
+    CHECK( std::string( wheel[2].command ) == fp3d_quick_menu::auto_attack_command );
     CHECK( wheel[3].action == ACTION_CONTROL_VEHICLE );
+    CHECK( wheel[4].action == ACTION_CONTROL_VEHICLE );
     for( size_t i = 0; i < 12; ++i ) {
-        CHECK( wheel[i + 4].switch_target == i );
-        CHECK( wheel[i + 4].enabled == ( i != 3 ) );
+        CHECK( wheel[i + 5].switch_target == i );
+        CHECK( wheel[i + 5].enabled == ( i != 3 ) );
     }
     const auto dropdown = dashboard.device_choices( false );
     REQUIRE( dropdown.size() == 14 );
@@ -1968,6 +1972,7 @@ TEST_CASE( "realtime_vehicle_panel_keeps_the_selected_driver_station",
 
     SECTION( "the driver wheel keeps the route and its speed limit on the first page" ) {
         using fp3d_interaction::driving_action;
+        const override_option disabled( "FP3D_REALTIME_AUTO_ATTACK", "false" );
         car->realtime_entity_id = 419;
         fp3d_multiplayer::vehicle_session server;
         const auto verify = [&]( bool active, int limit ) {
@@ -1975,11 +1980,18 @@ TEST_CASE( "realtime_vehicle_panel_keeps_the_selected_driver_station",
             veh_menu menu( *car, "" );
             driving_action selected = driving_action::none;
             REQUIRE( panel.build_device_menu( you, here, true, menu, selected ) );
-            REQUIRE( menu.get_items_size() >= 2 );
+            REQUIRE( menu.get_items_size() >= 3 );
+            REQUIRE( menu.get_items()[2]._text == fp3d_quick_menu::auto_attack_entry().label );
             menu.submit( 0 );
             CHECK( selected == first );
             menu.submit( 1 );
             CHECK( selected == driving_action::speed_limit );
+            const bool before = get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" );
+            selected = driving_action::none;
+            menu.submit( 2 );
+            CHECK( selected == driving_action::none );
+            CHECK( get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" ) != before );
+            CHECK( car->player_in_control( here, you ) );
             const auto view = transport_dashboard( server, you, here, *car, true );
             CHECK( view.navigating == active );
             CHECK( view.autodrive_kmh == limit );

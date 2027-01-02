@@ -11,6 +11,7 @@
 
 #include "fp3d_multiplayer.h"
 #include "fp3d_multiplayer_characters.h"
+#include "fp3d_room_mods.h"
 #include "fp3d_peer_view.h"
 
 namespace realtime
@@ -92,6 +93,7 @@ class admission_server
                            bool creating, const std::string &payload );
         std::string initial;
         std::string rules_digest;
+        room_mods::catalog shared_mods;
         std::map<std::string, std::chrono::steady_clock::time_point> peers;
 };
 
@@ -117,6 +119,7 @@ class admission_client
 {
     public:
         std::shared_ptr<const std::string> save_preview;
+        room_mods::download mod_download;
         void service();
         bool reconnecting() const {
             return rejoining;

@@ -279,6 +279,7 @@ struct inventory_session {
         }
     };
     std::optional<keg_offer> keg;
+    std::optional<keg_offer> pump;
     using pour_offers = std::map<int, std::vector<realtime::liquid_pour>>;
     pour_offers pours;
     // A peer selects a row, never a vehicle part or a liquid identity.
@@ -611,6 +612,7 @@ struct inventory_snapshot {
     std::string terminal_name;
     std::vector<std::string> terminal_options;
     bool water_source = false;
+    int pump_charges = -1; // Absent, empty, or finite supply.
     void terminal_request( int choice );
     bool keg_empty = false;
     void drink_from_keg();

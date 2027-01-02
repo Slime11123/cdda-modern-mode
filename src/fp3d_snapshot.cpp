@@ -982,14 +982,14 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
                 image.fall_frame = realtime::life::pose( mon, image.creature_entity_id );
             } else if( realtime && !realtime::life::revived.empty() &&
                        realtime::life::rising( realtime::life::pose( mon, image.creature_entity_id ) ) &&
-                       get_option<bool>( "FP3D_CORPSE_REVIVAL" ) ) {
+                       get_option<bool>( "FP3D_CREATURE_ANIMATION" ) ) {
                 image.fall_frame = realtime::life::pose( mon, image.creature_entity_id );
             } else if( realtime ) {
                 image.attack_frame = realtime::monster_attack::pose( image.creature_entity_id );
             }
             if( realtime ) {
                 if( const auto *change = realtime::evolution::lookup( image.creature_entity_id, image.id, true ) ) {
-                    if( get_option<bool>( "FP3D_MONSTER_EVOLUTION" ) ) {
+                    if( get_option<bool>( "FP3D_CREATURE_ANIMATION" ) ) {
                         image.evolution = *change;
                     }
                 }
@@ -1007,12 +1007,12 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
     } else if( const Character *character = critter.as_character() ) {
         image.kind = sprite_kind::character;
         image.walk_actor = character->getID().get_value();
-        static const efftype_id downed( "downed" );
-        image.walk_eligible = !realtime::fling_queue::height( image.creature_entity_id ) &&
-                              !realtime::fling_queue::moves_on_ground( image.creature_entity_id ) &&
-                              ( !realtime || !character->has_effect( downed ) ) &&
-                              !character->in_vehicle && !character->is_mounted() &&
-                              !character->in_sleep_state() && !character->is_dead_state();
+        const int posture = fp3d_multiplayer::peer_pose::posture( *character, here );
+        image.walk_gait = character->is_mounted() ? fp3d_sprite_walk::gait::idle :
+                          fp3d_multiplayer::peer_pose::walking_gait( posture );
+        if( realtime ) {
+            image.height = fp3d_multiplayer::player_sprite_height( posture );
+        }
         image.male = character->male;
         const auto overrides = character->get_functioning_mutations( true, false,
         []( const mutation_branch & mutation ) {
@@ -1054,14 +1054,10 @@ sprite describe_creature( const Creature &critter, const avatar &you, const map 
     // The 3D settings then shrink the drawn billboard only (default 80%):
     // height stays native so picking and reach never change with a display
     // preference.
-    if( image.is_avatar ) {
+    if( image.is_avatar && !realtime ) {
         image.height = you.is_crouching() ? 1.2f : 1.8f;
-    } else {
+    } else if( !image.is_avatar ) {
         image.display_scale = actor_scale( image.kind == sprite_kind::character );
-    }
-    if( realtime && image.kind == sprite_kind::character ) {
-        image.height = fp3d_multiplayer::player_sprite_height(
-                           fp3d_multiplayer::peer_pose::posture( *critter.as_character(), here ) );
     }
     return image;
 }

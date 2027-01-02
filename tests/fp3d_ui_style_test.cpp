@@ -1030,6 +1030,130 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         SDL_RenderPresent( renderer.get() );
         return captured;
     };
+    SECTION( "guest context offers the pump, appliance and explicit NPC strike" ) {
+        view.inventory.reset();
+        auto &self = view.players.emplace_back();
+        self.x = 4.5;
+        self.y = 2.5;
+        self.z = view.terrain.z = 0;
+        view.terrain.version = 12;
+        auto &cell = view.terrain.cells[{ 5, 2 }];
+        const auto show = [&]() {
+            view.menu.reset();
+            view.target = peer_view::action_target{ 5, 2, 120, 120, 0, 0, 12, false, 0, false };
+            view.service_menu( "" );
+            REQUIRE( view.menu );
+            draw();
+            return draw();
+        };
+        cell.first = "t_gas_pump_a";
+        CHECK( show().find( "Use Fuel Pump" ) != std::string::npos );
+        cell.first = "t_diesel_pump";
+        CHECK( show().find( "Use Fuel Pump" ) != std::string::npos );
+        cell.first = "t_gas_pump_smashed";
+        CHECK( show().find( "Use Fuel Pump" ) == std::string::npos );
+        cell.first = "t_floor";
+        cell.second = "f_oven";
+        CHECK( show().find( "Connect to power grid" ) != std::string::npos );
+        cell.second.clear();
+        cell.vehicle = "vp_ap_oven";
+        cell.grid.emplace().id = 90;
+        CHECK( show().find( "Connect to power grid" ) != std::string::npos );
+        cell.vehicle.clear();
+        cell.grid.reset();
+        auto &person = view.creatures[72];
+        person.id = 72;
+        person.x = 5.5;
+        person.y = 2.5;
+        person.z = 0;
+        person.nickname = "Taylor";
+        person.outfit.emplace();
+        const auto people = show();
+        CHECK( people.find( "Attack" ) != std::string::npos );
+        CHECK( people.find( "Character Actions" ) != std::string::npos );
+        CHECK_FALSE( view.confirmed_npc_attack );
+    }
+    SECTION( "Q held item panel stows in one click or reports no space" ) {
+        const bool remote = GENERATE( false, true );
+        const bool has_pack = GENERATE( false, true );
+        CAPTURE( remote, has_pack );
+        clear_avatar();
+        clear_map();
+        map &here = get_map();
+        avatar guest;
+        guest.set_body();
+        guest.normalize();
+        guest.setID( character_id( 82441 ) );
+        guest.setpos( here, get_avatar().pos_bub( here ) + point::east );
+        avatar &actor = remote ? guest : get_avatar();
+        fp3d_inventory::hotbar bar;
+        const fp3d_inventory::scoped_hotbar use( bar );
+        if( has_pack ) {
+            REQUIRE( actor.wear_item( item( itype_id( "backpack" ) ), false ) );
+        }
+        actor.set_wielded_item( item( itype_id( "rock" ) ) );
+        actor.get_wielded_item()->realtime_item_id = 82442;
+        inventory_session server;
+        const auto reply = [&]( const std::string &request ) {
+            server.next_request = {};
+            view.inventory_deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 2 );
+            view.receive_inventory( server.handle( actor, here, request ) );
+            REQUIRE( view.inventory );
+            REQUIRE( view.inventory->page == fp3d_modern_ui::held_item_page );
+        };
+        view.inventory.reset();
+        if( remote ) {
+            view.inventory_start_page = fp3d_modern_ui::held_item_page;
+            reply( "open" );
+        } else {
+            view.menu = fp3d_modern_ui::open_realtime( actor, here, fp3d_modern_ui::held_item_page );
+        }
+        REQUIRE( view.menu );
+        draw();
+        const char *label = fp3d_ui::text( "Stow in a suitable pocket", "放到背包合适位置" );
+        const auto contents = draw();
+        REQUIRE( contents.find( label ) != std::string::npos );
+        CHECK( contents.find( fp3d_ui::text( "Choose carried container", "选择背包内容器" ) ) !=
+               std::string::npos );
+        // Hit the displayed button without assuming a particular font or UI scale.
+        bool hovered = false;
+        for( float y = io.DisplaySize.y / 2; y < io.DisplaySize.y && !hovered; y += 10 ) {
+            io.AddMousePosEvent( io.DisplaySize.x / 2, y );
+            draw();
+            hovered = GImGui->HoveredWindow && GImGui->HoveredId == GImGui->HoveredWindow->GetID( label );
+        }
+        REQUIRE( hovered );
+        io.AddMouseButtonEvent( ImGuiMouseButton_Left, true );
+        draw();
+        io.AddMouseButtonEvent( ImGuiMouseButton_Left, false );
+        draw();
+        if( remote ) {
+            REQUIRE( view.inventory->pending.find( "stow" ) != std::string::npos );
+            reply( view.inventory->pending );
+        } else {
+            const auto result = fp3d_modern_ui::take_realtime_operation( *view.menu );
+            REQUIRE( result );
+            const auto &op = std::get<fp3d_inventory::operation>( *result );
+            REQUIRE( op.kind == fp3d_inventory::operation_kind::stow );
+            std::string feedback;
+            CHECK( fp3d_inventory::execute( op, actor, here, &feedback ) == has_pack );
+            fp3d_modern_ui::update_realtime( *view.menu, false, true, feedback );
+        }
+        REQUIRE( view.menu );
+        draw();
+        const auto updated = draw();
+        CHECK( ( updated.find( label ) == std::string::npos ) == has_pack );
+        if( has_pack ) {
+            CHECK_FALSE( actor.get_wielded_item() );
+            CHECK( actor.has_amount( itype_id( "rock" ), 1 ) );
+        } else {
+            CHECK( updated.find( fp3d_ui::text( "No suitable pocket in your inventory.",
+                                               "背包无合适位置" ) ) != std::string::npos );
+            REQUIRE( actor.get_wielded_item() );
+            CHECK( actor.get_wielded_item()->typeId() == itype_id( "rock" ) );
+        }
+        CHECK( here.i_at( actor.pos_bub( here ) ).empty() );
+    }
     SECTION( "classic pickup navigation selects a row before confirming, locally and as guest" ) {
         restore_on_out_of_scope restore_manager( inp_mngr );
         inp_mngr = input_manager();
@@ -1338,6 +1462,25 @@ TEST_CASE( "guest_survival_panel_renders_and_routes_live_menu_actions",
         CHECK( snapshot->atlas_radius == 12 );
         CHECK( snapshot->map_center == snapshot->player );
         CHECK( snapshot->map_selection == selection );
+    }
+    SECTION( "profile skill labels remain literal across remote health revisions" ) {
+        snapshot->page = 1;
+        snapshot->profile.skills = { { "急救 100% %s", "Description %d", 2, 4, 35 } };
+        view.menu = fp3d_modern_ui::open_peer_inventory( snapshot, &renderer );
+        draw();
+        CHECK( draw().find( "急救 100% %s  2 / 4" ) != std::string::npos );
+        for( int frame = 0; frame < 24; ++frame ) {
+            const std::string name = "技能" + std::to_string( frame );
+            snapshot->profile.skills = { { name, "Skill details", frame, frame + 1, 50 } };
+            ++snapshot->health_revision;
+            const std::string text = draw();
+            CHECK( text.find( name + "  " + std::to_string( frame ) + " / " +
+                              std::to_string( frame + 1 ) ) != std::string::npos );
+            CHECK( text.find( "急救 100%" ) == std::string::npos );
+        }
+        snapshot->profile.skills.clear();
+        ++snapshot->health_revision;
+        CHECK( draw().find( "技能23" ) == std::string::npos );
     }
     SECTION( "sidebar widgets and map visibility refresh without reopening" ) {
         snapshot->page = 8;
@@ -2107,6 +2250,8 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         return;
     }
     SECTION( "realtime profile and recipe tabs survive scheduled and forced refreshes" ) {
+        // The test listener reseeds the game RNG on entry to each section.
+        const auto profile_rng = rng_get_engine();
         override_option menu_scale( "FP3D_SURVIVAL_UI_SCALE", "100" );
         fp3d_compositor::set_input_context( "REALTIME_PANEL" );
         for( int page : { 1, 2 } ) {
@@ -2125,6 +2270,7 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
                 const std::string captured = GImGui->LogBuffer.c_str();
                 ImGui::LogFinish();
                 ImGui::Render();
+                CHECK( rng_get_engine() == profile_rng );
                 const char *expected = page == 1 ? fp3d_ui::text( "Hunger", "饥饿" ) :
                                        fp3d_ui::text( "Favorites Only", "仅显示收藏" );
                 CHECK( captured.find( expected ) != std::string::npos );
@@ -2133,7 +2279,7 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         CHECK( calendar::turn == time );
         CHECK( you.get_moves() == moves );
         CHECK( you.pos_abs() == position );
-        CHECK( rng_get_engine() == random );
+        CHECK( rng_get_engine() == profile_rng );
         return;
     }
     SECTION( "realtime 2D targeted pickup uses the regular survival layout" ) {
@@ -2481,6 +2627,12 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         CHECK( you.get_moves() == moves );
     }
     SECTION( "game settings toggles third-person avatar fade" ) {
+#if defined(LOCALIZE)
+        const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+        on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+        const bool chinese = GENERATE( false, true );
+        set_language( chinese ? "zh_CN" : "en" );
+#endif
         constexpr const char *fade_option = "FP3D_THIRD_PERSON_AVATAR_FADE";
         override_option initial_fade( fade_option, "true" );
         CHECK( get_option<bool>( fade_option ) );
@@ -2513,6 +2665,52 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
         draw();
         auto *body = window_with( "/##mode_content" );
         REQUIRE( body );
+        const auto exercise_setting = [&]( const char *name, const char *label ) {
+            const override_option disabled( name, "false" );
+            CHECK( get_options().get_option( name ).getMenuText() == label );
+            const auto id = body->GetID( label );
+            for( bool expected : { true, false } ) {
+                ImGui::ActivateItemByID( id );
+                draw();
+                CHECK( get_option<bool>( name ) == expected );
+                draw();
+            }
+        };
+        exercise_setting( "FP3D_REALTIME_AUTO_ATTACK",
+                          fp3d_ui::text( "Automatically attack nearby hostiles", "敌对生物靠近玩家时自动攻击" ) );
+        exercise_setting( "FP3D_CREATURE_ANIMATION", fp3d_ui::text( "Creature Animation", "生物动画" ) );
+        constexpr const char *vegetation = "FP3D_2D_VEGETATION";
+        const override_option no_sway( vegetation, "false" );
+        const auto label = get_options().get_option( vegetation ).getMenuText();
+        CHECK( label == fp3d_ui::text( "Vegetation Sway", "植被随风摇摆" ) );
+        const auto toggle = body->GetID( label.c_str() );
+        ImGui::ActivateItemByID( toggle );
+        draw();
+        CHECK( get_option<bool>( vegetation ) );
+        draw();
+        if( const char *folder = std::getenv( "CDDA_2D_PANEL_QA_DIR" ) ) {
+            const auto capture = [&]( const char *name ) {
+                SDL_RenderClear( renderer.get() );
+                ImGui_ImplSDLRenderer3_RenderDrawData( ImGui::GetDrawData(), renderer.get() );
+                SDL_Surface_Ptr picture( SDL_RenderReadPixels( renderer.get(), nullptr ) );
+                REQUIRE( picture );
+                const auto file = std::filesystem::path( folder ) / name;
+                CHECK( IMG_SavePNG( picture.get(), file.u8string().c_str() ) );
+            };
+            capture( fp3d_ui::uses_chinese() ? "mode-pixel-effects-zh.png" : "mode-pixel-effects.png" );
+            const override_option animate( "FP3D_CREATURE_ANIMATION", "true" );
+            ImGui::SetScrollY( body, body->ScrollMax.y );
+            draw();
+            draw();
+            capture( fp3d_ui::uses_chinese() ? "mode-creature-zh.png" : "mode-creature.png" );
+            ImGui::SetScrollY( body, 0.f );
+            draw();
+            draw();
+        }
+        ImGui::ActivateItemByID( toggle );
+        draw();
+        CHECK_FALSE( get_option<bool>( vegetation ) );
+        draw();
         const auto fade = body->GetID( fp3d_ui::text( "Fade Player Near the Third-Person Camera", "第三人称镜头靠近时人物虚化" ) );
         ImGui::ActivateItemByID( fade );
         draw();
@@ -2607,23 +2805,6 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
                    ( apply ? edited : medium ) );
         }
     }
-    bool test_other_menus = false;
-    SECTION( "existing menus and settings controls" ) {
-        test_other_menus = true;
-    }
-    if( !test_other_menus ) {
-        return;
-    }
-
-    // Exercise the production cursor menu and Q wheel without any 3D snapshot.
-    fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
-    fp3d_compositor::set_input_context( "MODERN_2D_CONTEXT" );
-    CHECK( fp3d_compositor::modern_2d_overlay_open() );
-    const std::vector<fp3d_quick_menu::entry> choices = {
-        { "前往此处", "沿原版路径前往此处。", ACTION_NULL, "MODERN_2D_TRAVEL" },
-        { "打开", "打开点中的门。", ACTION_OPEN, nullptr },
-        { "拾取物品", "此项暂不可用。", ACTION_PICKUP, nullptr, false }
-    };
     const auto draw_menu = [&]( cataimgui::window &menu, bool clear = true ) {
         if( clear ) {
             SDL_SetRenderDrawColor( renderer.get(), 18, 22, 18, 255 );
@@ -2643,6 +2824,69 @@ TEST_CASE( "modern_2d_survival_panel_renders_without_a_3d_scene", "[.modern_2d_p
             const auto path = std::filesystem::path( directory ) / filename;
             CHECK( IMG_SavePNG( picture.get(), path.u8string().c_str() ) );
         }
+    };
+    SECTION( "realtime Q toggles auto attack on the first page with and without spells" ) {
+#if defined(LOCALIZE)
+        const auto previous = TranslationManager::GetInstance().GetCurrentLanguage();
+        on_out_of_scope restore_language( [&]() { set_language( previous ); } );
+        set_language( "zh_CN" );
+#endif
+        using namespace fp3d_quick_menu;
+        const override_option disabled( "FP3D_REALTIME_AUTO_ATTACK", "false" );
+        fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
+        fp3d_compositor::set_input_context( "FP3D_WHEEL" );
+        for( bool magic : { false, true } ) {
+            for( bool enabled : { false, true } ) {
+                const auto options = realtime_entries( magic );
+                REQUIRE( options.size() == ( magic ? 10 : 9 ) );
+                REQUIRE( options.size() <= realtime_slots );
+                const auto row = std::find_if( options.begin(), options.end(), []( const entry &item ) {
+                    return item.command && std::string_view( item.command ) == auto_attack_command;
+                } );
+                REQUIRE( row != options.end() );
+                CHECK( std::string_view( row->label ) == ( enabled ?
+                       fp3d_ui::text( "Auto attack\n [Enabled]", "自动攻击\n[已开启]" ) :
+                       fp3d_ui::text( "Auto attack\n [Disabled]", "自动攻击\n[已关闭]" ) ) );
+                auto wheel = create_context( options, fp3d_ui::text( "Quick Actions", "快捷行动" ),
+                                             100, realtime_slots );
+                const double angle = ( row - options.begin() ) * 6.28318530718 / options.size();
+                for( int frame = 0; frame < 3; ++frame ) {
+                    ImGui::GetIO().AddMousePosEvent( 640 + 140 * std::sin( angle ), 360 - 140 * std::cos( angle ) );
+                    draw_menu( *wheel );
+                }
+                if( enabled == magic ) {
+                    save_menu( enabled ? "q-attack-on.png" : "q-attack-off.png" );
+                }
+                ImGui::GetIO().AddMouseButtonEvent( 0, true );
+                draw_menu( *wheel );
+                REQUIRE_FALSE( wheel->get_is_open() );
+                REQUIRE( wheel->get_button_action() == auto_attack_command );
+                // Closing the last window clears ImGui's queue. Consume the release first.
+                ImGui::GetIO().AddMouseButtonEvent( 0, false );
+                draw_menu( *wheel );
+                toggle_auto_attack();
+                CHECK( get_option<bool>( "FP3D_REALTIME_AUTO_ATTACK" ) != enabled );
+            }
+        }
+        CHECK( you.get_moves() == moves );
+        CHECK( calendar::turn == time );
+    }
+    bool test_other_menus = false;
+    SECTION( "existing menus and settings controls" ) {
+        test_other_menus = true;
+    }
+    if( !test_other_menus ) {
+        return;
+    }
+
+    // Exercise the production cursor menu and Q wheel without any 3D snapshot.
+    fp3d_compositor::set_viewport( 0, 0, 1280, 720, 1280, 720 );
+    fp3d_compositor::set_input_context( "MODERN_2D_CONTEXT" );
+    CHECK( fp3d_compositor::modern_2d_overlay_open() );
+    const std::vector<fp3d_quick_menu::entry> choices = {
+        { "前往此处", "沿原版路径前往此处。", ACTION_NULL, "MODERN_2D_TRAVEL" },
+        { "打开", "打开点中的门。", ACTION_OPEN, nullptr },
+        { "拾取物品", "此项暂不可用。", ACTION_PICKUP, nullptr, false }
     };
     int selected_view = 1;
     int selected_keys = 1;

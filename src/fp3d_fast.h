@@ -25,6 +25,7 @@ struct held_motion {
     int stance = 0;
     bool brake = false;
     double camera = 0;
+    bool auto_melee = false;
 };
 struct motion {
     std::uint64_t id = 0;

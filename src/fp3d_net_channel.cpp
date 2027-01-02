@@ -24,14 +24,14 @@ size_t payload_limit( kind type, bool large )
 
 bool supported( kind type )
 {
-    return type >= kind::ping && type <= kind::save_preview;
+    return type >= kind::ping && type <= kind::mod_reply;
 }
 
 bool bulk( kind type )
 {
     return type == kind::snapshot || type == kind::delta || type == kind::create ||
            type == kind::characters || type == kind::inventory || type == kind::creatures ||
-           type == kind::save_preview;
+           type == kind::save_preview || type == kind::mod_reply;
 }
 
 void put( std::string &s, std::uint32_t n )

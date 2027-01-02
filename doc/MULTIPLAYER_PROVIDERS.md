@@ -4,7 +4,9 @@
 
 每间房最多 10 人，包含房主。局域网列表中的 [3/10] 表示已有 3 人在房间内，包括还在选角色的玩家。旧版房主可能只显示昵称。加入后可在玩家列表查看当前人数。
 
-在「多人模式」保存非空昵称。加入与房主版本、模组一致的现代实时世界。房主选择存档并开始游戏，客机可创建角色或恢复原角色。角色和世界由房主保存。保留原本的玩家身份文件，换昵称不能替代身份文件。
+在「多人模式」保存非空昵称。使用相同的游戏版本加入房主的现代实时世界。房主选择存档并开始游戏，客机可创建角色或恢复原角色。角色和世界由房主保存。保留原本的玩家身份文件，换昵称不能替代身份文件。
+
+开局后，访客可以从房主电脑下载存档已启用且支持传输的模组。缺少模组时，请先查看清单和大小，只对可信房主选择「下载并加入」。下载内容安装在本机用户的 mods 目录，保留已有文件。不支持传输的模组请手动安装。
 
 | 入口 | 如何连接 |
 | --- | --- |
@@ -34,6 +36,8 @@
 Rooms allow up to 10 people including the host. A LAN entry marked [3/10] has three members, including players still choosing characters. Older hosts may show only a name. Check the player list for the current count after joining.
 
 Save your player name and use matching versions and mods. Choose LAN to discover hosts on UDP 27581 or Direct IP for IPv4 or DNS names. The host selects a modern real-time save. Keep your local identity files to resume your character.
+
+Once the host starts the game, guests can download supported mods enabled in that save from the host’s PC. Review the missing mods and sizes before selecting Download & join. Only download from a trusted host. Downloads go into your user mods folder and keep existing files. Install unsupported mods manually.
 
 On EOS-enabled builds, the game automatically joins the EOS lobby at startup. Your saved nickname is visible in the lobby. New players use a temporary nickname until they save a name in Multiplayer. Save a name before creating or joining a game room. Each lobby holds up to 64 players. The public roster combines multiple lobbies, so players in other lobbies can also see your nickname and play status. Menus and waiting rooms show Online. Entering a world changes this to Single-player or Multiplayer. Returning to the title keeps you online until you exit. The public roster excludes room codes and save names. The public panel appears only on the title screen. Rooms show their own members. Update both PCs. Once the save name appears and the host enters the world, select Join game and choose a character.
 

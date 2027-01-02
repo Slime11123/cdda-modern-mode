@@ -30,7 +30,7 @@ bool enabled()
 bool enabled( form shape )
 {
     if( shape == form::detonation || shape == form::departure ) {
-        return get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ) &&
+        return get_option<bool>( "FP3D_CREATURE_ANIMATION" ) &&
                fp3d_creature_attack::supports( get_option<std::string>( "TILES" ) );
     }
     return enabled();

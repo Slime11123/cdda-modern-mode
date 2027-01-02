@@ -914,12 +914,12 @@ fp3d_camera::pose target_camera_pose( unsigned now )
                                        latest_scene->rider && boarded_camera.active() ?
                                        boarded_camera.relative_to( latest_scene->origin, now ) :
                                        camera.relative_to( latest_scene->origin, now );
-    const point pan = overhead_pan.pixels();
+    const auto [pan_x, pan_y] = overhead_pan.offset();
     const float angle = orbit_camera.azimuth * 3.14159265f / 180.f;
     const float scale = orbit_camera.distance / 850.f;
     return fp3d_camera::orbit_pose( orbit_camera,
-                                  follow.x + ( pan.x * std::cos( angle ) - pan.y * std::sin( angle ) ) * scale,
-                                  follow.y + ( pan.x * std::sin( angle ) + pan.y * std::cos( angle ) ) * scale,
+                                  follow.x + ( pan_x * std::cos( angle ) - pan_y * std::sin( angle ) ) * scale,
+                                  follow.y + ( pan_x * std::sin( angle ) + pan_y * std::cos( angle ) ) * scale,
                                   latest_scene->rider ? latest_scene->rider->deck_elevation : player_lift() * .35f );
 }
 
@@ -1017,10 +1017,8 @@ std::optional<gpu_view_state> targeting_view()
     return view;
 }
 
-// Map the window mouse position onto the world viewport in normalised device
-// coordinates. SDL reports the cursor in the renderer's logical space whenever
-// a logical size is set, so both sides are measured in that same space here.
-void update_pointer( int x, int y )
+// Map a window position onto the world viewport in normalised device coordinates.
+void update_pointer( float x, float y )
 {
     pointer.inside = false;
     if( !renderer ) {
@@ -1043,12 +1041,17 @@ void update_pointer( int x, int y )
     const float top = viewport_y * logical_height;
     const float width = viewport_width * logical_width;
     const float height = viewport_height * logical_height;
-    if( width <= 0 || height <= 0 || x < left || y < top || x >= left + width || y >= top + height ) {
+    if( width <= 0 || height <= 0 ) {
         return;
     }
-    pointer.ndc_x = 2.0f * ( x - left ) / width - 1.0f;
-    pointer.ndc_y = 1.0f - 2.0f * ( y - top ) / height;
-    pointer.inside = true;
+    if( overhead() && ( peer_session || realtime_player_position ) ) {
+        SDL_RenderCoordinatesFromWindow( renderer, x, y, &x, &y );
+    }
+    // Captured drags can leave the viewport. Keep their direction at the
+    // boundary without allowing out-of-map clicks to select a world tile.
+    pointer.inside = x >= left && y >= top && x < left + width && y < top + height;
+    pointer.ndc_x = std::clamp( 2.0f * ( x - left ) / width - 1.0f, -1.f, 1.f );
+    pointer.ndc_y = std::clamp( 1.0f - 2.0f * ( y - top ) / height, -1.f, 1.f );
 }
 
 // Snapshot-only pointer query for the overhead camera: one ray through the
@@ -2349,7 +2352,9 @@ bool modern_2d_input()
 
 bool right_camera_dragging()
 {
-    return !modern_reach::active() && camera_drag.dragging( SDL_GetTicks() );
+    const bool live = overhead() && ( peer_session || realtime_player_position );
+    return !modern_reach::active() && ( live ? camera_drag.realtime_dragging() :
+                                        camera_drag.dragging( SDL_GetTicks() ) );
 }
 
 void set_curtain_peek( std::optional<tripoint_abs_ms> position, const point &direction )
@@ -3930,8 +3935,8 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
     }
     const unsigned now = frame_tick.value_or( SDL_GetTicks() );
     const bool walk_sprites = frame_tick && in_world && get_option<bool>( fp3d_sprite_walk::option );
-    const bool walk_creatures = frame_tick && in_world && get_option<bool>( "FP3D_CREATURE_ANIMATION" );
-    if( !walk_creatures ) {
+    const bool animate_creatures = frame_tick && in_world && get_option<bool>( "FP3D_CREATURE_ANIMATION" );
+    if( !animate_creatures ) {
         world_creature_steps.reset();
     }
     if( !walk_sprites ) {
@@ -4231,17 +4236,13 @@ static void prepare_gpu_world( const fp3d_snapshot::scene_snapshot &scene,
                            rider_visual ? &*rider_visual : nullptr, avatar_opacity,
                            iris_ready && iris->verified_opaque_camera_coverage,
                            walk_sprites ? &world_sprite_steps : nullptr, SDL_GetTicks(),
-                           walk_creatures ? &world_creature_steps : nullptr,
+                           animate_creatures ? &world_creature_steps : nullptr,
                            iris_ready && bindings.shadow ? &iris->properties.shadow_bounds : nullptr,
                            get_option<bool>( "FP3D_HORIZONS_SHADOWS" ),
                            replace_avatar ? &gpu_live_world->avatar_renderer() : nullptr,
-                           frame_tick && in_world && get_option<bool>( "FP3D_MONSTER_FALL" ) &&
-                           fp3d_materials::supports_monster_falls(),
-                           frame_tick && in_world && get_option<bool>( "FP3D_CREATURE_ATTACK_ANIMATION" ),
-                           frame_tick && in_world && get_option<bool>( "FP3D_MONSTER_DEATH" ) &&
-                           fp3d_materials::supports_monster_falls(),
-                           frame_tick && in_world && get_option<bool>( "FP3D_CORPSE_REVIVAL" ) &&
-                           fp3d_materials::supports_monster_falls(), peer_session );
+                           animate_creatures && fp3d_materials::supports_monster_falls(), animate_creatures,
+                           animate_creatures && fp3d_materials::supports_monster_falls(),
+                           animate_creatures && fp3d_materials::supports_monster_falls(), peer_session );
     if( gpu_world_qa_pending ) {
         // Geometry, material slots and simple native lighting are prepared
         // together. Do not switch to a newly published pack during submission.
@@ -5033,10 +5034,11 @@ bool tick()
             SDL_LogInfo( SDL_LOG_CATEGORY_RENDER, "fp3d: VRM shadow QA looking along native sun projection (%.1f deg)", yaw );
         }
     }
-    if( now - last_pan >= 16 ) {
+    const bool live_pan = overhead() && ( peer_session || realtime_player_position );
+    if( now - last_pan >= ( live_pan ? 1u : 16u ) ) {
         // The realtime loop can present several frames between motion events.
         // Sample the free cursor while held, without synthesizing a gameplay click.
-        if( camera_drag.holding() && overhead() && ( peer_session || realtime_player_position ) ) {
+        if( camera_drag.holding() && live_pan ) {
             if( !world_pointer_input() || peer_modal || fp3d_multiplayer::chat::typing() ) {
                 camera_drag.cancel();
                 peer_secondary_start.reset();
@@ -5046,6 +5048,10 @@ bool tick()
                 if( SDL_GetMouseState( &x, &y ) & SDL_BUTTON_RMASK ) {
                     camera_drag.move( point( x, y ) );
                     update_pointer( x, y );
+                } else if( camera_drag.realtime_dragging() ) {
+                    // A HUD element can consume the release before it reaches the world.
+                    camera_drag.cancel();
+                    peer_secondary_start.reset();
                 }
             }
         }
@@ -5053,10 +5059,15 @@ bool tick()
         const auto area = viewport_pixels();
         const point size( std::max( 2, area[2] ), std::max( 2, area[3] ) );
         const point center = size / 2;
-        const point cursor = panning && pointer.inside ?
+        const point cursor = panning && ( pointer.inside || live_pan ) ?
                              point( ( pointer.ndc_x + 1 ) * .5f * size.x,
                                     ( 1 - pointer.ndc_y ) * .5f * size.y ) : center;
-        overhead_pan.update( overhead(), cursor, size, ( now - last_pan ) / 1000.f );
+        const float seconds = ( now - last_pan ) / 1000.f;
+        if( live_pan ) {
+            overhead_pan.update_drag( true, panning, cursor, size, seconds );
+        } else {
+            overhead_pan.update( overhead(), cursor, size, seconds );
+        }
         last_pan = now;
         std::optional<tripoint_abs_ms> target;
         std::optional<fp3d_vrm::vec2> drag_look;

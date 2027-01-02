@@ -310,7 +310,15 @@ static std::vector<fp3d_menu::title_button> title_buttons;
 static int title_sidebar_cells = 0;
 static SDL_Rect title_link_cells{};
 static SDL_FRect title_link_bounds{};
-static SDL_FRect directory_bounds{};
+// The renderer targets the display buffer again when input is polled. Keep
+// the window-to-logical scale from the frame that the user actually saw.
+static struct {
+    SDL_FRect bounds{};
+    SDL_FPoint scale{};
+    point origin;
+    std::optional<point> position;
+    std::optional<SDL_FPoint> grab;
+} directory_panel;
 static int directory_page = 0;
 static int directory_page_count = 1;
 static Uint64 directory_advance_at = 0;
@@ -882,17 +890,60 @@ static void draw_realtime_range_label( const SDL_Rect &clip, float x, float y, i
     }
 }
 
-// Composite once after the local or guest HUD. No input region is added over
-// the game. The room browser uses its own scrollable right-hand column.
+// Capture only gestures that began on the roster. In particular, dragging the
+// room window across the roster must still deliver its release to ImGui.
+static bool directory_input( const SDL_Event &ev )
+{
+    auto &panel = directory_panel;
+    if( !fp3d_eos::directory_panel_scope::active() || ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
+        panel.grab.reset();
+        return false;
+    }
+    if( ev.type == SDL_EVENT_MOUSE_WHEEL && ev.wheel.y != 0 && directory_page_count > 1 ) {
+        const SDL_FPoint cursor{ ev.wheel.mouse_x, ev.wheel.mouse_y };
+        if( SDL_PointInRectFloat( &cursor, &panel.bounds ) ) {
+            const bool up = ( ev.wheel.y > 0 ) != ( ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED );
+            directory_page = ( directory_page + directory_page_count + ( up ? -1 : 1 ) ) %
+                             directory_page_count;
+            directory_advance_at = SDL_GetTicks() + 15000;
+            return true;
+        }
+    }
+    if( ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT ) {
+        const SDL_FPoint cursor{ ev.button.x, ev.button.y };
+        if( SDL_PointInRectFloat( &cursor, &panel.bounds ) ) {
+            panel.grab = SDL_FPoint{ cursor.x - panel.bounds.x, cursor.y - panel.bounds.y };
+            return true;
+        }
+    }
+    const bool release = ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT;
+    if( !panel.grab || ( ev.type != SDL_EVENT_MOUSE_MOTION && !release ) ) {
+        return false;
+    }
+    const float x = release ? ev.button.x : ev.motion.x;
+    const float y = release ? ev.button.y : ev.motion.y;
+    const point delta( std::lround( ( x - panel.grab->x - panel.bounds.x ) * panel.scale.x ),
+                       std::lround( ( y - panel.grab->y - panel.bounds.y ) * panel.scale.y ) );
+    if( panel.position || delta != point::zero ) {
+        panel.position = panel.origin + delta;
+    }
+    if( release ) {
+        panel.grab.reset();
+    }
+    return true;
+}
+
+// Composite above all title dialogs, independently of the backdrop and the
+// GitHub link. Keep the user's position when returning from a world.
 static void draw_eos_directory()
 {
-    directory_bounds = {};
-    const auto &players = fp3d_eos::directory().players;
-    // The animated title background can remain active behind other screens.
-    if( !main_menu_demo_active || !title_link_input || !fp3d_eos::directory_requested() ||
-        !font || loading_ui::active() ) {
+    auto &panel = directory_panel;
+    panel.bounds = {};
+    if( !fp3d_eos::directory_panel_scope::active() || !font ) {
+        panel.grab.reset();
         return;
     }
+    const auto &players = fp3d_eos::directory().players;
     int width = 0;
     int height = 0;
     GetLogicalRenderSize( renderer.get(), &width, &height );
@@ -904,6 +955,7 @@ static void draw_eos_directory()
     const int pad = std::max( 6, cell );
     const int cols = std::min( 30, ( width - pad * 3 ) / cell );
     if( cols < 20 || height < row * 4 ) {
+        panel.grab.reset();
         return;
     }
     const int count = static_cast<int>( players.size() );
@@ -925,13 +977,19 @@ static void draw_eos_directory()
     const int w = cols * cell + pad * 2;
     // Keep the wheel target under the cursor even on a short last page.
     const int h = row * ( 1 + std::clamp( count, 1, capacity ) ) + pad * 2;
-    const int x = width - pad - w;
-    // Keep the title art above the roster and the footer links below it.
-    const int y = std::clamp( height - h - 3 * row, pad, height / 2 );
+    // Keep the original right-hand anchor until the first actual drag.
+    const int x = panel.position ? std::clamp( panel.position->x, 0, width - w ) : width - pad - w;
+    const int y = panel.position ? std::clamp( panel.position->y, 0, std::max( 0, height - h ) ) :
+                  std::clamp( height - h - 3 * row, pad, height / 2 );
+    panel.origin = point( x, y );
     float x1, y1, x2, y2;
-    if( pages > 1 && SDL_RenderCoordinatesToWindow( renderer.get(), x, y, &x1, &y1 ) &&
-        SDL_RenderCoordinatesToWindow( renderer.get(), x + w, y + h, &x2, &y2 ) ) {
-        directory_bounds = { x1, y1, x2 - x1, y2 - y1 };
+    if( SDL_RenderCoordinatesToWindow( renderer.get(), x, y, &x1, &y1 ) &&
+        SDL_RenderCoordinatesToWindow( renderer.get(), x + w, y + h, &x2, &y2 ) &&
+        x2 > x1 && y2 > y1 ) {
+        panel.bounds = { x1, y1, x2 - x1, y2 - y1 };
+        panel.scale = { w / panel.bounds.w, h / panel.bounds.h };
+    } else {
+        panel.grab.reset();
     }
     const SDL_Rect box{ x, y, w, h };
     SDL_BlendMode blend{};
@@ -5987,7 +6045,8 @@ static void CheckMessages( bool defer_panel_present = false
         }
     }
     // Animate while waiting for input, without submitting a game action.
-    if( !realtime || realtime_panel_open || !realtime_map_input() || fp3d_multiplayer::chat::typing() ) {
+    if( !realtime || realtime_panel_open || !realtime_map_input() || fp3d_multiplayer::chat::typing() ||
+        ( realtime_map_drag.realtime_dragging() && !( SDL_GetMouseState( nullptr, nullptr ) & SDL_BUTTON_RMASK ) ) ) {
         realtime_map_drag.cancel();
     }
     static Uint32 last_edge_frame = SDL_GetTicks();
@@ -5995,10 +6054,14 @@ static void CheckMessages( bool defer_panel_present = false
     // Recompose without returning a fake key/timeout to a modal or running
     // its UI callbacks. This also polls for the first frame and the PNG fallback.
     if( fp3d_menu::popup_frame_due( main_menu_demo_active && !loading_ui::active(), title_link_input,
-                                    menu_worker_started, edge_now - lastupdate ) ) {
+                                    menu_worker_started, edge_now - lastupdate ) ||
+        ( fp3d_eos::directory_panel_scope::active() && edge_now - lastupdate >= 250 ) ) {
         needupdate = true;
     }
-    if( edge_now - last_edge_frame >= 16 ) {
+    // Realtime polling already runs at the frame cadence. A second 16 ms
+    // gate skips alternate frames at high refresh rates.
+    const bool live_pan = realtime && !fp3d_compositor::view_3d();
+    if( edge_now - last_edge_frame >= ( live_pan ? 1u : 16u ) ) {
         point mouse;
         MousePositionPixels( &mouse.x, &mouse.y );
         if( realtime_map_drag.holding() ) {
@@ -6020,12 +6083,17 @@ static void CheckMessages( bool defer_panel_present = false
             mouse -= point( terrain->pos.x * fontwidth, terrain->pos.y * fontheight );
             const point size( TERRAIN_WINDOW_TERM_WIDTH * fontwidth,
                               TERRAIN_WINDOW_TERM_HEIGHT * fontheight );
-            const bool map_input = realtime ? realtime_map_input() : fp3d_compositor::modern_2d_input();
-            const bool dragging = realtime ? !modern_reach::active() && realtime_map_drag.dragging( SDL_GetTicks() ) :
-                                  fp3d_compositor::right_camera_dragging();
-            changed = edge_camera.update( map_input && SDL_GetMouseFocus() == window.get() && g->get_zoom() > 4,
-                                          dragging ? mouse : size / 2, size,
-                                          ( edge_now - last_edge_frame ) / 1000.0f );
+            const float seconds = ( edge_now - last_edge_frame ) / 1000.0f;
+            if( realtime ) {
+                const bool dragging = !modern_reach::active() && realtime_map_drag.realtime_dragging();
+                changed = edge_camera.update_drag( realtime_map_input() && g->get_zoom() > 4,
+                                                   dragging, mouse, size, seconds );
+            } else {
+                const bool enabled = fp3d_compositor::modern_2d_input() &&
+                                     SDL_GetMouseFocus() == window.get() && g->get_zoom() > 4;
+                changed = edge_camera.update( enabled, fp3d_compositor::right_camera_dragging() ?
+                                              mouse : size / 2, size, seconds );
+            }
         } else {
             changed = edge_camera.update( false, point::zero, point::zero, 0 );
         }
@@ -6408,6 +6476,10 @@ static void CheckMessages( bool defer_panel_present = false
         }
 #endif
 #if defined(ENABLE_FP3D)
+        if( directory_input( ev ) ) {
+            needupdate = true;
+            continue;
+        }
         // The tile picker draws on the foreground layer, outside the survival
         // window. Give it first refusal before HUD, camera and world controls.
         if( fp3d_compositor::placement_input_owns( ev, SDL_GetWindowID( window.get() ) ) ) {
@@ -6459,18 +6531,6 @@ static void CheckMessages( bool defer_panel_present = false
         // the release event with a later motion or keyboard event.
         if( ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ) {
             title_link_pressed = false;
-        }
-        if( main_menu_demo_active && title_link_input && ev.type == SDL_EVENT_MOUSE_WHEEL &&
-            ev.wheel.y != 0 && directory_page_count > 1 ) {
-            const SDL_FPoint cursor{ ev.wheel.mouse_x, ev.wheel.mouse_y };
-            if( SDL_PointInRectFloat( &cursor, &directory_bounds ) ) {
-                const bool up = ( ev.wheel.y > 0 ) != ( ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED );
-                directory_page = ( directory_page + directory_page_count + ( up ? -1 : 1 ) ) %
-                                 directory_page_count;
-                directory_advance_at = SDL_GetTicks() + 15000;
-                needupdate = true;
-                continue;
-            }
         }
         if( main_menu_demo_active && title_link_input &&
             ( ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP ) &&
@@ -6586,6 +6646,8 @@ static void CheckMessages( bool defer_panel_present = false
                                     fp3d_compositor::take_secondary_select_target();
                                 }
                             }
+                        } else if( in_2d && on_hud && !down ) {
+                            realtime_map_drag.cancel();
                         } else if( in_2d && !on_hud ) {
                             // Keep weapon aim on the physical button. Only a stationary
                             // click may open a menu, after the gesture has finished.

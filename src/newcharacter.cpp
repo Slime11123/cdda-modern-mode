@@ -1,5 +1,6 @@
 #include "avatar.h" // IWYU pragma: associated
 #if defined(TILES) && defined(ENABLE_FP3D)
+#include "fp3d_eos_directory_ui.h"
 #include "fp3d_guest.h"
 #include "fp3d_multiplayer.h"
 #include "cata_scope_helpers.h"
@@ -1174,6 +1175,9 @@ static int calculate_cumulative_experience( int level )
 
 bool avatar::create( character_type type, const std::string &tempname )
 {
+#if defined(TILES) && defined(ENABLE_FP3D)
+    const fp3d_eos::directory_panel_scope hide_directory( false );
+#endif
     loading_ui::done();
     set_wielded_item( item() );
 
